@@ -7,6 +7,74 @@ BeamDisc plays disc images (`.iso`) and disc folders (`VIDEO_TS`, `BDMV`) of
 discs you own. It is disc-only: it doesn't play loose video files. It does not
 decrypt copy protection; rip your discs without it.
 
+## How to use
+
+### 1. Download
+
+From the [latest release](https://github.com/embe-mb/BeamDisc/releases/latest),
+get the **server** for the computer that holds your discs and the **client**
+for each computer you'll watch on:
+
+| | Windows | Linux |
+|---|---|---|
+| Server | `BeamDisc-Server-…-windows-x64.zip` | `BeamDisc-Server-…-linux-x64.tar.gz` |
+| Client | `BeamDisc-Client-…-windows-x64.zip` | `BeamDisc-Client-…-linux-x64.tar.gz` |
+
+The Linux client needs Ubuntu 24.04 or newer (or another distribution with
+glibc 2.39 or newer). The Linux server runs on any 64-bit Linux.
+
+### 2. Start the server
+
+- **Windows:** unzip it to a folder of its own and double-click
+  `beamdisc.exe`. Allow it through Windows Firewall when asked (private
+  networks), so other devices can reach it.
+- **Linux:** unpack it and run `./beamdisc`.
+
+Keep the server window open while you watch. It keeps its data in a
+`beamdisc-data` folder next to where it was started, and listens on port
+18080. The first time, it prints a **setup code**; you'll need it in a moment
+(it is also saved in `beamdisc-data/setup-code.txt`).
+
+### 3. Set up from the client
+
+1. Unzip the client and run `beamdisc.exe` (Windows) or `./beamdisc` (Linux).
+   Keep every file in its folder together.
+2. Enter the server's address: its IP address on your network (for example
+   `192.168.1.20`), or `127.0.0.1` on the same computer.
+3. Enter the setup code, then your name and a password. This creates the
+   admin account.
+4. Open **Settings › Libraries › Add a library**, pick a folder of discs on
+   the server and give it a name. BeamDisc finds every disc image and disc
+   folder inside it.
+5. To let others in your home watch, add them under **Settings › Users**.
+   They then pick their profile when they connect.
+
+### 4. Watch
+
+Pick a disc to open its page, then:
+
+- **Authentic Play** starts the disc as a disc player would, with its own
+  warnings, trailers and menus.
+- **Fast Play** goes straight to the film.
+
+Use the arrow keys and Enter (or the mouse) on disc menus. **Settings ›
+Navigation** has a picture of the controls for keyboard and mouse, a remote
+or a gamepad, and **Settings › Interface** switches between the Desktop, TV
+and Mobile layouts.
+
+### Good to know
+
+- **Film information and posters** come from TMDB. Get a free API key at
+  [themoviedb.org](https://www.themoviedb.org/settings/api) and paste it in
+  **Settings › Film information**. Use **⋮ › Identify** on a disc page to
+  fix a match or pick the disc's region.
+- **Blu-ray Java (BD-J) menus** need Java 8 or newer installed on the
+  watching computer. Without it, those Blu-rays still play their films.
+- **Copy-protected discs** don't play. Encrypted DVDs are marked on the shelf;
+  rip them again without the protection.
+- **Outside your home network**, put the server behind an HTTPS reverse
+  proxy: on its own, it speaks plain HTTP.
+
 ## What it does
 
 - **Authentic Play:** starts the disc as a player would, with working DVD
@@ -39,19 +107,14 @@ security notes).
 | `build/` | Scripts to fetch sources and build libmpv and the clients |
 | `tests/mpv/` | Docker-based security and playback tests for the patched mpv |
 
-## Running the server
+## Server options
 
-```
-beamdisc --bind 0.0.0.0
-```
-
-It listens on port 18080. On first start it prints a one-time setup code;
-open the client, enter the server's address and the code, and create the
-admin account. Add libraries (folders of discs) in Settings › Libraries.
-Use `--bind 127.0.0.1` to accept connections from this computer only, and
-`--data <folder>` to choose where it keeps its data. The server speaks plain
-HTTP: on anything other than a home network, put it behind an HTTPS reverse
-proxy.
+| Option | Default | |
+|---|---|---|
+| `--port N` | 18080 | Port to listen on |
+| `--bind ADDRESS` | 0.0.0.0 | `127.0.0.1` accepts connections from this computer only |
+| `--data FOLDER` | `beamdisc-data` | Where accounts, libraries and the disc index are kept |
+| `--rescan-minutes N` | 15 | How often libraries are rescanned |
 
 ## Building
 
@@ -76,6 +139,11 @@ pwsh build/win/build_client.ps1
 **Linux client** (Docker; runs on Ubuntu 24.04 or newer):
 ```
 build/linux/build_in_docker.sh
+```
+
+**Release packages** (downloads, source archives and checksums):
+```
+build/package_release.sh <version>
 ```
 
 A TMDB API key can be built in by putting it in `build/tmdb_key.txt` (never

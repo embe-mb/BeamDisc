@@ -23,3 +23,4 @@ seeds.bin
 # Local experiments
 /spike/
 /build/linux/jars/
+/build/release/

@@ -1,0 +1,79 @@
+#!/bin/bash
+# Package a release from builds made at the tag: the downloads, the source
+# archives the GPL asks for, and SHA256SUMS. Output: build/release/<version>/.
+#   build/package_release.sh <version> [msys2 root]
+# Needs: server/dist (server/build_in_docker.sh), the Windows client Release
+# folder (build/win/build_client.ps1), build/linux/out (build/linux/build_in_docker.sh),
+# build/vendor (build/fetch_sources.sh) and the MSYS2 used for the Windows build.
+set -euo pipefail
+V=${1:?version, e.g. 0.1.0}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+MSYS=${2:-$ROOT/tools/msys64}
+OUT=$ROOT/build/release/$V
+STAGE=$(mktemp -d)
+rm -rf "$OUT"; mkdir -p "$OUT"
+cd "$ROOT"
+git rev-parse -q --verify "refs/tags/v$V" >/dev/null || { echo "tag v$V missing"; exit 1; }
+DOCS="LICENSE NOTICE.md"
+
+# Server
+mkdir -p "$STAGE/srv-win/BeamDisc-Server" "$STAGE/srv-lin/BeamDisc-Server"
+cp server/dist/beamdisc.exe.new "$STAGE/srv-win/BeamDisc-Server/beamdisc.exe"
+cp server/dist/beamdisc-linux-x64 "$STAGE/srv-lin/BeamDisc-Server/beamdisc"; chmod +x "$STAGE/srv-lin/BeamDisc-Server/beamdisc"
+for d in srv-win srv-lin; do cp $DOCS "$STAGE/$d/BeamDisc-Server/"; done
+(cd "$STAGE/srv-win" && zip -qr9 "$OUT/BeamDisc-Server-$V-windows-x64.zip" BeamDisc-Server)
+tar -C "$STAGE/srv-lin" -czf "$OUT/BeamDisc-Server-$V-linux-x64.tar.gz" BeamDisc-Server
+
+# Client
+mkdir -p "$STAGE/cli-win"
+cp -r client/build/windows/x64/runner/Release "$STAGE/cli-win/BeamDisc"
+cp $DOCS "$STAGE/cli-win/BeamDisc/"
+(cd "$STAGE/cli-win" && zip -qr9 "$OUT/BeamDisc-Client-$V-windows-x64.zip" BeamDisc)
+mkdir -p "$STAGE/cli-lin"
+tar -C "$STAGE/cli-lin" -xzf build/linux/out/beamdisc-linux-x64.tar.gz
+mv "$STAGE/cli-lin/beamdisc-linux-x64" "$STAGE/cli-lin/BeamDisc"
+cp $DOCS "$STAGE/cli-lin/BeamDisc/"
+tar -C "$STAGE/cli-lin" -czf "$OUT/BeamDisc-Client-$V-linux-x64.tar.gz" BeamDisc
+
+# Source: BeamDisc itself, at the tag
+git archive --format=tar.gz --prefix="BeamDisc-$V/" -o "$OUT/BeamDisc-$V-source.tar.gz" "v$V"
+
+# Source: third-party code built into the clients, as build/fetch_sources.sh
+# leaves it (BeamDisc patches applied), plus the original tarballs.
+T=$STAGE/tp/BeamDisc-$V-third-party-source
+mkdir -p "$T/libsrc"
+cp -r build/vendor/mpv-src "$T/"
+for d in libdvdnav libbluray libplacebo libdvdread-7.1.1 ffmpeg-9.1 ffmpeg-9.1.tar.xz libdvdread-7.1.1.tar.xz; do cp -r "build/vendor/libsrc/$d" "$T/libsrc/"; done
+find "$T" -name .git -prune -exec rm -rf {} + ; find "$T" \( -name '*.orig' -o -name '.wraplock' \) -delete
+cp -r patches "$T/patches"
+cat > "$T/README.md" <<TXT
+Third-party source code built into BeamDisc $V, as build/fetch_sources.sh
+fetches it: mpv, libdvdnav and FFmpeg with the patches in patches/ applied,
+and libbluray (with libudfread), libdvdread and libplacebo unchanged. The
+original FFmpeg and libdvdread tarballs are included as downloaded. Build
+scripts are in BeamDisc's own source archive (build/).
+TXT
+tar -C "$STAGE/tp" -cJf "$OUT/BeamDisc-$V-third-party-source.tar.xz" "BeamDisc-$V-third-party-source"
+
+# Source: the copyleft MSYS2 packages whose DLLs the Windows client bundles
+M=$STAGE/ms/BeamDisc-$V-windows-msys2-source
+mkdir -p "$M"
+MSYSTEM=UCRT64 "$MSYS/usr/bin/bash" -lc "cd '$(cygpath -u "$ROOT" 2>/dev/null || echo "$ROOT")'; for d in \$(ls client/build/windows/x64/runner/Release/*.dll | xargs -n1 basename); do
+    case \$d in libmpv-2.dll|avcodec-63.dll|libbluray-4.dll|libdvdnav-4.dll|libdvdread-8.dll) continue;; esac
+    p=\$(pacman -Qqo /ucrt64/bin/\$d 2>/dev/null) || continue
+    v=\$(pacman -Q \$p | cut -d' ' -f2); b=\$(sed -n '/%BASE%/{n;p}' /var/lib/pacman/local/\$p-\$v/desc)
+    l=\$(pacman -Qi \$p | sed -n 's/^Licenses *: //p'); echo \"\$b|\$v|\$l\"; done | sort -u" > "$STAGE/msys.txt"
+grep -iE "GPL|MPL|libx264" "$STAGE/msys.txt" | grep -viE "GCC-exception" | cut -d'|' -f1,2 | sort -u > "$STAGE/msys-copyleft.txt"
+while IFS='|' read -r b v; do
+  curl -fsSL -o "$M/$b-$v.src.tar.zst" "https://repo.msys2.org/mingw/sources/$b-$v.src.tar.zst"
+done < "$STAGE/msys-copyleft.txt"
+{ echo "Sources (MSYS2 source packages: upstream tarball, PKGBUILD and patches) of the"
+  echo "copyleft-licensed libraries the BeamDisc $V Windows client bundles from MSYS2."
+  echo "From https://repo.msys2.org/mingw/sources/. Every bundled package and its"
+  echo "license is listed below; permissively licensed ones are at the same address."
+  echo; echo "package|version|license"; cat "$STAGE/msys.txt"; } > "$M/README.txt"
+tar -C "$STAGE/ms" -cf "$OUT/BeamDisc-$V-windows-msys2-source.tar" "BeamDisc-$V-windows-msys2-source"
+
+(cd "$OUT" && sha256sum BeamDisc-* > SHA256SUMS.txt)
+rm -rf "$STAGE"
+ls -la "$OUT"

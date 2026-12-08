@@ -46,6 +46,11 @@ if [ ! -d libsrc/libbluray ]; then
   fetch_git libsrc/libbluray https://code.videolan.org/videolan/libbluray.git 9a9f9c7c10c911dcf5bb95548947b5047c72159d
   fetch_git libsrc/libbluray/contrib/libudfread https://code.videolan.org/videolan/libudfread.git 139a2194525f2745b98a98e4d8fa627d07440176
 fi
+# libplacebo: the Linux build only (Ubuntu 24.04's is too old for mpv 0.42).
+if [ ! -d libsrc/libplacebo ]; then
+  git -c advice.detachedHead=false clone -q --depth 1 --branch v7.387.0 --recurse-submodules --shallow-submodules     https://code.videolan.org/videolan/libplacebo.git libsrc/libplacebo
+  [ "$(git -C libsrc/libplacebo rev-parse HEAD)" = 275f7dea27924cdd34ab2e6c20e448b6bc4fab65 ] || { echo "libplacebo: wrong commit"; exit 1; }
+fi
 fetch_tarball libdvdread-7.1.1 https://download.videolan.org/pub/videolan/libdvdread/7.1.1/libdvdread-7.1.1.tar.xz a0d47876548bec806774bbf8dbf20bb19ba139464383156b32eb8e59915b90a9
 if [ ! -d libsrc/ffmpeg-9.1 ]; then
   fetch_tarball ffmpeg-9.1 https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433

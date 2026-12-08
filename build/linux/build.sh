@@ -44,10 +44,7 @@ build libdvdread /src/libsrc/libdvdread-7.1.1 -Dlibdvdcss=disabled -Denable_docs
 build libdvdnav /src/libsrc/libdvdnav -Denable_docs=false -Denable_examples=false
 # libplacebo 7.387 (mpv 0.42 needs it; Ubuntu 24.04 has 6.338). OpenGL only:
 # BeamDisc draws video through libmpv's OpenGL render API.
-if [ ! -d "$WORK/libplacebo-src" ]; then
-  git clone -q --depth 1 --branch v7.387.0 --recurse-submodules --shallow-submodules     https://code.videolan.org/videolan/libplacebo.git "$WORK/libplacebo-src"
-fi
-build libplacebo "$WORK/libplacebo-src" -Dvulkan=disabled -Dopengl=enabled -Dd3d11=disabled   -Dshaderc=disabled -Dglslang=disabled -Dlcms=enabled -Ddemos=false -Dtests=false -Dbench=false -Dfuzz=false
+build libplacebo /src/libsrc/libplacebo -Dvulkan=disabled -Dopengl=enabled -Dd3d11=disabled   -Dshaderc=disabled -Dglslang=disabled -Dlcms=enabled -Ddemos=false -Dtests=false -Dbench=false -Dfuzz=false
 build mpv /src/mpv-src -Dlibmpv=true -Dcplayer=false -Dtests=false \
   -Ddvdnav=enabled -Dlibbluray=enabled -Ddvda=enabled -Dlibcurl=disabled \
   -Dgl=enabled -Degl=enabled -Dx11=disabled -Dwayland=disabled -Dvaapi=auto \
