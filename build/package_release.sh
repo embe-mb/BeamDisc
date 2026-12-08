@@ -21,19 +21,19 @@ mkdir -p "$STAGE/srv-win/BeamDisc-Server" "$STAGE/srv-lin/BeamDisc-Server"
 cp server/dist/beamdisc.exe.new "$STAGE/srv-win/BeamDisc-Server/beamdisc.exe"
 cp server/dist/beamdisc-linux-x64 "$STAGE/srv-lin/BeamDisc-Server/beamdisc"; chmod +x "$STAGE/srv-lin/BeamDisc-Server/beamdisc"
 for d in srv-win srv-lin; do cp $DOCS "$STAGE/$d/BeamDisc-Server/"; done
-(cd "$STAGE/srv-win" && zip -qr9 "$OUT/BeamDisc-Server-$V-windows-x64.zip" BeamDisc-Server)
-tar -C "$STAGE/srv-lin" -czf "$OUT/BeamDisc-Server-$V-linux-x64.tar.gz" BeamDisc-Server
+(cd "$STAGE/srv-win" && python -I -m zipfile -c "$OUT/BeamDisc-Server-$V-windows-x64.zip" BeamDisc-Server)
+(cd "$STAGE/srv-lin" && python -I "$ROOT/build/tarball.py" "$OUT/BeamDisc-Server-$V-linux-x64.tar.gz" BeamDisc-Server)
 
 # Client
 mkdir -p "$STAGE/cli-win"
 cp -r client/build/windows/x64/runner/Release "$STAGE/cli-win/BeamDisc"
 cp $DOCS "$STAGE/cli-win/BeamDisc/"
-(cd "$STAGE/cli-win" && zip -qr9 "$OUT/BeamDisc-Client-$V-windows-x64.zip" BeamDisc)
+(cd "$STAGE/cli-win" && python -I -m zipfile -c "$OUT/BeamDisc-Client-$V-windows-x64.zip" BeamDisc)
 mkdir -p "$STAGE/cli-lin"
 tar -C "$STAGE/cli-lin" -xzf build/linux/out/beamdisc-linux-x64.tar.gz
 mv "$STAGE/cli-lin/beamdisc-linux-x64" "$STAGE/cli-lin/BeamDisc"
 cp $DOCS "$STAGE/cli-lin/BeamDisc/"
-tar -C "$STAGE/cli-lin" -czf "$OUT/BeamDisc-Client-$V-linux-x64.tar.gz" BeamDisc
+(cd "$STAGE/cli-lin" && python -I "$ROOT/build/tarball.py" "$OUT/BeamDisc-Client-$V-linux-x64.tar.gz" BeamDisc)
 
 # Source: BeamDisc itself, at the tag
 git archive --format=tar.gz --prefix="BeamDisc-$V/" -o "$OUT/BeamDisc-$V-source.tar.gz" "v$V"
@@ -53,7 +53,7 @@ and libbluray (with libudfread), libdvdread and libplacebo unchanged. The
 original FFmpeg and libdvdread tarballs are included as downloaded. Build
 scripts are in BeamDisc's own source archive (build/).
 TXT
-tar -C "$STAGE/tp" -cJf "$OUT/BeamDisc-$V-third-party-source.tar.xz" "BeamDisc-$V-third-party-source"
+(cd "$STAGE/tp" && python -I "$ROOT/build/tarball.py" "$OUT/BeamDisc-$V-third-party-source.tar.xz" "BeamDisc-$V-third-party-source")
 
 # Source: the copyleft MSYS2 packages whose DLLs the Windows client bundles
 M=$STAGE/ms/BeamDisc-$V-windows-msys2-source
@@ -72,7 +72,7 @@ done < "$STAGE/msys-copyleft.txt"
   echo "From https://repo.msys2.org/mingw/sources/. Every bundled package and its"
   echo "license is listed below; permissively licensed ones are at the same address."
   echo; echo "package|version|license"; cat "$STAGE/msys.txt"; } > "$M/README.txt"
-tar -C "$STAGE/ms" -cf "$OUT/BeamDisc-$V-windows-msys2-source.tar" "BeamDisc-$V-windows-msys2-source"
+(cd "$STAGE/ms" && python -I "$ROOT/build/tarball.py" "$OUT/BeamDisc-$V-windows-msys2-source.tar" "BeamDisc-$V-windows-msys2-source")
 
 (cd "$OUT" && sha256sum BeamDisc-* > SHA256SUMS.txt)
 rm -rf "$STAGE"
