@@ -1,0 +1,528 @@
+From ad0e61c4109b9d336dcd3ad8c031968aaf8a40c7 Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 02:24:45 +0000
+Subject: [PATCH] avcodec/dvdsubdec: support CHG_COLCON and subpictures that
+ change while shown
+
+The decoder stopped at the first command it did not know, so CHG_COLCON
+(command 0x07) and everything after it in its control sequence was lost,
+and it took a subpicture's colours from the control sequence that set its
+bitmap, ignoring later ones. Discs author fades and staged reveals this
+way: a subpicture starting at contrast 0 and raised by CHG_COLCON never
+appeared at all.
+
+- Parse CHG_COLCON (bounded by its own size and the packet) and apply its
+  line and pixel controls: each region gets 4 palette entries of its own
+  after the subpicture's 4 (at most 62 regions, 252 entries).
+- Split a subpicture into states at every control sequence that changes
+  colours, contrast, area, bitmap or CHG_COLCON while it is shown (at most
+  64), and return them one per call: the first for the packet, the others
+  when drained (AV_CODEC_CAP_DELAY). A new packet discards what is left.
+- Changes after the stop command no longer apply to what is shown.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libavcodec/dvdsubdec.c | 320 ++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 283 insertions(+), 37 deletions(-)
+
+diff --git a/libavcodec/dvdsubdec.c b/libavcodec/dvdsubdec.c
+index 9f9845b..508ca0c 100644
+--- a/libavcodec/dvdsubdec.c
++++ b/libavcodec/dvdsubdec.c
+@@ -32,6 +32,22 @@
+ #include "libavutil/opt.h"
+ #include "libavutil/bswap.h"
+ 
++/* Control sequences (SP_DCSQ) of one subpicture whose timing is honoured.
++ * A subpicture whose colours or contrast change while it is shown, e.g. a
++ * fade done with CHG_COLCON, is returned as one subtitle per state: the
++ * first from the packet, the others from draining calls (AV_CODEC_CAP_DELAY). */
++#define MAX_DCSQ 64
++/* CHG_COLCON regions per subpicture: each gets 4 palette entries after the
++ * subpicture's own 4, so at most 4 + 4 * 62 = 252 < 256 entries. */
++#define MAX_COLCON_REGIONS 62
++
++typedef struct DVDSubTimeline {
++    int     count;              /* control sequences recorded */
++    int     date[MAX_DCSQ];     /* SP_DCSQ_STM, in 1024/90000 s */
++    uint8_t changes[MAX_DCSQ];  /* sets colours, contrast or CHG_COLCON */
++    int     start, stop;        /* dates of the first STA_DSP / STP_DSP, or -1 */
++} DVDSubTimeline;
++
+ typedef struct DVDSubContext
+ {
+   AVClass *class;
+@@ -45,6 +61,16 @@ typedef struct DVDSubContext
+   int      buf_size;
+   int      forced_subs_only;
+   uint8_t  used_color[256];
++
++  /* The states of the current subpicture still to be returned. */
++  uint8_t *anim_buf;
++  int      anim_size;
++  int      anim_count, anim_next;
++  int      anim_last[MAX_DCSQ];   /* last control sequence applied */
++  int      anim_start[MAX_DCSQ];  /* dates */
++  int      anim_end[MAX_DCSQ];    /* date, or -1 for none */
++  uint8_t  anim_colormap[4];      /* colormap and alpha before the subpicture */
++  uint8_t  anim_alpha[256];
+ } DVDSubContext;
+ 
+ static void yuv_a_to_rgba(const uint8_t *ycbcr, const uint8_t *alpha, uint32_t *rgba, int num_values)
+@@ -200,6 +226,78 @@ static void guess_palette(DVDSubContext* ctx,
+     }
+ }
+ 
++/* CHG_COLCON: colours and contrast for parts of the subpicture. The data is
++ * a list of line controls (LN_CTLI: first line, number of pixel controls,
++ * last line), each followed by its pixel controls (PX_CTLI: first column,
++ * colours, contrast; a control covers the columns up to the next one), ended
++ * by 0x0fffffff. Lines and columns are screen coordinates, like the display
++ * area. Pixels of a region are moved to the region's own 4 palette entries;
++ * pixels in no region keep the subpicture's colours. */
++static void apply_colcon(DVDSubContext *ctx, AVSubtitleRect *rect,
++                         const uint8_t *p, int len)
++{
++    const uint8_t *end = p + len;
++    uint32_t *pal = (uint32_t *)rect->data[1];
++    uint8_t *bitmap = rect->data[0];
++    int regions = 0;
++
++    while (end - p >= 4) {
++        uint32_t ln = AV_RB32(p);
++        int first_line, last_line, n;
++
++        if (ln == 0x0fffffff)
++            break;
++        p += 4;
++        first_line = (ln >> 16) & 0xfff;
++        n          = (ln >> 12) & 0xf;
++        last_line  = ln & 0xfff;
++        if (n < 1 || n > 8 || end - p < 6 * n)
++            break;
++        for (int j = 0; j < n; j++) {
++            const uint8_t *px = p + 6 * j;
++            int first_col = AV_RB16(px) & 0xfff;
++            int last_col  = j + 1 < n ? (AV_RB16(px + 6) & 0xfff) - 1 : INT_MAX;
++            int y0 = FFMAX(first_line, rect->y), y1 = FFMIN(last_line, rect->y + rect->h - 1);
++            int x0 = FFMAX(first_col, rect->x),  x1 = FFMIN(last_col, rect->x + rect->w - 1);
++            uint8_t colormap[4], alpha[4];
++            int base = 4 + 4 * regions;
++
++            if (regions >= MAX_COLCON_REGIONS)
++                return;
++            colormap[3] = px[2] >> 4;
++            colormap[2] = px[2] & 0x0f;
++            colormap[1] = px[3] >> 4;
++            colormap[0] = px[3] & 0x0f;
++            alpha[3]    = px[4] >> 4;
++            alpha[2]    = px[4] & 0x0f;
++            alpha[1]    = px[5] >> 4;
++            alpha[0]    = px[5] & 0x0f;
++            for (int i = 0; i < 4; i++) {
++                /* Without the disc's palette, keep the guessed colours. */
++                uint32_t rgb = ctx->has_palette ? ctx->palette[colormap[i]] : pal[i];
++                pal[base + i] = (rgb & 0x00ffffff) | ((alpha[i] * 17U) << 24);
++            }
++            for (int y = y0; y <= y1; y++) {
++                uint8_t *row = bitmap + (y - rect->y) * rect->linesize[0];
++                for (int x = x0; x <= x1; x++) {
++                    if (row[x - rect->x] < 4)
++                        row[x - rect->x] += base;
++                }
++            }
++            regions++;
++        }
++        p += 6 * n;
++    }
++    if (regions) {
++        rect->nb_colors = 4 + 4 * regions;
++        memset(ctx->used_color, 0, sizeof(ctx->used_color));
++        for (int y = 0; y < rect->h; y++) {
++            for (int x = 0; x < rect->w; x++)
++                ctx->used_color[bitmap[y * rect->linesize[0] + x]] = 1;
++        }
++    }
++}
++
+ static void reset_rects(AVSubtitle *sub_header)
+ {
+     int i;
+@@ -217,8 +315,12 @@ static void reset_rects(AVSubtitle *sub_header)
+ 
+ #define READ_OFFSET(a) (big_offsets ? AV_RB32(a) : AV_RB16(a))
+ 
++/* Apply the control sequences up to and including number last_dcsq, and
++ * decode the bitmap they set. With last_dcsq < 0 nothing is applied: the
++ * timeline is recorded in tl, and is_menu is returned. */
+ static int decode_dvd_subtitles(void *logctx, DVDSubContext *ctx,
+-                                AVSubtitle *sub_header, const uint8_t *buf, int buf_size)
++                                AVSubtitle *sub_header, const uint8_t *buf, int buf_size,
++                                int last_dcsq, DVDSubTimeline *tl)
+ {
+     int cmd_pos, pos, cmd, x1, y1, x2, y2, next_cmd_pos;
+     int big_offsets, offset_size, is_8bit = 0;
+@@ -229,6 +331,8 @@ static int decode_dvd_subtitles(void *logctx, DVDSubContext *ctx,
+     int is_menu = 0;
+     uint32_t size;
+     int64_t offset1, offset2;
++    int dcsq = 0, apply, changes;
++    int colcon_pos = -1, colcon_len = 0;
+ 
+     if (buf_size < 10)
+         return -1;
+@@ -263,6 +367,8 @@ static int decode_dvd_subtitles(void *logctx, DVDSubContext *ctx,
+         offset1 = -1;
+         offset2 = -1;
+         x1 = y1 = x2 = y2 = 0;
++        apply = dcsq <= last_dcsq;
++        changes = 0;
+         while (pos < buf_size) {
+             cmd = buf[pos++];
+             ff_dlog(logctx, "cmd=%02x\n", cmd);
+@@ -270,33 +376,47 @@ static int decode_dvd_subtitles(void *logctx, DVDSubContext *ctx,
+             case 0x00:
+                 /* menu subpicture */
+                 is_menu = 1;
++                if (tl && tl->start < 0)
++                    tl->start = date;
+                 break;
+             case 0x01:
+                 /* set start date */
+-                sub_header->start_display_time = (date << 10) / 90;
++                if (apply)
++                    sub_header->start_display_time = (date << 10) / 90;
++                if (tl && tl->start < 0)
++                    tl->start = date;
+                 break;
+             case 0x02:
+                 /* set end date */
+-                sub_header->end_display_time = (date << 10) / 90;
++                if (apply)
++                    sub_header->end_display_time = (date << 10) / 90;
++                if (tl && tl->stop < 0)
++                    tl->stop = date;
+                 break;
+             case 0x03:
+                 /* set colormap */
+                 if ((buf_size - pos) < 2)
+                     goto fail;
+-                colormap[3] = buf[pos] >> 4;
+-                colormap[2] = buf[pos] & 0x0f;
+-                colormap[1] = buf[pos + 1] >> 4;
+-                colormap[0] = buf[pos + 1] & 0x0f;
++                if (apply) {
++                    colormap[3] = buf[pos] >> 4;
++                    colormap[2] = buf[pos] & 0x0f;
++                    colormap[1] = buf[pos + 1] >> 4;
++                    colormap[0] = buf[pos + 1] & 0x0f;
++                }
++                changes = 1;
+                 pos += 2;
+                 break;
+             case 0x04:
+                 /* set alpha */
+                 if ((buf_size - pos) < 2)
+                     goto fail;
+-                alpha[3] = buf[pos] >> 4;
+-                alpha[2] = buf[pos] & 0x0f;
+-                alpha[1] = buf[pos + 1] >> 4;
+-                alpha[0] = buf[pos + 1] & 0x0f;
++                if (apply) {
++                    alpha[3] = buf[pos] >> 4;
++                    alpha[2] = buf[pos] & 0x0f;
++                    alpha[1] = buf[pos + 1] >> 4;
++                    alpha[0] = buf[pos + 1] & 0x0f;
++                }
++                changes = 1;
+                 pos += 2;
+                 ff_dlog(logctx, "alpha=%x%x%x%x\n", alpha[0],alpha[1],alpha[2],alpha[3]);
+                 break;
+@@ -311,6 +431,7 @@ static int decode_dvd_subtitles(void *logctx, DVDSubContext *ctx,
+                 if (cmd & 0x80)
+                     is_8bit = 1;
+                 ff_dlog(logctx, "x1=%d x2=%d y1=%d y2=%d\n", x1, x2, y1, y2);
++                changes = 1;
+                 pos += 6;
+                 break;
+             case 0x06:
+@@ -319,6 +440,7 @@ static int decode_dvd_subtitles(void *logctx, DVDSubContext *ctx,
+                 offset1 = AV_RB16(buf + pos);
+                 offset2 = AV_RB16(buf + pos + 2);
+                 ff_dlog(logctx, "offset1=0x%04"PRIx64" offset2=0x%04"PRIx64"\n", offset1, offset2);
++                changes = 1;
+                 pos += 4;
+                 break;
+             case 0x86:
+@@ -327,22 +449,44 @@ static int decode_dvd_subtitles(void *logctx, DVDSubContext *ctx,
+                 offset1 = AV_RB32(buf + pos);
+                 offset2 = AV_RB32(buf + pos + 4);
+                 ff_dlog(logctx, "offset1=0x%04"PRIx64" offset2=0x%04"PRIx64"\n", offset1, offset2);
++                changes = 1;
+                 pos += 8;
+                 break;
+ 
++            case 0x07: {
++                /* CHG_COLCON: its size counts its own two bytes */
++                int len;
++                if ((buf_size - pos) < 2)
++                    goto fail;
++                len = AV_RB16(buf + pos);
++                if (len < 2 || len > buf_size - pos)
++                    goto fail;
++                if (apply) {
++                    colcon_pos = pos + 2;
++                    colcon_len = len - 2;
++                }
++                changes = 1;
++                pos += len;
++                break;
++            }
+             case 0x83:
+                 /* HD set palette */
+                 if ((buf_size - pos) < 768)
+                     goto fail;
+-                yuv_palette = buf + pos;
++                if (apply)
++                    yuv_palette = buf + pos;
++                changes = 1;
+                 pos += 768;
+                 break;
+             case 0x84:
+                 /* HD set contrast (alpha) */
+                 if ((buf_size - pos) < 256)
+                     goto fail;
+-                for (i = 0; i < 256; i++)
+-                    alpha[i] = 0xFF - buf[pos+i];
++                if (apply) {
++                    for (i = 0; i < 256; i++)
++                        alpha[i] = 0xFF - buf[pos+i];
++                }
++                changes = 1;
+                 pos += 256;
+                 break;
+ 
+@@ -357,7 +501,13 @@ static int decode_dvd_subtitles(void *logctx, DVDSubContext *ctx,
+         if (offset1 >= buf_size || offset2 >= buf_size)
+             goto fail;
+ 
+-        if (offset1 >= 0 && offset2 >= 0) {
++        if (tl && dcsq < MAX_DCSQ) {
++            tl->date[dcsq]    = date;
++            tl->changes[dcsq] = changes;
++            tl->count         = dcsq + 1;
++        }
++
++        if (apply && offset1 >= 0 && offset2 >= 0) {
+             int w, h;
+             uint8_t *bitmap;
+ 
+@@ -390,18 +540,7 @@ static int decode_dvd_subtitles(void *logctx, DVDSubContext *ctx,
+                 sub_header->rects[0]->data[1] = av_mallocz(AVPALETTE_SIZE);
+                 if (!sub_header->rects[0]->data[1])
+                     goto fail;
+-                if (is_8bit) {
+-                    if (!yuv_palette)
+-                        goto fail;
+-                    sub_header->rects[0]->nb_colors = 256;
+-                    yuv_a_to_rgba(yuv_palette, alpha,
+-                                  (uint32_t *)sub_header->rects[0]->data[1],
+-                                  256);
+-                } else {
+-                    sub_header->rects[0]->nb_colors = 4;
+-                    guess_palette(ctx, (uint32_t*)sub_header->rects[0]->data[1],
+-                                  0xffffff);
+-                }
++                sub_header->rects[0]->nb_colors = is_8bit ? 256 : 4;
+                 sub_header->rects[0]->x = x1;
+                 sub_header->rects[0]->y = y1;
+                 sub_header->rects[0]->w = w;
+@@ -418,9 +557,24 @@ static int decode_dvd_subtitles(void *logctx, DVDSubContext *ctx,
+         if (next_cmd_pos == cmd_pos)
+             break;
+         cmd_pos = next_cmd_pos;
++        dcsq++;
+     }
+-    if (sub_header->num_rects > 0)
++    if (last_dcsq < 0)
+         return is_menu;
++    if (sub_header->num_rects > 0) {
++        AVSubtitleRect *rect = sub_header->rects[0];
++        /* The colours of the state: after every applied control sequence. */
++        if (rect->nb_colors == 256) {
++            if (!yuv_palette)
++                goto fail;
++            yuv_a_to_rgba(yuv_palette, alpha, (uint32_t *)rect->data[1], 256);
++        } else {
++            guess_palette(ctx, (uint32_t *)rect->data[1], 0xffffff);
++            if (colcon_pos >= 0)
++                apply_colcon(ctx, rect, buf + colcon_pos, colcon_len);
++        }
++        return is_menu;
++    }
+  fail:
+     reset_rects(sub_header);
+     return -1;
+@@ -515,6 +669,71 @@ static int append_to_cached_buf(AVCodecContext *avctx,
+     return 0;
+ }
+ 
++static void clear_states(DVDSubContext *ctx)
++{
++    av_freep(&ctx->anim_buf);
++    ctx->anim_size  = 0;
++    ctx->anim_count = 0;
++    ctx->anim_next  = 0;
++}
++
++/* Split the subpicture into states: from its start, a new one at every
++ * control sequence that changes colours or contrast while it is shown. */
++static void plan_states(DVDSubContext *ctx, const DVDSubTimeline *tl)
++{
++    int start = tl->start >= 0 ? tl->start : 0;
++    int n = 0;
++
++    ctx->anim_start[n++] = start;
++    for (int k = 0; k < tl->count && n < MAX_DCSQ; k++) {
++        int d = tl->date[k];
++        if (tl->changes[k] && d > ctx->anim_start[n - 1] && (tl->stop < 0 || d < tl->stop))
++            ctx->anim_start[n++] = d;
++    }
++    for (int i = 0; i < n; i++) {
++        /* All control sequences due by the state's start apply. */
++        int last = 0;
++        for (int k = 0; k < tl->count; k++) {
++            if (tl->date[k] <= ctx->anim_start[i])
++                last = k;
++        }
++        ctx->anim_last[i] = last;
++        ctx->anim_end[i]  = i + 1 < n ? ctx->anim_start[i + 1] : tl->stop;
++    }
++    ctx->anim_count = n;
++    ctx->anim_next  = 0;
++}
++
++/* Return the next state that shows anything. 1 if sub was set. */
++static int next_state(AVCodecContext *avctx, AVSubtitle *sub,
++                      const uint8_t *buf, int buf_size)
++{
++    DVDSubContext *ctx = avctx->priv_data;
++
++    while (ctx->anim_next < ctx->anim_count) {
++        int i = ctx->anim_next++;
++        int is_menu;
++
++        memcpy(ctx->colormap, ctx->anim_colormap, sizeof(ctx->colormap));
++        memcpy(ctx->alpha, ctx->anim_alpha, sizeof(ctx->alpha));
++        reset_rects(sub);
++        is_menu = decode_dvd_subtitles(avctx, ctx, sub, buf, buf_size,
++                                       ctx->anim_last[i], NULL);
++        if (is_menu < 0 ||
++            (!is_menu && find_smallest_bounding_rectangle(ctx, sub) == 0) ||
++            (ctx->forced_subs_only && !(sub->rects[0]->flags & AV_SUBTITLE_FLAG_FORCED))) {
++            reset_rects(sub);
++            continue;
++        }
++        if (ctx->anim_count > 1 || ctx->anim_start[i] > 0)
++            sub->start_display_time = (ctx->anim_start[i] << 10) / 90;
++        if (ctx->anim_end[i] >= 0)
++            sub->end_display_time = (ctx->anim_end[i] << 10) / 90;
++        return 1;
++    }
++    return 0;
++}
++
+ static int dvdsub_decode(AVCodecContext *avctx, AVSubtitle *sub,
+                          int *data_size, const AVPacket *avpkt)
+ {
+@@ -523,6 +742,19 @@ static int dvdsub_decode(AVCodecContext *avctx, AVSubtitle *sub,
+     int buf_size = avpkt->size;
+     int appended = 0;
+     int is_menu;
++    DVDSubTimeline tl = { .start = -1, .stop = -1 };
++
++    *data_size = 0;
++    if (!buf_size) {
++        /* Draining: the next state of an animated subpicture. */
++        if (ctx->anim_buf && next_state(avctx, sub, ctx->anim_buf, ctx->anim_size))
++            *data_size = 1;
++        else
++            clear_states(ctx);
++        return 0;
++    }
++    /* A new subpicture replaces what was left of the previous one. */
++    clear_states(ctx);
+ 
+     if (ctx->buf_size) {
+         int ret = append_to_cached_buf(avctx, buf, buf_size);
+@@ -535,7 +767,9 @@ static int dvdsub_decode(AVCodecContext *avctx, AVSubtitle *sub,
+         appended = 1;
+     }
+ 
+-    is_menu = decode_dvd_subtitles(avctx, ctx, sub, buf, buf_size);
++    memcpy(ctx->anim_colormap, ctx->colormap, sizeof(ctx->colormap));
++    memcpy(ctx->anim_alpha, ctx->alpha, sizeof(ctx->alpha));
++    is_menu = decode_dvd_subtitles(avctx, ctx, sub, buf, buf_size, -1, &tl);
+     if (is_menu == AVERROR(EAGAIN)) {
+         *data_size = 0;
+         return appended ? 0 : append_to_cached_buf(avctx, buf, buf_size);
+@@ -543,20 +777,23 @@ static int dvdsub_decode(AVCodecContext *avctx, AVSubtitle *sub,
+ 
+     if (is_menu < 0) {
+         ctx->buf_size = 0;
+-    no_subtitle:
+         reset_rects(sub);
+         *data_size = 0;
+-
+         return buf_size;
+     }
+-    if (!is_menu && find_smallest_bounding_rectangle(ctx, sub) == 0)
+-        goto no_subtitle;
+-
+-    if (ctx->forced_subs_only && !(sub->rects[0]->flags & AV_SUBTITLE_FLAG_FORCED))
+-        goto no_subtitle;
+ 
++    plan_states(ctx, &tl);
++    if (ctx->anim_count > 1) {
++        ctx->anim_buf = av_memdup(buf, buf_size);
++        if (ctx->anim_buf)
++            ctx->anim_size = buf_size;
++        else
++            ctx->anim_count = 1; /* show the first state only */
++    }
++    *data_size = next_state(avctx, sub, buf, buf_size);
+     ctx->buf_size = 0;
+-    *data_size = 1;
++    if (ctx->anim_next >= ctx->anim_count)
++        clear_states(ctx);
+     return buf_size;
+ }
+ 
+@@ -691,6 +928,13 @@ static av_cold void dvdsub_flush(AVCodecContext *avctx)
+ {
+     DVDSubContext *ctx = avctx->priv_data;
+     ctx->buf_size = 0;
++    clear_states(ctx);
++}
++
++static av_cold int dvdsub_close(AVCodecContext *avctx)
++{
++    clear_states(avctx->priv_data);
++    return 0;
+ }
+ 
+ #define OFFSET(field) offsetof(DVDSubContext, field)
+@@ -714,8 +958,10 @@ const FFCodec ff_dvdsub_decoder = {
+     .p.type         = AVMEDIA_TYPE_SUBTITLE,
+     .p.id           = AV_CODEC_ID_DVD_SUBTITLE,
+     .priv_data_size = sizeof(DVDSubContext),
++    .p.capabilities = AV_CODEC_CAP_DELAY,
+     .init           = dvdsub_init,
+     FF_CODEC_DECODE_SUB_CB(dvdsub_decode),
+     .flush          = dvdsub_flush,
++    .close          = dvdsub_close,
+     .p.priv_class   = &dvdsub_class,
+ };
+-- 
+2.54.0.windows.1
+

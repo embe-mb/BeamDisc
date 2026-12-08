@@ -1,0 +1,3 @@
+FROM beamdisc-mpvtest
+RUN pacman -Sy --noconfirm --needed jre8-openjdk libxtst libxi libxrender fontconfig ttf-dejavu && pacman -Scc --noconfirm
+ENV JAVA_HOME=/usr/lib/jvm/java-8-openjdk/jre

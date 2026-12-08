@@ -1,0 +1,44 @@
+From 52a8345aec9dfbd42a933bd626d0b1cd707f96ba Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Mon, 07 Dec 2026 08:14:48 +0000
+Subject: [PATCH] cpxm: don't fstat() a stream handle in dvdcpxm_init()
+
+A dvdcss handle opened with dvdcss_open_stream() has i_fd == -1. When
+dvdcpxm_init() is called without a media key block (libdvdread does this
+for any disc with an AUDIO_TS folder but no DVDAUDIO.MKB, which includes
+most unencrypted DVD-Video images), it calls fstat(-1) to look the device
+up in the CPxM cache.
+
+That is only an error return on most C runtimes, but the Windows UCRT
+treats it as an invalid parameter. In programs built with MSVC, the
+default invalid parameter handler terminates the process
+(STATUS_STACK_BUFFER_OVERRUN, 0xC0000409). MinGW programs install a
+handler that returns instead, which hides the bug.
+
+Return early for stream handles: there is no device to look up.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/libdvdcpxm.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/libdvdcpxm.c b/src/libdvdcpxm.c
+index d28ff74..6a22446 100644
+--- a/src/libdvdcpxm.c
++++ b/src/libdvdcpxm.c
+@@ -537,6 +537,12 @@ LIBDVDCSS_EXPORT int dvdcpxm_init( dvdcss_t dvdcss, uint8_t *p_input )
+     {
+         cpxm_cache *cpxm_iterator = g_cpxm_cache;
+         struct stat file_stat;
++        /* A handle opened with dvdcss_open_stream() has no file descriptor,
++         * so there is no device to look up in the cache. fstat(-1) is not
++         * just an error everywhere: the Windows C runtime treats it as an
++         * invalid parameter, which terminates MSVC-built programs. */
++        if ( dvdcss->i_fd < 0 )
++            return -1;
+         if ( fstat( dvdcss->i_fd, &file_stat ) != 0 )
+             return -1;
+         while ( cpxm_iterator != NULL )
+-- 
+2.54.0.windows.1
+

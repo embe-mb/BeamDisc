@@ -1,0 +1,272 @@
+import 'dart:io' show Platform;
+
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// The server this client talks to, remembered between launches.
+class SavedServer {
+  SavedServer(this.address, this.token);
+  final String address;
+  final String? token;
+
+  static const _kAddress = 'server.address';
+  static const _kToken = 'server.token';
+
+  static Future<SavedServer?> load() async {
+    final p = await SharedPreferences.getInstance();
+    final a = p.getString(_kAddress);
+    return a == null ? null : SavedServer(a, p.getString(_kToken));
+  }
+
+  Future<void> save() async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString(_kAddress, address);
+    if (token == null || token!.isEmpty) {
+      await p.remove(_kToken);
+    } else {
+      await p.setString(_kToken, token!);
+    }
+  }
+
+  static Future<void> forget() async {
+    final p = await SharedPreferences.getInstance();
+    await p.remove(_kAddress);
+    await p.remove(_kToken);
+  }
+}
+
+/// Where a DVD starts (a developer aid; Authentic Play is the whole disc).
+enum DvdStart {
+  /// Everything the disc plays first: warnings, trailers, intros.
+  wholeDisc,
+
+  /// Skip ahead to the disc's menu.
+  menu,
+}
+
+class PlaybackPrefs {
+  static const _kClosedCaptions = 'playback.closedCaptions';
+
+  /// List the closed captions MPEG-2 video carries among the subtitles.
+  static Future<bool> closedCaptions() async =>
+      (await SharedPreferences.getInstance()).getBool(_kClosedCaptions) ?? false;
+
+  static Future<void> setClosedCaptions(bool v) async =>
+      (await SharedPreferences.getInstance()).setBool(_kClosedCaptions, v);
+
+}
+
+/// Which player interface to use.
+enum UiMode {
+  /// Mobile on phones and tablets, Desktop on computers.
+  auto,
+
+  /// Touch: big buttons, double-tap to skip 10 s.
+  mobile,
+
+  /// Mouse and keyboard: a classic player bar, fullscreen.
+  desktop,
+
+  /// Remote or gamepad: a timeline on Up and a side menu on OK.
+  tv,
+}
+
+class InterfacePrefs {
+  static const _kMode = 'interface.mode';
+
+  static Future<UiMode> mode() async {
+    final p = await SharedPreferences.getInstance();
+    return UiMode.values.where((m) => m.name == p.getString(_kMode)).firstOrNull ?? UiMode.auto;
+  }
+
+  static Future<void> setMode(UiMode m) async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString(_kMode, m.name);
+  }
+
+  /// The interface to show now: the setting, with Automatic worked out
+  /// (Mobile on phones and tablets, Desktop on computers). Developer aid:
+  /// BEAMDISC_UI=tv|desktop|mobile overrides it.
+  static Future<UiMode> effective() async {
+    final env = UiMode.values.where((m) => m.name == Platform.environment['BEAMDISC_UI']).firstOrNull;
+    final m = env ?? await mode();
+    final phone = Platform.isAndroid || Platform.isIOS;
+    if (m == UiMode.tv || (m != UiMode.auto && !phone)) return m;
+    // Phones, tablets and TV boxes have no Desktop layout.
+    return phone ? UiMode.mobile : UiMode.desktop;
+  }
+}
+
+/// Deinterlacing: mpv's deinterlace option.
+enum Deinterlace {
+  /// Only frames the disc marks as interlaced (most DVDs of TV material,
+  /// some film DVDs, 1080i Blu-rays).
+  auto,
+
+  /// Every frame: for discs whose interlaced video isn't marked as such.
+  always,
+
+  /// Never.
+  off,
+}
+
+class VideoPrefs {
+  static const _kDeinterlace = 'video.deinterlace';
+
+  static Future<Deinterlace> deinterlace() async {
+    final p = await SharedPreferences.getInstance();
+    return Deinterlace.values.where((m) => m.name == p.getString(_kDeinterlace)).firstOrNull ?? Deinterlace.auto;
+  }
+
+  static Future<void> setDeinterlace(Deinterlace d) async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString(_kDeinterlace, d.name);
+  }
+
+  /// The value for mpv's deinterlace option.
+  static String mpvValue(Deinterlace d) => switch (d) {
+        Deinterlace.auto => 'auto',
+        Deinterlace.always => 'yes',
+        Deinterlace.off => 'no',
+      };
+}
+
+/// Film metadata from TMDB.
+class MetadataPrefs {
+  static const _kKey = 'metadata.tmdbKey';
+  static const _kAuto = 'metadata.autoMatch';
+
+  /// The user's own TMDB key, if they entered one (else the built-in one).
+  static Future<String> tmdbKey() async => (await SharedPreferences.getInstance()).getString(_kKey) ?? '';
+
+  static Future<void> setTmdbKey(String v) async {
+    final p = await SharedPreferences.getInstance();
+    v.trim().isEmpty ? await p.remove(_kKey) : await p.setString(_kKey, v.trim());
+  }
+
+  /// Look new discs up on TMDB by their names.
+  static Future<bool> autoMatch() async => (await SharedPreferences.getInstance()).getBool(_kAuto) ?? true;
+
+  static Future<void> setAutoMatch(bool v) async => (await SharedPreferences.getInstance()).setBool(_kAuto, v);
+}
+
+/// The text colour image subtitles (DVD and Blu-ray) are drawn in.
+enum SubColor {
+  /// The colours the disc sets.
+  disc('As on the disc', null),
+  white('White', 0xFFFFFFFF),
+  yellow('Yellow', 0xFFFFE14D),
+  grey('Light grey', 0xFFD0D0D0),
+  cyan('Cyan', 0xFF6FE3FF);
+
+  const SubColor(this.label, this.argb);
+  final String label;
+  final int? argb;
+
+  /// For mpv's sub-image-color option (#AARRGGBB), or null to leave it off.
+  String? get mpv => argb == null ? null : '#${argb!.toRadixString(16).padLeft(8, '0').toUpperCase()}';
+}
+
+/// How subtitles look during the film. Menus always keep the disc's own
+/// look, so their buttons line up and keep their colours.
+class SubtitlePrefs {
+  static const _kColor = 'subs.color';
+  static const _kScale = 'subs.scale';
+  static const _kPosition = 'subs.position';
+
+  static Future<SubColor> color() async {
+    final p = await SharedPreferences.getInstance();
+    return SubColor.values.where((c) => c.name == p.getString(_kColor)).firstOrNull ?? SubColor.disc;
+  }
+
+  static Future<void> setColor(SubColor c) async => (await SharedPreferences.getInstance()).setString(_kColor, c.name);
+
+  /// Size, 1.0 = as on the disc.
+  static Future<double> scale() async =>
+      ((await SharedPreferences.getInstance()).getDouble(_kScale) ?? 1.0).clamp(0.5, 2.0);
+
+  static Future<void> setScale(double v) async =>
+      (await SharedPreferences.getInstance()).setDouble(_kScale, v.clamp(0.5, 2.0));
+
+  /// How far up the picture they sit, 0 = where the disc puts them.
+  static Future<int> raise() async =>
+      ((await SharedPreferences.getInstance()).getInt(_kPosition) ?? 0).clamp(0, 25);
+
+  static Future<void> setRaise(int v) async =>
+      (await SharedPreferences.getInstance()).setInt(_kPosition, v.clamp(0, 25));
+}
+
+/// Smaller playback preferences.
+class PlayerPrefs {
+  static const _kSkip = 'player.skipButton';
+  static const _kRemember = 'player.rememberVolume';
+  static const _kVolume = 'player.volume';
+
+  /// Offer the Skip button during warnings, trailers and logos. Developer
+  /// aid: BEAMDISC_SKIP_BUTTON=0|1 overrides it.
+  static Future<bool> skipButton() async {
+    final env = Platform.environment['BEAMDISC_SKIP_BUTTON'];
+    if (env == '0' || env == '1') return env == '1';
+    return (await SharedPreferences.getInstance()).getBool(_kSkip) ?? true;
+  }
+
+  static Future<void> setSkipButton(bool v) async => (await SharedPreferences.getInstance()).setBool(_kSkip, v);
+
+  /// Start each film at the volume the last one ended at.
+  static Future<bool> rememberVolume() async => (await SharedPreferences.getInstance()).getBool(_kRemember) ?? true;
+
+  static Future<void> setRememberVolume(bool v) async =>
+      (await SharedPreferences.getInstance()).setBool(_kRemember, v);
+
+  static Future<double> volume() async =>
+      ((await SharedPreferences.getInstance()).getDouble(_kVolume) ?? 100).clamp(0, 130);
+
+  static Future<void> setVolume(double v) async =>
+      (await SharedPreferences.getInstance()).setDouble(_kVolume, v.clamp(0, 130));
+}
+
+/// What the viewer steers BeamDisc with. Chooses which button guide the
+/// Navigation setting shows.
+enum NavDevice {
+  gamepad('Gamepad', 'A twin-stick controller'),
+  remote('Remote', 'A TV or streaming-box remote: arrows, OK and Back'),
+  keyboardMouse('Keyboard and mouse', 'Keys for the player, the mouse for disc menus');
+
+  const NavDevice(this.label, this.description);
+  final String label;
+  final String description;
+}
+
+class NavigationPrefs {
+  static const _kDevice = 'navigation.device';
+
+  /// The saved choice; until one is made, a remote on phones, tablets and
+  /// TV boxes, a keyboard and mouse on computers.
+  static Future<NavDevice> device() async {
+    final p = await SharedPreferences.getInstance();
+    final saved = NavDevice.values.where((d) => d.name == p.getString(_kDevice)).firstOrNull;
+    if (saved != null) return saved;
+    return Platform.isAndroid || Platform.isIOS ? NavDevice.remote : NavDevice.keyboardMouse;
+  }
+
+  static Future<void> setDevice(NavDevice d) async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString(_kDevice, d.name);
+  }
+}
+
+/// On computers: the app fills the screen, or sits in a window.
+class WindowPrefs {
+  static const _kFull = 'window.fullscreen';
+
+  /// Developer aid: BEAMDISC_FULLSCREEN=0|1 overrides it.
+  static Future<bool> fullScreen() async {
+    final env = Platform.environment['BEAMDISC_FULLSCREEN'];
+    if (env == '0' || env == '1') return env == '1';
+    return (await SharedPreferences.getInstance()).getBool(_kFull) ?? false;
+  }
+
+  static Future<void> setFullScreen(bool on) async {
+    final p = await SharedPreferences.getInstance();
+    await p.setBool(_kFull, on);
+  }
+}

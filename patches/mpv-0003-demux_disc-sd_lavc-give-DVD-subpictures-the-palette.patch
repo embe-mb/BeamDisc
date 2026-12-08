@@ -1,0 +1,175 @@
+From 6eb925fe6e54704dc36f3ee58da0f8cd73418781 Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 01:45:14 +0000
+Subject: [PATCH] demux_disc, sd_lavc: give DVD subpictures the palette of
+ their PGC
+
+A DVD keeps the subpicture palette (CLUT) in each PGC: every menu and
+every title has its own. The palette was only read when a subtitle
+stream was declared, so a track first seen in a menu kept that menu's
+colours for the rest of the disc. On discs whose menu CLUT is a flat
+grey, the film's subtitles came out as unreadable grey blocks, and a
+second menu with a different CLUT showed the wrong button colours.
+
+Tag every DVD subpicture with the palette of the PGC it was read from,
+as AV_PKT_DATA_NEW_EXTRADATA in the same "palette: ..." form as the
+extradata, and have sd_lavc reopen the dvdsub decoder when it differs
+from the one in use. The side data is bounded (it is formatted by
+demux_disc), only honoured for dvd_subtitle, and a failed reopen keeps
+the previous decoder.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ demux/demux_disc.c | 58 +++++++++++++++++++++++++++++++++++++---------
+ sub/sd_lavc.c      | 43 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 90 insertions(+), 11 deletions(-)
+
+diff --git a/demux/demux_disc.c b/demux/demux_disc.c
+index fcd9de2..47ebe30 100644
+--- a/demux/demux_disc.c
++++ b/demux/demux_disc.c
+@@ -20,6 +20,8 @@
+ #include <math.h>
+ #include <assert.h>
+ 
++#include <libavcodec/packet.h>
++
+ #include "common/common.h"
+ #include "common/msg.h"
+ 
+@@ -185,22 +187,54 @@ static void get_disc_track_info(struct stream *stream, struct sh_stream *sh, boo
+     sh->commentary_track |= !!(req.flags & TRACK_COMMENTARY);
+ }
+ 
+-// A DVD keeps the subtitle palette in the PGC, not in the subpicture data, so
+-// hand it to the decoder as emulated extradata.
+-static void set_dvd_sub_palette(struct demuxer *demuxer, struct sh_stream *sh)
++// A DVD keeps the subtitle palette in the PGC, not in the subpicture data:
++// "palette: rrggbb, ..." as the decoder takes it in extradata. Returns its
++// length, 0 if the stream has none.
++#define DVD_PALETTE_TEXT_MAX (10 + 16 * 8 + 2)
++static int dvd_palette_text(struct demuxer *demuxer, char out[DVD_PALETTE_TEXT_MAX])
+ {
+     struct stream_dvd_info_req info;
+     if (stream_control(demuxer->stream, STREAM_CTRL_GET_DVD_INFO, &info) <= 0)
+-        return;
+-
+-    char *s = talloc_strdup(sh, "palette: ");
+-    for (int i = 0; i < 16; i++)
+-        s = talloc_asprintf_append(s, "%s%06x", i ? ", " : "", info.palette[i]);
+-    s = talloc_asprintf_append(s, "\n");
++        return 0;
++    int n = snprintf(out, DVD_PALETTE_TEXT_MAX, "palette: ");
++    for (int i = 0; i < 16; i++) {
++        n += snprintf(out + n, DVD_PALETTE_TEXT_MAX - n, "%s%06x", i ? ", " : "",
++                      info.palette[i] & 0xffffff);
++    }
++    n += snprintf(out + n, DVD_PALETTE_TEXT_MAX - n, "\n");
++    return n < DVD_PALETTE_TEXT_MAX ? n : 0;
++}
+ 
++// The palette when the stream is declared: the decoder starts with it.
++static void set_dvd_sub_palette(struct demuxer *demuxer, struct sh_stream *sh)
++{
++    char text[DVD_PALETTE_TEXT_MAX];
++    int n = dvd_palette_text(demuxer, text);
++    if (!n)
++        return;
+     talloc_free(sh->codec->extradata);
+-    sh->codec->extradata = s;
+-    sh->codec->extradata_size = strlen(s);
++    sh->codec->extradata = talloc_strndup(sh, text, n);
++    sh->codec->extradata_size = n;
++}
++
++// Each PGC (every menu, every title) has its own palette, and the subtitle
++// streams outlive them all: a track first seen in a menu would keep the
++// menu's colours through the film. So every subpicture carries the palette
++// of the PGC it was read from, as new-extradata side data, and sd_lavc
++// switches the decoder to it when it differs.
++static void tag_dvd_sub_palette(struct demuxer *demuxer, struct demux_packet *pkt)
++{
++    char text[DVD_PALETTE_TEXT_MAX];
++    int n = dvd_palette_text(demuxer, text);
++    if (!n || !pkt->avpacket)
++        return;
++    av_packet_side_data_remove(pkt->avpacket->side_data,
++                               &pkt->avpacket->side_data_elems,
++                               AV_PKT_DATA_NEW_EXTRADATA);
++    uint8_t *sd = av_packet_new_side_data(pkt->avpacket,
++                                          AV_PKT_DATA_NEW_EXTRADATA, n);
++    if (sd)
++        memcpy(sd, text, n);
+ }
+ 
+ static void set_disc_aspect(struct demuxer *demuxer, struct mp_codec_params *c)
+@@ -841,6 +875,8 @@ static bool deliver_dvd_sub(struct demuxer *demuxer, struct sh_stream *sh,
+ {
+     struct priv *p = demuxer->priv;
+ 
++    tag_dvd_sub_palette(demuxer, pkt);
++
+     int idx = sh->demuxer_id - 0x20;
+     if (idx >= 0 && idx < MAX_DVD_SPU_STREAMS) {
+         struct dvd_sub_hold *h = &p->dvd_sub_hold[idx];
+diff --git a/sub/sd_lavc.c b/sub/sd_lavc.c
+index ce9416e..5376ab8 100644
+--- a/sub/sd_lavc.c
++++ b/sub/sd_lavc.c
+@@ -365,10 +365,53 @@ static void rerender_queued_subs(struct sd *sd)
+     }
+ }
+ 
++// A DVD subpicture may carry the palette of the PGC it comes from (see
++// demux_disc.c): a DVD changes palettes between menus and titles. dvdsub reads
++// its palette only when opened, so reopen it with the new one. A failed reopen
++// keeps the old decoder: wrong colours, never no subtitles.
++static void update_dvd_palette(struct sd *sd, struct demux_packet *packet)
++{
++    struct sd_lavc_priv *priv = sd->priv;
++    AVCodecContext *old = priv->avctx;
++    if (old->codec_id != AV_CODEC_ID_DVD_SUBTITLE || !packet->avpacket)
++        return;
++    size_t size = 0;
++    const uint8_t *pal = av_packet_get_side_data(packet->avpacket,
++                                                 AV_PKT_DATA_NEW_EXTRADATA, &size);
++    if (!pal || !size || size > 1024)
++        return;
++    if (old->extradata && old->extradata_size == size &&
++        memcmp(old->extradata, pal, size) == 0)
++        return;
++
++    AVCodecContext *ctx = avcodec_alloc_context3(old->codec);
++    if (!ctx)
++        return;
++    mp_set_avopts(sd->log, ctx, sd->opts->sub_avopts);
++    ctx->extradata = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
++    if (!ctx->extradata) {
++        avcodec_free_context(&ctx);
++        return;
++    }
++    memcpy(ctx->extradata, pal, size);
++    ctx->extradata_size = size;
++    ctx->width = old->width;
++    ctx->height = old->height;
++    ctx->pkt_timebase = priv->pkt_timebase;
++    if (avcodec_open2(ctx, old->codec, NULL) < 0) {
++        avcodec_free_context(&ctx);
++        return;
++    }
++    MP_VERBOSE(sd, "DVD palette changed\n");
++    avcodec_free_context(&priv->avctx);
++    priv->avctx = ctx;
++}
++
+ static void decode(struct sd *sd, struct demux_packet *packet)
+ {
+     struct mp_subtitle_opts *opts = sd->opts;
+     struct sd_lavc_priv *priv = sd->priv;
++    update_dvd_palette(sd, packet);
+     AVCodecContext *ctx = priv->avctx;
+     double pts = packet->pts;
+     double endpts = MP_NOPTS_VALUE;
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,25 @@
+# Local secrets
+build/tmdb_key.txt
+
+# Toolchains and downloaded sources
+/tools/
+/build/vendor/
+/build/jars/
+
+# Build output
+/build/win/prefix/
+/build/win/work/
+/build/win/host/
+/build/linux/out/
+/server/dist/
+/server/target/
+
+# Local test output and data
+*.log
+/build/linux/shots/
+/server/beamdisc-data*/
+seeds.bin
+
+# Local experiments
+/spike/
+/build/linux/jars/

@@ -1,0 +1,487 @@
+//! What is known about the film on each disc (title, year, overview,
+//! artwork...) and whether it has been watched.
+//!
+//! Clients fill it in: from an online film database, or by hand. The server
+//! only checks and stores it. Every field has a fixed shape (a year is four
+//! digits, artwork is a path in the film database's image store, never a
+//! URL), so what is stored can't point a client anywhere else.
+//!
+//! Stored as one small text file per disc in <data>/meta: "key=value"
+//! lines, the value with %, CR and LF percent-encoded. Read once at start,
+//! rewritten whole (temp file, then rename) on each change.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::json::string;
+
+/// Request bodies are at most this big (http.rs enforces it).
+pub const MAX_BODY: usize = 32 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    /// Free text, at most this many characters, on one line.
+    Line(usize),
+    /// Free text that may have line breaks.
+    Text(usize),
+    Year,
+    Date,
+    /// Digits only, at most this many.
+    Digits(usize),
+    /// "7", "7.4", "10.0".
+    Rating,
+    /// "tt" and digits.
+    Imdb,
+    /// A path in the film database's image store: "/abc123.jpg".
+    ImagePath,
+    /// One of a fixed set of words.
+    Word(&'static [&'static str]),
+    Bool,
+    /// A language and country, "ja-JP".
+    Locale,
+}
+
+/// The metadata fields, in output order.
+const FIELDS: &[(&str, Kind)] = &[
+    ("title", Kind::Line(300)),
+    ("original_title", Kind::Line(300)),
+    ("year", Kind::Year),
+    ("release", Kind::Date),
+    ("runtime", Kind::Digits(4)),
+    ("rating", Kind::Rating),
+    ("certification", Kind::Line(20)),
+    ("genres", Kind::Line(300)),
+    ("tagline", Kind::Line(500)),
+    ("overview", Kind::Text(5000)),
+    ("director", Kind::Line(300)),
+    ("cast", Kind::Line(1000)),
+    ("studio", Kind::Line(300)),
+    ("tmdb", Kind::Digits(10)),
+    ("imdb", Kind::Imdb),
+    ("poster", Kind::ImagePath),
+    ("backdrop", Kind::ImagePath),
+    // Where it came from ("tmdb" or "user"), whether the user changed it
+    // (then automatic matching leaves it alone), and when automatic matching
+    // last tried and found nothing (unix seconds).
+    ("source", Kind::Word(&["tmdb", "user"])),
+    ("edited", Kind::Bool),
+    ("tried", Kind::Digits(12)),
+    // Which country's edition the information was looked up for ("ja-JP"),
+    // chosen by the user; refreshing uses it again.
+    ("region", Kind::Locale),
+];
+
+/// The few fields the disc list carries for every disc.
+const SUMMARY: &[&str] = &["title", "year", "poster", "source", "edited", "tried"];
+
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Meta {
+    fields: BTreeMap<&'static str, String>,
+    pub watched: bool,
+    /// Unix seconds when it was last marked watched.
+    pub watched_at: i64,
+    /// Where this user stopped: (title, seconds, title length). Per user,
+    /// never stored here.
+    pub resume: Option<(u32, u32, u32)>,
+}
+
+impl Meta {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.fields.get(key).map(|s| s.as_str())
+    }
+
+    fn json(&self, keys: Option<&[&str]>) -> String {
+        let mut parts = Vec::new();
+        for (k, kind) in FIELDS {
+            if keys.is_some_and(|ks| !ks.contains(k)) {
+                continue;
+            }
+            let Some(v) = self.fields.get(k) else { continue };
+            let val = match kind {
+                Kind::Digits(_) | Kind::Year => v.clone(),
+                Kind::Bool => (v == "1").to_string(),
+                _ => string(v),
+            };
+            parts.push(format!("{}:{val}", string(k)));
+        }
+        parts.push(format!("\"watched\":{}", self.watched));
+        if self.watched_at > 0 {
+            parts.push(format!("\"watched_at\":{}", self.watched_at));
+        }
+        if let Some((t, p, d)) = self.resume {
+            parts.push(format!("\"resume\":{{\"title\":{t},\"pos\":{p},\"dur\":{d}}}"));
+        }
+        format!("{{{}}}", parts.join(","))
+    }
+
+    /// Show a user's own watched state and resume position.
+    pub fn for_user(mut self, watched_at: Option<i64>, resume: Option<(u32, u32, u32)>) -> Meta {
+        self.watched = watched_at.is_some();
+        self.watched_at = watched_at.unwrap_or(0);
+        self.resume = resume;
+        self
+    }
+
+    /// Every field, for one disc.
+    pub fn to_json(&self) -> String {
+        self.json(None)
+    }
+
+    /// What the disc list shows.
+    pub fn summary_json(&self) -> String {
+        self.json(Some(SUMMARY))
+    }
+
+    fn to_file(&self) -> String {
+        let mut s = String::new();
+        for (k, v) in &self.fields {
+            s += &format!("{k}={}\n", encode(v));
+        }
+        if self.watched {
+            s += &format!("watched=1\nwatched_at={}\n", self.watched_at);
+        }
+        s
+    }
+
+    fn from_file(text: &str) -> Meta {
+        let mut m = Meta::default();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let Some(v) = decode(v) else { continue };
+            match k {
+                "watched" => m.watched = v == "1",
+                "watched_at" => m.watched_at = v.parse().unwrap_or(0),
+                _ => {
+                    // A file edited by hand, or from another version: keep
+                    // only what passes the same checks as a request.
+                    if let Some((key, kind)) = FIELDS.iter().find(|(f, _)| *f == k) {
+                        if let Ok(v) = check(*kind, &v) {
+                            m.fields.insert(key, v);
+                        }
+                    }
+                }
+            }
+        }
+        m
+    }
+}
+
+/// Why a request's metadata was refused.
+#[derive(Debug, PartialEq)]
+pub enum Invalid {
+    Body,
+    UnknownField(String),
+    Repeated(String),
+    Value(&'static str),
+}
+
+impl std::fmt::Display for Invalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Invalid::Body => write!(f, "the body must be form-encoded UTF-8"),
+            Invalid::UnknownField(k) => write!(f, "unknown field \"{}\"", k.chars().take(40).collect::<String>()),
+            Invalid::Repeated(k) => write!(f, "field \"{k}\" given twice"),
+            Invalid::Value(k) => write!(f, "field \"{k}\" has a value of the wrong shape"),
+        }
+    }
+}
+
+/// Parse a form-encoded body (key=value&...) into checked fields. An empty
+/// value leaves the field out.
+pub fn parse_form(body: &[u8]) -> Result<BTreeMap<&'static str, String>, Invalid> {
+    let text = std::str::from_utf8(body).map_err(|_| Invalid::Body)?;
+    let mut out = BTreeMap::new();
+    for pair in text.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let k = form_decode(k).ok_or(Invalid::Body)?;
+        let v = form_decode(v).ok_or(Invalid::Body)?;
+        let Some((key, kind)) = FIELDS.iter().find(|(f, _)| *f == k) else {
+            return Err(Invalid::UnknownField(k));
+        };
+        if out.contains_key(key) {
+            return Err(Invalid::Repeated(k));
+        }
+        let v = v.trim();
+        if v.is_empty() {
+            out.insert(*key, String::new());
+            continue;
+        }
+        out.insert(*key, check(*kind, v).map_err(|_| Invalid::Value(key))?);
+    }
+    out.retain(|_, v| !v.is_empty());
+    Ok(out)
+}
+
+fn check(kind: Kind, v: &str) -> Result<String, ()> {
+    let v = v.trim();
+    let digits = |s: &str, n: usize| !s.is_empty() && s.len() <= n && s.bytes().all(|b| b.is_ascii_digit());
+    let ok = match kind {
+        Kind::Line(n) => v.chars().count() <= n && !v.chars().any(char::is_control),
+        Kind::Text(n) => v.chars().count() <= n && !v.chars().any(|c| c.is_control() && c != '\n'),
+        Kind::Year => digits(v, 4) && v.len() == 4 && (1870..=2200).contains(&v.parse::<u32>().unwrap_or(0)),
+        Kind::Date => {
+            let b = v.as_bytes();
+            b.len() == 10 && b[4] == b'-' && b[7] == b'-'
+                && digits(&v[0..4], 4) && digits(&v[5..7], 2) && digits(&v[8..10], 2)
+        }
+        Kind::Digits(n) => digits(v, n),
+        Kind::Rating => {
+            let (a, b) = v.split_once('.').unwrap_or((v, "0"));
+            digits(a, 2) && digits(b, 2) && v.parse::<f32>().map(|r| (0.0..=10.0).contains(&r)).unwrap_or(false)
+        }
+        Kind::Imdb => v.strip_prefix("tt").is_some_and(|d| d.len() >= 5 && digits(d, 10)),
+        Kind::ImagePath => {
+            let name = v.strip_prefix('/').unwrap_or("");
+            let (stem, ext) = name.rsplit_once('.').unwrap_or(("", ""));
+            !stem.is_empty() && stem.len() <= 80
+                && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                && matches!(ext, "jpg" | "jpeg" | "png" | "webp")
+        }
+        Kind::Word(words) => words.contains(&v),
+        Kind::Bool => v == "0" || v == "1" || v == "true" || v == "false",
+        Kind::Locale => {
+            let b = v.as_bytes();
+            b.len() == 5 && b[2] == b'-' && b[..2].iter().all(u8::is_ascii_lowercase)
+                && b[3..].iter().all(u8::is_ascii_uppercase)
+        }
+    };
+    if !ok {
+        return Err(());
+    }
+    Ok(match kind {
+        Kind::Bool => if v == "1" || v == "true" { "1" } else { "0" }.to_string(),
+        Kind::Text(_) => v.replace("\r\n", "\n"),
+        _ => v.to_string(),
+    })
+}
+
+/// A form-encoded body as key/value pairs, keys unique. None if it isn't
+/// valid UTF-8 form encoding or repeats a key.
+pub fn form_pairs(body: &[u8]) -> Option<BTreeMap<String, String>> {
+    let text = std::str::from_utf8(body).ok()?;
+    let mut out = BTreeMap::new();
+    for pair in text.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if out.insert(form_decode(k)?, form_decode(v)?).is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// application/x-www-form-urlencoded: '+' is a space, %XX a byte.
+fn form_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let h = b.get(i + 1..i + 3)?;
+                out.push(u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()?);
+                i += 2;
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn encode(s: &str) -> String {
+    s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A")
+}
+
+fn decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let h = b.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Disc ids are hex (library.rs); anything else never names a file.
+fn safe_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub struct MetaStore {
+    dir: PathBuf,
+    all: Mutex<HashMap<String, Meta>>,
+}
+
+impl MetaStore {
+    pub fn open(dir: &Path) -> MetaStore {
+        let mut all = HashMap::new();
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                let Some(id) = name.strip_suffix(".txt") else { continue };
+                if !safe_id(id) {
+                    continue;
+                }
+                // Small files only: a huge one isn't ours.
+                if e.metadata().map(|m| m.len() > 64 * 1024).unwrap_or(true) {
+                    continue;
+                }
+                if let Ok(text) = fs::read_to_string(e.path()) {
+                    all.insert(id.to_string(), Meta::from_file(&text));
+                }
+            }
+        }
+        MetaStore { dir: dir.to_path_buf(), all: Mutex::new(all) }
+    }
+
+    pub fn get(&self, id: &str) -> Meta {
+        self.all.lock().unwrap().get(id).cloned().unwrap_or_default()
+    }
+
+    /// Replace the metadata fields (watched state stays).
+    pub fn set_fields(&self, id: &str, fields: BTreeMap<&'static str, String>) -> io::Result<Meta> {
+        self.update(id, |m| m.fields = fields)
+    }
+
+    /// Forget the metadata fields (watched state stays).
+    pub fn clear(&self, id: &str) -> io::Result<Meta> {
+        self.update(id, |m| m.fields.clear())
+    }
+
+    /// Delete everything stored for these discs.
+    pub fn forget(&self, ids: &[String]) {
+        let mut all = self.all.lock().unwrap();
+        for id in ids.iter().filter(|id| safe_id(id)) {
+            all.remove(id);
+            let _ = fs::remove_file(self.dir.join(format!("{id}.txt")));
+        }
+    }
+
+    pub fn set_watched(&self, id: &str, watched: bool) -> io::Result<Meta> {
+        self.update(id, |m| {
+            m.watched = watched;
+            m.watched_at = if watched { now() } else { 0 };
+        })
+    }
+
+    fn update(&self, id: &str, f: impl FnOnce(&mut Meta)) -> io::Result<Meta> {
+        if !safe_id(id) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // Held while writing, so two changes to one disc can't interleave.
+        let mut all = self.all.lock().unwrap();
+        let mut m = all.get(id).cloned().unwrap_or_default();
+        f(&mut m);
+        fs::create_dir_all(&self.dir)?;
+        let file = self.dir.join(format!("{id}.txt"));
+        if m == Meta::default() {
+            match fs::remove_file(&file) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        } else {
+            let tmp = self.dir.join(format!("{id}.tmp{}", std::process::id()));
+            fs::write(&tmp, m.to_file())?;
+            if let Err(e) = fs::rename(&tmp, &file) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+        all.insert(id.to_string(), m.clone());
+        Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn form_fields_are_checked() {
+        let f = parse_form(b"title=The+Long+Summer&year=1965&poster=%2Fab-C_1.jpg&rating=7.7&edited=1").unwrap();
+        assert_eq!(f["title"], "The Long Summer");
+        assert_eq!(f["year"], "1965");
+        assert_eq!(f["poster"], "/ab-C_1.jpg");
+        assert_eq!(f["edited"], "1");
+
+        assert_eq!(parse_form(b"nope=1"), Err(Invalid::UnknownField("nope".into())));
+        assert_eq!(parse_form(b"year=1965&year=1966"), Err(Invalid::Repeated("year".into())));
+        assert_eq!(parse_form(b"year=65"), Err(Invalid::Value("year")));
+        assert_eq!(parse_form(b"rating=11"), Err(Invalid::Value("rating")));
+        assert_eq!(parse_form(b"title=a%0Ab"), Err(Invalid::Value("title")));
+        assert_eq!(parse_form(b"title=%ZZ"), Err(Invalid::Body));
+        assert_eq!(parse_form(b"title=%FF"), Err(Invalid::Body));
+        assert_eq!(parse_form(&[b't', b'=', 0xC3]), Err(Invalid::Body));
+        // Artwork is a bare image path, never a URL or a path out of the store.
+        for bad in ["http%3A%2F%2Fevil%2Fx.jpg", "%2F..%2F..%2Fx.jpg", "%2Fa%2Fb.jpg", "x.jpg", "%2Fa.exe", "%2F.jpg"] {
+            assert_eq!(parse_form(format!("poster={bad}").as_bytes()), Err(Invalid::Value("poster")), "{bad}");
+        }
+        assert!(parse_form(b"overview=Line+one%0ALine+two").is_ok());
+        assert_eq!(parse_form(b"source=evil"), Err(Invalid::Value("source")));
+        assert_eq!(parse_form(b"region=ja-JP").unwrap().get("region").map(String::as_str), Some("ja-JP"));
+        for bad in ["region=ja", "region=JA-jp", "region=ja-JPN", "region=..%2F..", "region=ja_JP"] {
+            assert_eq!(parse_form(bad.as_bytes()), Err(Invalid::Value("region")), "{bad}");
+        }
+        // Empty values drop the field.
+        assert!(parse_form(b"title=&year=").unwrap().is_empty());
+    }
+
+    #[test]
+    fn file_round_trip() {
+        let mut m = Meta::default();
+        m.fields.insert("title", "A % b".into());
+        m.fields.insert("overview", "one\ntwo".into());
+        m.watched = true;
+        m.watched_at = 1234;
+        assert_eq!(Meta::from_file(&m.to_file()), m);
+        // A hand-edited file can't smuggle in what a request couldn't.
+        let m2 = Meta::from_file("poster=http://x/y.jpg\ntitle=ok\nbogus=1\n");
+        assert_eq!(m2.get("poster"), None);
+        assert_eq!(m2.get("title"), Some("ok"));
+    }
+
+    #[test]
+    fn json_output() {
+        let mut m = Meta::default();
+        m.fields.insert("title", "Say \"hi\"".into());
+        m.fields.insert("year", "1999".into());
+        m.fields.insert("overview", "long".into());
+        m.fields.insert("edited", "1".into());
+        assert_eq!(m.summary_json(), "{\"title\":\"Say \\\"hi\\\"\",\"year\":1999,\"edited\":true,\"watched\":false}");
+        assert!(m.to_json().contains("\"overview\":\"long\""));
+    }
+
+    #[test]
+    fn store_persists() {
+        let dir = std::env::temp_dir().join(format!("beamdisc-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let s = MetaStore::open(&dir);
+        assert!(s.set_fields("../x", BTreeMap::new()).is_err());
+        s.set_fields("abc123", parse_form(b"title=Ants+Afloat&year=1998").unwrap()).unwrap();
+        s.set_watched("abc123", true).unwrap();
+        let s2 = MetaStore::open(&dir);
+        let m = s2.get("abc123");
+        assert_eq!(m.get("title"), Some("Ants Afloat"));
+        assert!(m.watched);
+        s2.clear("abc123").unwrap();
+        s2.set_watched("abc123", false).unwrap();
+        assert!(!dir.join("abc123.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

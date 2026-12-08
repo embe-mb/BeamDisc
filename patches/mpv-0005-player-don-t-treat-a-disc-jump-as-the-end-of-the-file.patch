@@ -1,0 +1,110 @@
+From 7235340b7e778a4957e6cb384015f5e3e0738907 Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 06:13:55 +0000
+Subject: [PATCH] player: don't treat a disc jump as the end of the file
+
+When a menu button is activated or a title ends, the disc stops the
+stream at the jump until playback catches up, so audio and video both
+run out for a moment before the next title starts. That looked like the
+end of the file: with keep-open the player paused there, and the next
+Blu-ray (BD-J) menu never appeared, because the disc only moves on while
+playback does. It happened in about a third of menu selections.
+
+Hold EOF for 5 s after every disc discontinuity and while a jump is
+still being resynced. A disc that really ends right after a jump ends
+that much later.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ player/core.h     |  3 +++
+ player/discnav.c  | 22 ++++++++++++++++++++++
+ player/playloop.c |  5 +++++
+ 3 files changed, 30 insertions(+)
+
+diff --git a/player/core.h b/player/core.h
+index 1640915..54171ec 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -452,6 +452,9 @@ typedef struct MPContext {
+     struct disc_nav_state *disc_nav;
+     // Demuxer parked on an indefinite still frame (DVD/BD menu).
+     bool disc_nav_still_frame;
++    // The disc just jumped (a menu button, a title change): audio and video
++    // running out now is the jump, not the end of the disc.
++    bool disc_nav_jumping;
+     struct encode_lavc_context *encode_lavc_ctx;
+ 
+     struct mp_option_callback *option_callbacks;
+diff --git a/player/discnav.c b/player/discnav.c
+index 83afbba..4906a41 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -22,6 +22,7 @@
+ 
+ #include "common/common.h"
+ #include "common/msg.h"
++#include "osdep/timer.h"
+ #include "input/input.h"
+ #include "player/command.h"
+ 
+@@ -78,6 +79,11 @@ struct disc_nav_state {
+     // disc-menu-pointer: what the last mouse move found. 0 no button (also
+     // the reset state), 1 a button, 2 the disc can't tell.
+     int pointer;
++
++    // disc_nav_jumping: the discontinuity last seen, and until when a jump
++    // keeps EOF from ending playback.
++    uint32_t jump_disc_id;
++    double jump_until;
+ };
+ 
+ static bool is_dvd_sub_track(struct track *t)
+@@ -107,6 +113,7 @@ void disc_nav_reset(struct MPContext *mpctx)
+     }
+     mp_image_unrefp(&st->bd_image);
+     *st = (struct disc_nav_state){0};
++    mpctx->disc_nav_jumping = false;
+ }
+ 
+ void disc_nav_destroy(struct MPContext *mpctx)
+@@ -517,6 +524,21 @@ void disc_nav_update(struct MPContext *mpctx)
+                    mpctx->disc_nav_still_frame, still);
+     mpctx->disc_nav_still_frame = still;
+ 
++    // A jump (button activation, title change) or a boundary still being
++    // resynced: hold EOF a while. A disc that really ends right after a jump
++    // only ends this much later.
++    double now = mp_time_sec();
++    if (have && (nav.discontinuity_id != st->jump_disc_id || nav.drain_pending)) {
++        st->jump_disc_id = nav.discontinuity_id;
++        st->jump_until = now + 5.0;
++    }
++    bool jumping = have && now < st->jump_until;
++    if (jumping != mpctx->disc_nav_jumping && s)
++        MP_VERBOSE(s, "disc jump hold %d->%d\n", mpctx->disc_nav_jumping, jumping);
++    mpctx->disc_nav_jumping = jumping;
++    if (jumping)
++        mp_set_timeout(mpctx, st->jump_until - now);
++
+     // BD-J applets schedule against the presentation clock. Left alone
+     // libbluray derives it from the read position, which runs ahead by the
+     // whole readahead, set the real playback time.
+diff --git a/player/playloop.c b/player/playloop.c
+index 0f9d5a9..5b430e4 100644
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -1290,6 +1290,11 @@ static void handle_eof(struct MPContext *mpctx)
+      * drains and the menu frame is shown. Hold it until the user navigates,
+      * rather than ending the file. */
+     prevent_eof |= mpctx->disc_nav_still_frame;
++    /* Likewise while the disc jumps: the stream stops at the jump until
++     * playback catches up, so both decoders run dry for a moment. Ending the
++     * file there (or, with keep-open, pausing) would leave the disc stuck at
++     * the jump. */
++    prevent_eof |= mpctx->disc_nav_jumping;
+     /* It's possible for the user to simultaneously switch both audio
+      * and video streams to "disabled" at runtime. Handle this by waiting
+      * rather than immediately stopping playback due to EOF.
+-- 
+2.54.0.windows.1
+

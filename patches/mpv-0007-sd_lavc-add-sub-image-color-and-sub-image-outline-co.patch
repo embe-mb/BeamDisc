@@ -1,0 +1,187 @@
+From d95987b748b34ad76e72f2d20a2cd2d38dc98cbf Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 14:21:19 +0000
+Subject: [PATCH] sd_lavc: add --sub-image-color and --sub-image-outline-color
+
+Lets a viewer replace the colours of image subtitles (DVD and Blu-ray)
+with readable ones, keeping each palette entry's transparency. Off by
+default; DVD menus are never recoloured, so button highlights keep the
+disc's colours.
+
+For DVD subpictures the text fill is the pixel value least often next
+to a transparent pixel; the others are outline and anti-aliasing. Other
+image subtitles are shaded from the outline colour to the text colour
+by brightness.
+---
+ DOCS/man/options.rst | 15 +++++++++
+ options/options.c    |  3 ++
+ options/options.h    |  2 ++
+ sub/sd_lavc.c        | 78 ++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 98 insertions(+)
+
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index dddff27..4009e99 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -3017,6 +3017,21 @@ Subtitles
+ 
+         Never applied to text subtitles.
+ 
++``--sub-image-color=<color>``, ``--sub-image-outline-color=<color>``
++    Recolour image subtitles (DVD and Blu-ray) for readability: the text in
++    ``--sub-image-color`` and its outline in ``--sub-image-outline-color``
++    (default: black), keeping the subtitle's own transparency. Off while
++    ``--sub-image-color`` is fully transparent (the default). DVD menus are
++    never recoloured.
++
++    For DVD subtitles, the text is the colour least often next to a
++    transparent pixel, the rest is outline. Other image subtitles are
++    shaded from the outline colour (darkest) to the text colour (brightest).
++
++    .. note::
++
++        Never applied to text subtitles.
++
+ ``--sub-file-paths=<path-list>``
+     Specify extra directories to search for subtitles matching the video.
+     Multiple directories can be separated by ":" (";" on Windows).
+diff --git a/options/options.c b/options/options.c
+index a432414..490aa8b 100644
+--- a/options/options.c
++++ b/options/options.c
+@@ -315,6 +315,8 @@ const struct m_sub_options mp_subtitle_sub_opts = {
+         {"sub-stretch-durations", OPT_BOOL(sub_stretch_durations)},
+         {"sub-gauss", OPT_FLOAT(sub_gauss), M_RANGE(0.0, 3.0)},
+         {"sub-gray", OPT_BOOL(sub_gray)},
++        {"sub-image-color", OPT_COLOR(sub_image_color)},
++        {"sub-image-outline-color", OPT_COLOR(sub_image_outline_color)},
+         {"sub-ass", OPT_BOOL(ass_enabled), .flags = UPDATE_SUB_HARD},
+         {"sub-scale-signs", OPT_BOOL(sub_scale_signs)},
+         {"sub-line-spacing", OPT_FLOAT(sub_line_spacing), M_RANGE(-1000, 1000)},
+@@ -370,6 +372,7 @@ const struct m_sub_options mp_subtitle_sub_opts = {
+         .ass_video_aspect = 0,
+         .sub_shaper = 1,
+         .use_embedded_fonts = true,
++        .sub_image_outline_color = {0, 0, 0, 255},
+     },
+     .change_flags = UPDATE_OSD,
+ };
+diff --git a/options/options.h b/options/options.h
+index 1f8e7cb..b87a620 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -113,6 +113,8 @@ struct mp_subtitle_opts {
+     bool sub_scale_signs;
+     float sub_gauss;
+     bool sub_gray;
++    struct m_color sub_image_color;
++    struct m_color sub_image_outline_color;
+     bool ass_enabled;
+     float sub_line_spacing;
+     bool ass_use_margins;
+diff --git a/sub/sd_lavc.c b/sub/sd_lavc.c
+index a70019a..b5d4fda 100644
+--- a/sub/sd_lavc.c
++++ b/sub/sd_lavc.c
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include <stdlib.h>
++#include <string.h>
+ #include <assert.h>
+ #include <math.h>
+ 
+@@ -207,6 +208,81 @@ static void convert_pal(uint32_t *colors, size_t count, bool gray)
+     }
+ }
+ 
++// --sub-image-color: give a subtitle bitmap the chosen text and outline
++// colours, keeping each entry's alpha. pal is straight-alpha ARGB.
++static void recolor_pal(struct sd *sd, struct AVSubtitleRect *r, uint32_t *pal)
++{
++    struct mp_subtitle_opts *opts = sd->opts;
++    struct m_color fg = opts->sub_image_color, ol = opts->sub_image_outline_color;
++    int n = MPMIN(r->nb_colors, 256);
++    if (n <= 0)
++        return;
++    if (strcmp(sd->codec->codec, "dvd_subtitle") == 0) {
++        // DVD: 4 pixel values (per CHG_COLCON region: 4k + value). The text
++        // fill is the value whose pixels least often border a transparent
++        // pixel; the others draw its outline and anti-aliasing.
++        uint64_t total[4] = {0}, edge[4] = {0};
++        uint8_t *px = r->data[0];
++        int ls = r->linesize[0];
++        for (int y = 0; y < r->h; y++) {
++            for (int x = 0; x < r->w; x++) {
++                int pv = px[y * ls + x];
++                if (pv >= n || !(pal[pv] >> 24))
++                    continue;
++                total[pv & 3]++;
++                bool border = x == 0 || y == 0 || x == r->w - 1 || y == r->h - 1;
++                if (!border) {
++                    int nb[4] = {px[y * ls + x - 1], px[y * ls + x + 1],
++                                 px[(y - 1) * ls + x], px[(y + 1) * ls + x]};
++                    for (int k = 0; k < 4; k++)
++                        border |= nb[k] >= n || !(pal[nb[k]] >> 24);
++                }
++                if (border)
++                    edge[pv & 3]++;
++            }
++        }
++        int fill = -1;
++        for (int v = 0; v < 4; v++) {
++            if (!total[v])
++                continue;
++            // Compare edge/total ratios without dividing.
++            if (fill < 0 || edge[v] * total[fill] < edge[fill] * total[v])
++                fill = v;
++        }
++        if (fill < 0)
++            return;
++        for (int i = 0; i < n; i++) {
++            uint32_t a = pal[i] >> 24;
++            struct m_color c = (i & 3) == fill ? fg : ol;
++            a = a * c.a / 255;
++            pal[i] = (a << 24) | (c.r << 16) | (c.g << 8) | c.b;
++        }
++        return;
++    }
++    // Others (Blu-ray PGS): shade by brightness, darkest to outline colour.
++    int lmin = 255 * 3, lmax = 0;
++    for (int i = 0; i < n; i++) {
++        if (!(pal[i] >> 24))
++            continue;
++        int l = ((pal[i] >> 16) & 0xFF) + ((pal[i] >> 8) & 0xFF) + (pal[i] & 0xFF);
++        lmin = MPMIN(lmin, l);
++        lmax = MPMAX(lmax, l);
++    }
++    for (int i = 0; i < n; i++) {
++        uint32_t a = pal[i] >> 24;
++        if (!a)
++            continue;
++        int l = ((pal[i] >> 16) & 0xFF) + ((pal[i] >> 8) & 0xFF) + (pal[i] & 0xFF);
++        int t = lmax - lmin < 48 ? 256 : (l - lmin) * 256 / (lmax - lmin);
++        uint32_t cr = (ol.r * (256 - t) + fg.r * t) >> 8;
++        uint32_t cg = (ol.g * (256 - t) + fg.g * t) >> 8;
++        uint32_t cb = (ol.b * (256 - t) + fg.b * t) >> 8;
++        uint32_t ca = (ol.a * (256 - t) + fg.a * t) >> 8;
++        a = a * ca / 255;
++        pal[i] = (a << 24) | (cr << 16) | (cg << 8) | cb;
++    }
++}
++
+ // Initialize sub from sub->avsub.
+ static void read_sub_bitmaps(struct sd *sd, struct sub *sub)
+ {
+@@ -308,6 +384,8 @@ static void read_sub_bitmaps(struct sd *sd, struct sub *sub)
+         mp_assert(r->nb_colors <= 256);
+         uint32_t pal[256] = {0};
+         memcpy(pal, data[1], r->nb_colors * 4);
++        if (opts->sub_image_color.a && !priv->menu_active)
++            recolor_pal(sd, r, pal);
+         convert_pal(pal, 256, opts->sub_gray);
+ 
+         // DVD navigation highlight
+-- 
+2.54.0.windows.1
+

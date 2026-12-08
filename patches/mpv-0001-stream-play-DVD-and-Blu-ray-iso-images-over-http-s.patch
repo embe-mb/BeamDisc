@@ -1,0 +1,833 @@
+From d8c06f8f5d81a12ee81ff62d3f1a659e64f94c8a Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Mon, 07 Dec 2026 01:53:49 +0000
+Subject: [PATCH] stream: play DVD and Blu-ray .iso images over http(s)
+
+The disc backends only accepted a local path, so an http:// URL to an
+.iso was demuxed by FFmpeg as one raw MPEG stream, with no titles or
+menus. libdvdnav, libdvdread and libbluray can all read through callbacks
+instead (dvdnav_open_stream2, DVDOpenStreamAudio, bd_open_stream), so
+give them a block reader backed by nested http(s) streams.
+
+disc_io treats the server as untrusted:
+- the image size is fixed at open and bounded (MIN 257 blocks, MAX
+  128 GiB), so block addresses and return values fit in an int
+- every read is clamped to [0, size) before any I/O, with overflow-free
+  offset math, and a short read from the server is an error
+- block addresses that arrive negative from libbluray are rejected
+- nested streams are forced to the curl (or FFmpeg) transport, so they
+  are never auto-probed back into a disc stream; they inherit the owner's
+  origin and cancel handle, and a redirect off http(s) is refused
+- up to 6 connections are kept, each checked like the first and required
+  to report the same image size
+- access is serialized, as libudfread may call in from BD-J threads
+- no pf_readv, so libdvdcss never gets vectored reads
+
+Several connections are needed because a Blu-ray menu reads several
+clips at once while BD-J loads its JARs. With one connection, each switch
+discarded the curl read-ahead: reaching a BD-J menu took 2642 requests
+and 2.8 GB. With the pool it takes 69 requests and 444 MB.
+
+The ifo_* streams take http(s) URLs only if the URL path ends in .iso.
+They keep STREAM_ORIGIN_UNSAFE, so playlists can't trigger this without
+--load-unsafe-playlists. --dvd-device, --bluray-device and --dvda-device
+also accept http(s) URLs.
+
+Note: with libdvdnav <= 7.0.0, dvdnav_reset() and vm_start() after a
+disc's Exit command clear the stream callbacks while the reader is still
+open, which crashes without libdvdcss. A fix has been prepared for
+libdvdnav.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ meson.build            |   4 +
+ stream/disc_io.c       | 370 +++++++++++++++++++++++++++++++++++++++++
+ stream/disc_io.h       |  62 +++++++
+ stream/stream_bluray.c |  43 +++--
+ stream/stream_dvda.c   |  53 +++++-
+ stream/stream_dvdnav.c |  55 +++++-
+ 6 files changed, 565 insertions(+), 22 deletions(-)
+ create mode 100644 stream/disc_io.c
+ create mode 100644 stream/disc_io.h
+
+diff --git a/meson.build b/meson.build
+index b15f310..d87ccca 100644
+--- a/meson.build
++++ b/meson.build
+@@ -730,6 +730,10 @@ if features['libbluray']
+     sources += files('stream/stream_bluray.c')
+ endif
+ 
++if features['dvda'] or features['dvdnav'] or features['libbluray']
++    sources += files('stream/disc_io.c')
++endif
++
+ libm = cc.find_library('m', required: false)
+ if libm.found()
+     dependencies += libm
+diff --git a/stream/disc_io.c b/stream/disc_io.c
+new file mode 100644
+index 0000000..f00ebd3
+--- /dev/null
++++ b/stream/disc_io.c
+@@ -0,0 +1,370 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++// Invariants (each callback relies on them; keep them true):
++//  I1  io->size is fixed at open, and MIN_IMAGE_SIZE <= size <= MAX_IMAGE_SIZE.
++//      MAX_IMAGE_SIZE / 2048 < INT_MAX, so every valid block address and
++//      every return value of the callbacks fits in an int.
++//  I2  Each read is clamped to [pos, size) before any I/O. Offset math is
++//      done in uint64_t from values that are range-checked first, so it
++//      can't wrap.
++//  I3  At most len bytes are written to the caller's buffer. If the server
++//      sends fewer bytes than it advertised, that read is an error. The
++//      library never gets a partly filled buffer reported as complete.
++//  I4  All access to the nested streams and to the read position holds
++//      io->lock, because libudfread can call in from several threads.
++//  I5  Nested streams are only opened by an allowlisted http(s) transport,
++//      with the owner's origin and cancel handle. They can never be
++//      auto-probed, so they can't loop back into a disc stream, and a
++//      redirect can't leave http(s).
++//  I6  There are at most MAX_CONNS nested streams. Each is checked like the
++//      first (I5, range support), and must report exactly io->size, so a
++//      server can't change the image size from one connection to the next.
++
++#include <assert.h>
++#include <inttypes.h>
++#include <limits.h>
++#include <string.h>
++
++#include "config.h"
++
++#include "mpv_talloc.h"
++#include "common/common.h"
++#include "common/msg.h"
++#include "misc/bstr.h"
++#include "misc/thread_tools.h"
++#include "osdep/threads.h"
++#include "stream.h"
++#include "disc_io.h"
++
++// The first UDF anchor is at block 256, so a smaller image can't be a disc.
++#define MIN_IMAGE_SIZE ((uint64_t)257 * DISC_IO_BLOCK_SIZE)
++// 128 GiB: above the largest BD-XL (4 layers, 128 GB), and small enough for
++// block addresses to fit in an int (I1).
++#define MAX_IMAGE_SIZE ((uint64_t)1 << 37)
++// Most bytes per stream_read() call, so the int length can't overflow.
++#define MAX_CHUNK (1 << 20)
++// Refuse unreasonable URLs before any network or library code sees them.
++#define MAX_URL_LEN 8192
++// Connections kept open (I6). Libraries read the image from a few places at
++// once (a Blu-ray menu plays several clips while BD-J loads its JARs), and a
++// shared connection would discard its read-ahead on every switch.
++#define MAX_CONNS 6
++// A connection is reused for a read up to this far ahead of its position;
++// further away, another connection (or a new request) is cheaper.
++#define REUSE_WINDOW (1 << 20)
++
++static_assert(MAX_IMAGE_SIZE / DISC_IO_BLOCK_SIZE < INT_MAX, "I1");
++
++#if HAVE_LIBCURL
++extern const stream_info_t stream_info_curl;
++#endif
++extern const stream_info_t stream_info_ffmpeg;
++
++struct conn {
++    struct stream *s;
++    uint64_t last_use;
++};
++
++struct disc_io {
++    struct mp_log *log;
++    mp_mutex lock;
++    uint64_t size;      // image size, fixed at open (I1)
++
++    // Guarded by lock (I4).
++    struct conn conns[MAX_CONNS];
++    int num_conns;
++    uint64_t use_count;
++    uint64_t pos;       // read position of the DVD callbacks
++
++    // How to open more connections like the first (I5).
++    struct mpv_global *global;
++    struct mp_cancel *cancel;
++    char *url;
++    int flags;
++};
++
++static bool has_remote_scheme(const char *url)
++{
++    bstr u = bstr0(url);
++    return bstr_case_startswith(u, bstr0("http://")) ||
++           bstr_case_startswith(u, bstr0("https://"));
++}
++
++bool disc_io_is_remote(const char *device)
++{
++    return device && has_remote_scheme(device);
++}
++
++bool disc_io_is_remote_iso(const char *device)
++{
++    if (!disc_io_is_remote(device))
++        return false;
++    bstr u = bstr0(device);
++    // Path ends at the query or fragment, if present.
++    int end = bstrcspn(u, "?#");
++    return bstr_case_endswith(bstr_splice(u, 0, end), bstr0(".iso"));
++}
++
++static bool url_is_sane(const char *url)
++{
++    size_t len = strnlen(url, MAX_URL_LEN + 1);
++    if (len > MAX_URL_LEN)
++        return false;
++    // No control characters: they have no place in a URL, and would let a
++    // crafted value inject header lines or confuse logs.
++    for (size_t n = 0; n < len; n++) {
++        if ((unsigned char)url[n] < 0x20 || url[n] == 0x7f)
++            return false;
++    }
++    return true;
++}
++
++// Open one nested stream and check it (I5, I6). Returns its size through
++// out_size, or NULL on failure.
++static struct stream *open_conn(struct disc_io *io, bool quiet,
++                                int64_t *out_size)
++{
++    struct stream_open_args args = {
++        .global = io->global,
++        .cancel = io->cancel,
++        .url = io->url,
++        .flags = io->flags | (quiet ? STREAM_LESS_NOISE : 0),
++        // Forced, never auto-probed: no other stream implementation (and
++        // so no disc stream) is tried for this URL (I5).
++#if HAVE_LIBCURL
++        .sinfo = &stream_info_curl,
++#else
++        .sinfo = &stream_info_ffmpeg,
++#endif
++    };
++    struct stream *s = NULL;
++    if (stream_create_with_args(&args, &s) != STREAM_OK || !s)
++        return NULL;
++
++    // A redirect could have moved us somewhere else, so check where we ended up.
++    if (s->effective_url && !disc_io_is_remote(s->effective_url)) {
++        MP_ERR(io, "Disc image redirected to a non-HTTP URL, refusing.\n");
++        goto fail;
++    }
++
++    // Disc libraries jump around the image, so range requests are required.
++    if (!s->seekable) {
++        if (!quiet)
++            MP_ERR(io, "Server does not support range requests for the disc image.\n");
++        goto fail;
++    }
++
++    *out_size = stream_get_size(s);
++    return s;
++
++fail:
++    free_stream(s);
++    return NULL;
++}
++
++struct disc_io *disc_io_open(struct stream *owner, const char *url, bool quiet)
++{
++    if (!owner || !disc_io_is_remote(url))
++        return NULL;
++    if (!url_is_sane(url)) {
++        // Don't print the URL: it's the thing that failed the check.
++        MP_ERR(owner, "Refusing disc image URL: too long or contains "
++                      "control characters.\n");
++        return NULL;
++    }
++
++    // The owner was opened under the origin rules. The nested streams get
++    // the same origin, so stream_create_instance()'s check_origin() can't
++    // grant more than the owner had (I5).
++    int origin = owner->stream_origin & STREAM_ORIGIN_MASK;
++    if (!origin)
++        return NULL;
++
++    struct disc_io *io = talloc_zero(NULL, struct disc_io);
++    io->log = owner->log;
++    io->global = owner->global;
++    io->cancel = owner->cancel;
++    io->url = talloc_strdup(io, url);
++    io->flags = STREAM_READ | origin;
++
++    int64_t size = -1;
++    struct stream *s = open_conn(io, quiet, &size);
++    if (!s)
++        goto fail;
++    if (size < 0 || (uint64_t)size < MIN_IMAGE_SIZE ||
++        (uint64_t)size > MAX_IMAGE_SIZE)
++    {
++        if (!quiet)
++            MP_ERR(io, "Disc image has an invalid or unknown size (%" PRId64 ").\n",
++                   size);
++        free_stream(s);
++        goto fail;
++    }
++    io->size = size;
++    io->conns[0] = (struct conn){ .s = s };
++    io->num_conns = 1;
++    mp_mutex_init(&io->lock);
++    return io;
++
++fail:
++    talloc_free(io);
++    return NULL;
++}
++
++void disc_io_close(struct disc_io *io)
++{
++    if (!io)
++        return;
++    for (int n = 0; n < io->num_conns; n++)
++        free_stream(io->conns[n].s);
++    mp_mutex_destroy(&io->lock);
++    talloc_free(io);
++}
++
++// Choose the connection for a read at pos. The caller must hold io->lock.
++static struct stream *pick_conn(struct disc_io *io, uint64_t pos)
++{
++    // A connection at or just before pos continues without a new request.
++    int best = -1;
++    uint64_t best_dist = 0;
++    for (int n = 0; n < io->num_conns; n++) {
++        int64_t at = stream_tell(io->conns[n].s);
++        if (at < 0 || pos < (uint64_t)at)
++            continue;
++        uint64_t dist = pos - at;
++        if (dist <= REUSE_WINDOW && (best < 0 || dist < best_dist)) {
++            best = n;
++            best_dist = dist;
++        }
++    }
++
++    // Otherwise, open another connection while there's room (I6); if that
++    // fails, fall back to reusing the least recently used one.
++    if (best < 0 && io->num_conns < MAX_CONNS) {
++        int64_t size = -1;
++        struct stream *s = open_conn(io, true, &size);
++        if (s && size == (int64_t)io->size) {
++            best = io->num_conns++;
++            io->conns[best] = (struct conn){ .s = s };
++        } else if (s) {
++            MP_WARN(io, "Server reported a different disc image size on a new "
++                        "connection, not using it.\n");
++            free_stream(s);
++        }
++    }
++    if (best < 0) {
++        best = 0;
++        for (int n = 1; n < io->num_conns; n++) {
++            if (io->conns[n].last_use < io->conns[best].last_use)
++                best = n;
++        }
++    }
++
++    io->conns[best].last_use = ++io->use_count;
++    return io->conns[best].s;
++}
++
++// Read len bytes at pos into buf. The caller must hold io->lock. Returns the
++// number of bytes read (fewer than len only at the end of the image), or -1.
++static int64_t pread_locked(struct disc_io *io, void *buf, uint64_t len,
++                            uint64_t pos)
++{
++    if (pos > io->size)
++        return -1;
++    len = MPMIN(len, io->size - pos); // I2: no overflow, pos <= size
++    if (!len)
++        return 0;
++    if (!buf)
++        return -1;
++
++    struct stream *s = pick_conn(io, pos);
++    if (!stream_seek(s, pos))
++        return -1;
++
++    uint64_t done = 0;
++    while (done < len) {
++        if (mp_cancel_test(s->cancel))
++            return -1;
++        int chunk = MPMIN(len - done, MAX_CHUNK);
++        int got = stream_read(s, (char *)buf + done, chunk);
++        if (got < 0 || got > chunk)
++            return -1;
++        if (got == 0)
++            break;
++        done += got;
++    }
++
++    // I3: the server said the image has io->size bytes, so a short read here
++    // means it was truncated or the connection broke.
++    if (done != len) {
++        MP_WARN(io, "Short read from disc image at %" PRIu64 " (%" PRIu64
++                " of %" PRIu64 " bytes).\n", pos, done, len);
++        return -1;
++    }
++    return done;
++}
++
++int disc_io_dvd_seek(struct disc_io *io, uint64_t pos)
++{
++    if (!io)
++        return -1;
++    if (pos > io->size)
++        return -1;
++    mp_mutex_lock(&io->lock);
++    io->pos = pos;
++    mp_mutex_unlock(&io->lock);
++    return 0;
++}
++
++int disc_io_dvd_read(struct disc_io *io, void *buf, int len)
++{
++    if (!io || len < 0)
++        return -1;
++    mp_mutex_lock(&io->lock);
++    int64_t got = pread_locked(io, buf, len, io->pos);
++    if (got > 0)
++        io->pos += got; // stays <= size, since pread_locked clamps
++    mp_mutex_unlock(&io->lock);
++    // got <= len, so it fits in an int.
++    return got;
++}
++
++int disc_io_bd_read_blocks(void *handle, void *buf, int lba, int num_blocks)
++{
++    struct disc_io *io = handle;
++    // libudfread's addresses are unsigned and libbluray passes them on as
++    // int, so a huge address arrives negative. Reject it rather than wrap.
++    if (!io || !buf || lba < 0 || num_blocks <= 0)
++        return 0;
++
++    uint64_t pos = (uint64_t)lba * DISC_IO_BLOCK_SIZE; // < 2^42, no overflow
++    if (pos >= io->size)
++        return 0;
++    uint64_t avail = (io->size - pos) / DISC_IO_BLOCK_SIZE;
++    uint64_t blocks = MPMIN((uint64_t)num_blocks, avail);
++    if (!blocks)
++        return 0;
++
++    mp_mutex_lock(&io->lock);
++    int64_t got = pread_locked(io, buf, blocks * DISC_IO_BLOCK_SIZE, pos);
++    mp_mutex_unlock(&io->lock);
++
++    if (got != (int64_t)(blocks * DISC_IO_BLOCK_SIZE))
++        return 0;
++    return blocks; // <= num_blocks, so it fits in an int (I1)
++}
+diff --git a/stream/disc_io.h b/stream/disc_io.h
+new file mode 100644
+index 0000000..b997066
+--- /dev/null
++++ b/stream/disc_io.h
+@@ -0,0 +1,62 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++// Block reader for disc images on a remote server (http/https), so that
++// libdvdnav, libdvdread and libbluray can read an .iso without a local path.
++//
++// Everything the server says is untrusted: its size, its data and whether a
++// read succeeds. The reader exposes a fixed-size, read-only byte range of
++// [0, size) and never reads outside it or outside the caller's buffer.
++
++#define DISC_IO_BLOCK_SIZE 2048
++
++struct stream;
++struct disc_io;
++
++// True if device names a remote image this reader handles (http:// or
++// https://). Anything else is a local path or drive.
++bool disc_io_is_remote(const char *device);
++
++// True if device is remote and the path of its URL (without the query or
++// fragment) ends in ".iso", case insensitively. Used for auto-detection.
++bool disc_io_is_remote_iso(const char *device);
++
++// Open url through the transport layer. The nested stream inherits owner's
++// origin and cancel handle, so it can't do more than owner could. Pass
++// quiet=true while probing. Returns NULL on any failure.
++struct disc_io *disc_io_open(struct stream *owner, const char *url, bool quiet);
++
++// Free io and close its connection. NULL is allowed. Call only after the
++// disc library that uses io has been closed.
++void disc_io_close(struct disc_io *io);
++
++// Callbacks for libdvdread/libdvdnav (dvd_reader_stream_cb). They keep a
++// read position in io. Seek returns 0 on success or -1. Read returns the
++// number of bytes read, 0 at the end of the image, or -1 on error.
++int disc_io_dvd_seek(struct disc_io *io, uint64_t pos);
++int disc_io_dvd_read(struct disc_io *io, void *buf, int len);
++
++// Callback for libbluray's bd_open_stream(). Returns the number of whole
++// 2048-byte blocks read, or 0 on error, as libudfread expects. This can be
++// called from several threads at once (BD-J).
++int disc_io_bd_read_blocks(void *io, void *buf, int lba, int num_blocks);
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index e445499..cde5788 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -44,6 +44,7 @@
+ #include "options/path.h"
+ #include "osdep/threads.h"
+ #include "stream.h"
++#include "disc_io.h"
+ #include "osdep/io.h"
+ #include "sub/osd.h"
+ #include "sub/img_convert.h"
+@@ -136,6 +137,7 @@ struct bluray_priv_s {
+     int cfg_title;
+     int cfg_playlist;
+     char *cfg_device;
++    struct disc_io *io;     // set if the device is a remote image
+ 
+     struct mp_bluray_opts *opts;
+     struct m_config_cache *opts_cache;
+@@ -623,6 +625,9 @@ static void bluray_stream_close(stream_t *s)
+         }
+         bd_close(priv->bd);
+     }
++    // After bd_close(): it stops the BD-J threads, so nothing calls into io.
++    disc_io_close(priv->io);
++    priv->io = NULL;
+     mp_mutex_lock(&bluray_log_lock);
+     // If we created the global log, unset it.
+     if (bluray_log == priv->bluray_log)
+@@ -1524,13 +1529,22 @@ static int bluray_stream_open_internal(stream_t *s)
+ #endif
+     }
+ 
+-    char *device_tmp = mp_get_user_path(NULL, s->global, device);
+-    char *keyfile = NULL;
+-    if (b->opts->keyfile && b->opts->keyfile[0])
+-        keyfile = mp_get_user_path(NULL, s->global, b->opts->keyfile);
+-    int opened = bd_open_disc(bd, device_tmp, keyfile);
+-    talloc_free(keyfile);
+-    talloc_free(device_tmp);
++    int opened = 0;
++    if (disc_io_is_remote(device)) {
++        if (b->opts->keyfile && b->opts->keyfile[0])
++            MP_WARN(s, "--bluray-key-file is not used for remote images.\n");
++        b->io = disc_io_open(s, device, b->probing);
++        if (b->io)
++            opened = bd_open_stream(bd, b->io, disc_io_bd_read_blocks);
++    } else {
++        char *device_tmp = mp_get_user_path(NULL, s->global, device);
++        char *keyfile = NULL;
++        if (b->opts->keyfile && b->opts->keyfile[0])
++            keyfile = mp_get_user_path(NULL, s->global, b->opts->keyfile);
++        opened = bd_open_disc(bd, device_tmp, keyfile);
++        talloc_free(keyfile);
++        talloc_free(device_tmp);
++    }
+     if (!opened) {
+         if (!b->probing)
+             MP_ERR(s, "Couldn't open Blu-ray device: %s\n", device);
+@@ -1795,13 +1809,22 @@ static int bdmv_dir_stream_open(stream_t *stream)
+     if (!stream->access_references)
+         goto unsupported;
+ 
+-    char *path = mp_file_get_path(priv, bstr0(stream->url));
++    // A remote URL is only taken if it names an .iso; the BDMV directory
++    // form below needs a local filesystem.
++    char *path = NULL;
++    if (disc_io_is_remote(stream->url)) {
++        if (!disc_io_is_remote_iso(stream->url))
++            goto unsupported;
++        path = stream->url;
++    } else {
++        path = mp_file_get_path(priv, bstr0(stream->url));
++    }
+     if (!path)
+         goto unsupported;
+ 
+     // Hand the .iso to libbluray as the device. Opening validates the disc
+     // info, so it doubles as the probe (see priv->probing).
+-    if (bstr_case_endswith(bstr0(path), bstr0(".iso"))) {
++    if (disc_io_is_remote(path) || bstr_case_endswith(bstr0(path), bstr0(".iso"))) {
+         priv->cfg_device = talloc_strdup(priv, path);
+         priv->probing = stream->autoprobed;
+         int r = bluray_stream_open_internal(stream);
+@@ -1846,6 +1869,6 @@ unsupported:
+ const stream_info_t stream_info_bdmv_dir = {
+     .name = "bdmv/bluray",
+     .open = bdmv_dir_stream_open,
+-    .protocols = (const char*const[]){ "file", "", NULL },
++    .protocols = (const char*const[]){ "file", "", "http", "https", NULL },
+     .stream_origin = STREAM_ORIGIN_UNSAFE,
+ };
+diff --git a/stream/stream_dvda.c b/stream/stream_dvda.c
+index 2c1f701..d497521 100644
+--- a/stream/stream_dvda.c
++++ b/stream/stream_dvda.c
+@@ -42,6 +42,7 @@
+ #include "options/options.h"
+ #include "options/path.h"
+ #include "stream.h"
++#include "disc_io.h"
+ 
+ #define TITLE_LONGEST -1
+ 
+@@ -162,6 +163,7 @@ struct priv {
+     mp_mutex still_lock;        // guards the still-picture state below
+     int page;                   // forced still page (--dvda-page), -1 = time-based
+     char *device;
++    struct disc_io *io;         // set if the device is a remote image
+     struct mp_log *lib_log;     // used by libdvdread's log callback
+     bool probing;               // open is an .iso auto-detection probe
+     struct dvda_opts *opts;
+@@ -745,6 +747,24 @@ static void stream_dvda_close(stream_t *stream)
+         DVDCloseFile(priv->sv_file);
+     if (priv->dvd)
+         DVDClose(priv->dvd);
++    priv->dvd = NULL;
++    // After DVDClose(): libdvdread no longer calls into it.
++    disc_io_close(priv->io);
++    priv->io = NULL;
++}
++
++// libdvdread hands the same pointer to the logger and to these callbacks, so
++// they receive our priv and use its disc_io.
++static int dvda_io_seek(void *p, uint64_t pos)
++{
++    struct priv *priv = p;
++    return disc_io_dvd_seek(priv->io, pos);
++}
++
++static int dvda_io_read(void *p, void *buf, int len)
++{
++    struct priv *priv = p;
++    return disc_io_dvd_read(priv->io, buf, len);
+ }
+ 
+ static void dvda_log(void *p, dvd_logger_level_t level,
+@@ -785,13 +805,27 @@ static int open_s_internal(stream_t *stream)
+         filename = DEFAULT_OPTICAL_DEVICE;
+     }
+ 
+-    char *path = mp_get_user_path(priv, stream->global, filename);
++    char *path = disc_io_is_remote(filename)
++               ? talloc_strdup(priv, filename)
++               : mp_get_user_path(priv, stream->global, filename);
+     if (!path)
+         goto err;
+ 
+     priv->lib_log = mp_log_new(stream, stream->log, "/libdvdread");
+     const dvd_logger_cb logger_cb = { .pf_log = dvda_log };
+-    priv->dvd = DVDOpenAudio(priv, &logger_cb, path);
++    if (disc_io_is_remote(path)) {
++        priv->io = disc_io_open(stream, path, priv->probing);
++        if (!priv->io)
++            goto err;
++        // No pf_readv, see stream_dvdnav.c. libdvdread keeps a pointer to the
++        // callback table, so it must outlive priv->dvd: keep it in static
++        // storage.
++        static dvd_reader_stream_cb cb = { .pf_seek = dvda_io_seek,
++                                           .pf_read = dvda_io_read };
++        priv->dvd = DVDOpenStreamAudio(priv, &logger_cb, &cb);
++    } else {
++        priv->dvd = DVDOpenAudio(priv, &logger_cb, path);
++    }
+     if (!priv->dvd) {
+         if (!priv->probing)
+             MP_ERR(stream, "Couldn't open DVD-Audio device: %s\n", path);
+@@ -909,13 +943,22 @@ static int ifo_dvda_stream_open(stream_t *stream)
+     priv->track = opts->edition_id >= 0 ? opts->edition_id : TITLE_LONGEST;
+     talloc_free(opts);
+ 
+-    char *path = mp_file_get_path(priv, bstr0(stream->url));
++    // A remote URL is only taken if it names an .iso; the IFO and directory
++    // forms below need a local filesystem.
++    char *path = NULL;
++    if (disc_io_is_remote(stream->url)) {
++        if (!disc_io_is_remote_iso(stream->url))
++            goto unsupported;
++        path = stream->url;
++    } else {
++        path = mp_file_get_path(priv, bstr0(stream->url));
++    }
+     if (!path)
+         goto unsupported;
+ 
+     // Hand the .iso to libdvdread as the device. Opening validates the AMG
+     // IFO, so it doubles as the probe (see priv->probing).
+-    if (bstr_case_endswith(bstr0(path), bstr0(".iso"))) {
++    if (disc_io_is_remote(path) || bstr_case_endswith(bstr0(path), bstr0(".iso"))) {
+         priv->device = talloc_strdup(priv, path);
+         priv->probing = stream->autoprobed;
+         int r = open_s_internal(stream);
+@@ -955,6 +998,6 @@ unsupported:
+ const stream_info_t stream_info_ifo_dvda = {
+     .name = "ifo_dvda",
+     .open = ifo_dvda_stream_open,
+-    .protocols = (const char *const[]){ "file", "", NULL },
++    .protocols = (const char *const[]){ "file", "", "http", "https", NULL },
+     .stream_origin = STREAM_ORIGIN_UNSAFE,
+ };
+diff --git a/stream/stream_dvdnav.c b/stream/stream_dvdnav.c
+index 19f724f..91888bc 100644
+--- a/stream/stream_dvdnav.c
++++ b/stream/stream_dvdnav.c
+@@ -49,6 +49,7 @@
+ #include "osdep/threads.h"
+ #include "osdep/timer.h"
+ #include "stream.h"
++#include "disc_io.h"
+ #include "demux/demux.h"
+ #include "video/csputils.h"
+ #include "video/out/vo.h"
+@@ -77,6 +78,7 @@ struct priv {
+ 
+     int track;
+     char *device;
++    struct disc_io *io;                 // set if the device is a remote image
+ 
+     mp_mutex lock;                      // guards the nav/menu state below
+ 
+@@ -1439,6 +1441,9 @@ static void stream_dvdnav_close(stream_t *s)
+     priv->dvdnav = NULL;
+     if (priv->dvd_speed)
+         dvd_set_speed(s, priv->filename, -1);
++    // After dvdnav_close(): libdvdnav no longer calls into it.
++    disc_io_close(priv->io);
++    priv->io = NULL;
+     mp_mutex_destroy(&priv->lock);
+ }
+ 
+@@ -1462,11 +1467,31 @@ static void dvdnav_log(void *p, dvdnav_logger_level_t level,
+     mp_msg(priv->lib_log, lvl, "\n");
+ }
+ 
++// libdvdnav hands the same pointer to the logger and to these callbacks, so
++// they receive our priv and use its disc_io.
++static int nav_io_seek(void *p, uint64_t pos)
++{
++    struct priv *priv = p;
++    return disc_io_dvd_seek(priv->io, pos);
++}
++
++static int nav_io_read(void *p, void *buf, int len)
++{
++    struct priv *priv = p;
++    return disc_io_dvd_read(priv->io, buf, len);
++}
++
+ static dvdnav_status_t nav_open(stream_t *stream, dvdnav_t **dest, const char *path)
+ {
+     struct priv *priv = stream->priv;
+     priv->lib_log = mp_log_new(stream, stream->log, "/libdvdnav");
+     const dvdnav_logger_cb logger_cb = { .pf_log = dvdnav_log };
++    if (priv->io) {
++        // No pf_readv: libdvdcss then never uses vectored reads, which take
++        // a struct iovec whose layout we don't control on every platform.
++        dvdnav_stream_cb cb = { .pf_seek = nav_io_seek, .pf_read = nav_io_read };
++        return dvdnav_open_stream2(dest, priv, &logger_cb, &cb);
++    }
+     return dvdnav_open2(dest, priv, &logger_cb, path);
+ }
+ 
+@@ -1515,11 +1540,18 @@ static struct priv *new_dvdnav_stream(stream_t *stream, char *filename)
+     if (!filename)
+         return NULL;
+ 
+-    if (!(priv->filename = mp_get_user_path(priv, stream->global, filename)))
+-        return NULL;
++    if (disc_io_is_remote(filename)) {
++        priv->filename = talloc_strdup(priv, filename);
++        priv->io = disc_io_open(stream, filename, priv->probing);
++        if (!priv->io)
++            return NULL;
++    } else {
++        if (!(priv->filename = mp_get_user_path(priv, stream->global, filename)))
++            return NULL;
+ 
+-    priv->dvd_speed = priv->opts->speed;
+-    dvd_set_speed(stream, priv->filename, priv->dvd_speed);
++        priv->dvd_speed = priv->opts->speed;
++        dvd_set_speed(stream, priv->filename, priv->dvd_speed);
++    }
+ 
+     if (nav_open(stream, &priv->dvdnav, priv->filename) != DVDNAV_STATUS_OK)
+         return NULL;
+@@ -1713,13 +1745,22 @@ static int ifo_dvdnav_stream_open(stream_t *stream)
+                   (opts->disc_menu ? TITLE_MENU : TITLE_LONGEST);
+     talloc_free(opts);
+ 
+-    char *path = mp_file_get_path(priv, bstr0(stream->url));
++    // A remote URL is only taken if it names an .iso; the IFO and directory
++    // forms below need a local filesystem.
++    char *path = NULL;
++    if (disc_io_is_remote(stream->url)) {
++        if (!disc_io_is_remote_iso(stream->url))
++            goto unsupported;
++        path = stream->url;
++    } else {
++        path = mp_file_get_path(priv, bstr0(stream->url));
++    }
+     if (!path)
+         goto unsupported;
+ 
+     // Hand the .iso to libdvdnav as the device. Opening validates the VMG
+     // IFO, so it doubles as the probe (see priv->probing).
+-    if (bstr_case_endswith(bstr0(path), bstr0(".iso"))) {
++    if (disc_io_is_remote(path) || bstr_case_endswith(bstr0(path), bstr0(".iso"))) {
+         priv->device = talloc_strdup(priv, path);
+         priv->probing = stream->autoprobed;
+         int r = open_s_internal(stream);
+@@ -1759,6 +1800,6 @@ unsupported:
+ const stream_info_t stream_info_ifo_dvdnav = {
+     .name = "ifo_dvdnav",
+     .open = ifo_dvdnav_stream_open,
+-    .protocols = (const char*const[]){ "file", "", NULL },
++    .protocols = (const char*const[]){ "file", "", "http", "https", NULL },
+     .stream_origin = STREAM_ORIGIN_UNSAFE,
+ };
+-- 
+2.54.0.windows.1
+

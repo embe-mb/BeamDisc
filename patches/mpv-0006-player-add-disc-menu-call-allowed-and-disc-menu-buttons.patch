@@ -1,0 +1,217 @@
+From bbe8ddbc76d18a0f4ebf1045a29b17f54a27bcbc Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Tue, 08 Dec 2026 07:32:41 +0000
+Subject: [PATCH] player: add disc-menu-call-allowed and disc-menu-buttons
+ properties
+
+disc-menu-call-allowed reports whether the disc currently lets the player
+jump to its menus: DVD user operation restrictions (both title and root
+menu calls masked) or the Blu-ray UO mask (menu call). A front end can
+grey out a "skip to menu" control while a disc forbids it, typically
+during warning screens.
+
+disc-menu-buttons is true while a menu with buttons is on screen. A DVD
+can play video from a menu domain (VTSM) with no buttons at all, often
+its warnings and logos; disc-menu-active is true there too, which made
+those screens indistinguishable from a real menu. On Blu-ray it follows
+disc-menu-active.
+
+Both are read-only, derived from the nav state and notified on change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ player/command.c       | 30 ++++++++++++++++++++++++++++++
+ player/discnav.c       | 14 ++++++++++++++
+ stream/stream.h        |  6 ++++++
+ stream/stream_bluray.c |  8 ++++++++
+ stream/stream_dvdnav.c |  9 +++++++++
+ 5 files changed, 67 insertions(+)
+
+diff --git a/player/command.c b/player/command.c
+index 6b361a0..3ba9e19 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -1159,6 +1159,34 @@ static int mp_property_disc_menu_active(void *ctx, struct m_property *prop,
+     return m_property_bool_ro(action, arg, st.menu_active);
+ }
+ 
++// Whether the disc lets the player jump to its menu right now.
++static int mp_property_disc_menu_call_allowed(void *ctx, struct m_property *prop,
++                                              int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    struct stream *s = disc_nav_get_stream(mpctx);
++    if (!s)
++        return M_PROPERTY_UNAVAILABLE;
++    struct stream_nav_state st = {0};
++    if (stream_control(s, STREAM_CTRL_GET_NAV_STATE, &st) < 1)
++        return M_PROPERTY_UNAVAILABLE;
++    return m_property_bool_ro(action, arg, !st.menu_call_blocked);
++}
++
++// Whether the menu on screen has buttons (see stream_nav_state).
++static int mp_property_disc_menu_buttons(void *ctx, struct m_property *prop,
++                                         int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    struct stream *s = disc_nav_get_stream(mpctx);
++    if (!s)
++        return M_PROPERTY_UNAVAILABLE;
++    struct stream_nav_state st = {0};
++    if (stream_control(s, STREAM_CTRL_GET_NAV_STATE, &st) < 1)
++        return M_PROPERTY_UNAVAILABLE;
++    return m_property_bool_ro(action, arg, st.menu_active && st.menu_has_buttons);
++}
++
+ // What the last discnav mouse-move found under the mouse: "button", "none",
+ // or "unknown" when the disc can't tell (BD-J menus).
+ static int mp_property_disc_menu_pointer(void *ctx, struct m_property *prop,
+@@ -4741,6 +4769,8 @@ static const struct m_property mp_properties_base[] = {
+     {"current-edition", mp_property_current_edition},
+     {"disc-menu-active", mp_property_disc_menu_active},
+     {"disc-menu-pointer", mp_property_disc_menu_pointer},
++    {"disc-menu-call-allowed", mp_property_disc_menu_call_allowed},
++    {"disc-menu-buttons", mp_property_disc_menu_buttons},
+     {"chapters", mp_property_chapters},
+     {"editions", mp_property_editions},
+     {"metadata", mp_property_metadata},
+diff --git a/player/discnav.c b/player/discnav.c
+index 4906a41..6d20dc1 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -84,6 +84,10 @@ struct disc_nav_state {
+     // keeps EOF from ending playback.
+     uint32_t jump_disc_id;
+     double jump_until;
++
++    // disc-menu-call-allowed, disc-menu-buttons: last values notified.
++    bool menu_call_blocked;
++    bool menu_buttons;
+ };
+ 
+ static bool is_dvd_sub_track(struct track *t)
+@@ -587,6 +591,16 @@ void disc_nav_update(struct MPContext *mpctx)
+         return;
+     }
+ 
++    if (nav.menu_call_blocked != st->menu_call_blocked) {
++        st->menu_call_blocked = nav.menu_call_blocked;
++        mp_notify_property(mpctx, "disc-menu-call-allowed");
++    }
++    bool buttons = nav.menu_active && nav.menu_has_buttons;
++    if (buttons != st->menu_buttons) {
++        st->menu_buttons = buttons;
++        mp_notify_property(mpctx, "disc-menu-buttons");
++    }
++
+     if (!st->menu_active_seen || nav.menu_active != st->last_menu_active) {
+         st->menu_active_seen = true;
+         st->last_menu_active = nav.menu_active;
+diff --git a/stream/stream.h b/stream/stream.h
+index e80ee0e..04a3c76 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -209,6 +209,12 @@ struct stream_nav_state {
+     bool sub_visible;   // disc says subs should be displayed
+     int angle;          // 1-based current angle (0 if unknown)
+     int num_angles;     // total angle count (0 if unknown or always 1)
++    // The disc forbids jumping to its menus right now (user operation
++    // restrictions, e.g. while a warning screen plays).
++    bool menu_call_blocked;
++    // The menu has buttons to press. A DVD can play video from a menu
++    // section (warnings, logos) with none: that is not a menu to the user.
++    bool menu_has_buttons;
+ };
+ 
+ struct stream_name_req {
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index 6e7c743..c23da66 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -178,6 +178,7 @@ struct bluray_priv_s {
+     int audio_stream_num;
+     int sub_stream_num;
+     bool sub_visible;
++    uint32_t uo_mask;           // BLURAY_UO_* the disc masks (overlay_lock)
+ };
+ 
+ // Lazy (re-)allocation for an overlay plane's working+publish buffer pair.
+@@ -720,6 +721,11 @@ static int bluray_stream_fill_buffer(stream_t *s, void *buf, int len)
+         case BD_EVENT_IDLE:
+             bdj_idle = true;
+             break;
++        case BD_EVENT_UO_MASK_CHANGED:
++            mp_mutex_lock(&b->overlay_lock);
++            b->uo_mask = ev.param;
++            mp_mutex_unlock(&b->overlay_lock);
++            break;
+         case BD_EVENT_STILL:
+             mp_mutex_lock(&b->overlay_lock);
+             b->still_active = ev.param != 0;
+@@ -1319,6 +1325,7 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+             .sub_visible = b->sub_visible,
+             .angle = b->current_angle + 1,
+             .num_angles = ti ? ti->angle_count : 0,
++            .menu_call_blocked = b->uo_mask & BLURAY_UO_MENU_CALL,
+         };
+         if (b->hdmv_mode) {
+             // There is no reliable "menu on screen" signal that covers both
+@@ -1326,6 +1333,7 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+             // plane is treated as an active menu.
+             st->nav_active = true;
+             st->menu_active = b->ig.visible || b->pg.visible;
++            st->menu_has_buttons = st->menu_active;
+             st->still_active = b->still_active;
+             st->src_w = MPMAX(b->ig.disp_w, b->pg.disp_w);
+             st->src_h = MPMAX(b->ig.disp_h, b->pg.disp_h);
+diff --git a/stream/stream_dvdnav.c b/stream/stream_dvdnav.c
+index d4d3828..8432aa5 100644
+--- a/stream/stream_dvdnav.c
++++ b/stream/stream_dvdnav.c
+@@ -83,6 +83,7 @@ struct priv {
+     mp_mutex lock;                      // guards the nav/menu state below
+ 
+     bool still_active;                  // fill_buffer() is holding a still
++    bool menu_buttons;                  // the menu's PCI has buttons
+     uint32_t spu_clut[16];              // the PGC's CLUT, as 0xRRGGBB
+     bool spu_clut_valid;
+     bool in_menu;
+@@ -415,6 +416,8 @@ static void update_highlight(struct priv *priv)
+     priv->in_menu = in_menu_domain(priv->dvdnav);
+     pci_t *pci = priv->in_menu && priv->pci_valid ? &priv->pci : NULL;
+     bool has_buttons = pci && pci->hli.hl_gi.hli_ss != 0 && pci->hli.hl_gi.btn_ns > 0;
++    bool prev_buttons = priv->menu_buttons;
++    priv->menu_buttons = has_buttons;
+ 
+     // Suppress the visible highlight while we're inside the menu's intro.
+     // The PCI gives us both the current VOBU's start PTS and the highlight
+@@ -442,6 +445,7 @@ static void update_highlight(struct priv *priv)
+     }
+ 
+     if (priv->in_menu != prev_menu || priv->current_button != prev_btn ||
++        priv->menu_buttons != prev_buttons ||
+         memcmp(&prev_hl, &priv->hl, sizeof(prev_hl)) != 0)
+     {
+         priv->nav_change_id++;
+@@ -1408,6 +1412,9 @@ static int control(stream_t *stream, int cmd, void *arg)
+         bool no_audio = true;
+         for (int n = 0; n < 8 && no_audio; n++)
+             no_audio = dvdnav_get_audio_logical_stream(dvdnav, n) == -1;
++        // Both menu calls masked: no way to the menu from here.
++        user_ops_t uops = dvdnav_get_restrictions(dvdnav);
++        bool menu_blocked = uops.title_menu_call && uops.root_menu_call;
+         mp_mutex_lock(&priv->lock);
+         if (priv->src_w <= 0 || priv->src_h <= 0)
+             refresh_video_resolution(priv);
+@@ -1427,6 +1434,8 @@ static int control(stream_t *stream, int cmd, void *arg)
+             .sub_visible = priv->sub_visible,
+             .angle = cur_angle,
+             .num_angles = num_angles,
++            .menu_call_blocked = menu_blocked,
++            .menu_has_buttons = priv->in_menu && priv->menu_buttons,
+         };
+         mp_mutex_unlock(&priv->lock);
+         return STREAM_OK;
+-- 
+2.54.0.windows.1
+

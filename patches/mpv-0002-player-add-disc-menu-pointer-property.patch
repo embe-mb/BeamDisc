@@ -1,0 +1,246 @@
+From af72ac2795a1682bb06ce0794712e61041e6374c Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Mon, 07 Dec 2026 19:56:33 +0000
+Subject: [PATCH] player: add disc-menu-pointer property
+
+Report whether the last discnav mouse-move or mouse-click landed on a
+menu button: libdvdnav and libbluray (HDMV) already answer this from
+dvdnav_mouse_select() and bd_mouse_select(), but the answer was thrown
+away. Front ends need it to show a pointer cursor over buttons. BD-J
+menus are drawn by the disc's own Java code and report "unknown".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ DOCS/man/input.rst     |  8 ++++++++
+ player/command.c       | 21 +++++++++++++++++++--
+ player/core.h          |  2 ++
+ player/discnav.c       | 24 ++++++++++++++++++++++++
+ stream/stream.h        |  3 +++
+ stream/stream_bluray.c | 27 ++++++++++++++++++++++-----
+ stream/stream_dvdnav.c |  5 ++++-
+ 7 files changed, 82 insertions(+), 8 deletions(-)
+
+diff --git a/DOCS/man/input.rst b/DOCS/man/input.rst
+index 70c3418..97621f8 100644
+--- a/DOCS/man/input.rst
++++ b/DOCS/man/input.rst
+@@ -2500,6 +2500,14 @@ Property list
+     overlay), and ``no`` otherwise. Unavailable when the currently playing
+     source is not an optical disc.
+ 
++``disc-menu-pointer``
++    What the last ``discnav mouse-move`` or ``mouse-click`` found under the
++    mouse: ``button`` when it is over a menu button, ``none`` when it is not,
++    and ``unknown`` when the disc cannot tell (Blu-ray BD-J menus, which are
++    drawn by the disc's own Java code). Resets to ``none`` whenever a menu
++    opens or closes. Front ends can use it to show a pointer cursor. Unavailable
++    when the currently playing source is not an optical disc.
++
+ ``chapters``
+     Number of chapters.
+ 
+diff --git a/player/command.c b/player/command.c
+index 981fe47..6b361a0 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -1159,6 +1159,19 @@ static int mp_property_disc_menu_active(void *ctx, struct m_property *prop,
+     return m_property_bool_ro(action, arg, st.menu_active);
+ }
+ 
++// What the last discnav mouse-move found under the mouse: "button", "none",
++// or "unknown" when the disc can't tell (BD-J menus).
++static int mp_property_disc_menu_pointer(void *ctx, struct m_property *prop,
++                                         int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    if (!disc_nav_get_stream(mpctx))
++        return M_PROPERTY_UNAVAILABLE;
++    int p = disc_nav_get_pointer(mpctx);
++    return m_property_strdup_ro(action, arg,
++                                p > 0 ? "button" : p == 0 ? "none" : "unknown");
++}
++
+ static int mp_property_edition(void *ctx, struct m_property *prop,
+                                int action, void *arg)
+ {
+@@ -4727,6 +4740,7 @@ static const struct m_property mp_properties_base[] = {
+     {"edition", mp_property_edition},
+     {"current-edition", mp_property_current_edition},
+     {"disc-menu-active", mp_property_disc_menu_active},
++    {"disc-menu-pointer", mp_property_disc_menu_pointer},
+     {"chapters", mp_property_chapters},
+     {"editions", mp_property_editions},
+     {"metadata", mp_property_metadata},
+@@ -7554,7 +7568,7 @@ static void cmd_discnav(void *p)
+         return;
+     }
+ 
+-    struct stream_nav_cmd nc = { .action = action };
++    struct stream_nav_cmd nc = { .action = action, .on_button = 0 };
+ 
+     struct stream_nav_state pre = {0};
+     stream_control(s, STREAM_CTRL_GET_NAV_STATE, &pre);
+@@ -7577,7 +7591,10 @@ static void cmd_discnav(void *p)
+         }
+     }
+ 
+-    if (stream_control(s, STREAM_CTRL_NAV_CMD, &nc) < 1) {
++    bool ok = stream_control(s, STREAM_CTRL_NAV_CMD, &nc) >= 1;
++    if (action == STREAM_NAV_MOUSE_MOVE || action == STREAM_NAV_MOUSE_CLICK)
++        disc_nav_set_pointer(mpctx, ok ? nc.on_button : 0);
++    if (!ok) {
+         cmd->success = false;
+     } else if (mpctx->demuxer && stream_nav_action_activates(action)) {
+         demux_drive_nav(mpctx->demuxer);
+diff --git a/player/core.h b/player/core.h
+index f0124c7..1640915 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -686,6 +686,8 @@ void disc_nav_update(struct MPContext *mpctx);
+ void disc_nav_reset(struct MPContext *mpctx);
+ void disc_nav_destroy(struct MPContext *mpctx);
+ struct stream *disc_nav_get_stream(struct MPContext *mpctx);
++void disc_nav_set_pointer(struct MPContext *mpctx, int on_button);
++int disc_nav_get_pointer(struct MPContext *mpctx);
+ bool disc_nav_mouse_pos_to_src(struct MPContext *mpctx, int src_w, int src_h,
+                                int *out_x, int *out_y);
+ 
+diff --git a/player/discnav.c b/player/discnav.c
+index 8c8ad52..83afbba 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -74,6 +74,10 @@ struct disc_nav_state {
+     // Last menu_active pushed through property-change notification.
+     bool last_menu_active;
+     bool menu_active_seen;
++
++    // disc-menu-pointer: what the last mouse move found. 0 no button (also
++    // the reset state), 1 a button, 2 the disc can't tell.
++    int pointer;
+ };
+ 
+ static bool is_dvd_sub_track(struct track *t)
+@@ -113,6 +117,23 @@ void disc_nav_destroy(struct MPContext *mpctx)
+     TA_FREEP(&mpctx->disc_nav);
+ }
+ 
++// on_button: 1 the mouse is over a menu button, 0 it isn't, -1 can't tell.
++void disc_nav_set_pointer(struct MPContext *mpctx, int on_button)
++{
++    struct disc_nav_state *st = get_state(mpctx);
++    int v = on_button > 0 ? 1 : on_button < 0 ? 2 : 0;
++    if (st->pointer != v) {
++        st->pointer = v;
++        mp_notify_property(mpctx, "disc-menu-pointer");
++    }
++}
++
++int disc_nav_get_pointer(struct MPContext *mpctx)
++{
++    int p = mpctx->disc_nav ? mpctx->disc_nav->pointer : 0;
++    return p == 2 ? -1 : p;
++}
++
+ struct stream *disc_nav_get_stream(struct MPContext *mpctx)
+ {
+     if (!mpctx->demuxer || !mpctx->demuxer->stream)
+@@ -548,6 +569,9 @@ void disc_nav_update(struct MPContext *mpctx)
+         st->menu_active_seen = true;
+         st->last_menu_active = nav.menu_active;
+         mp_notify_property(mpctx, "disc-menu-active");
++        // A menu that opened or closed has no button under the mouse until
++        // the next mouse move says otherwise.
++        disc_nav_set_pointer(mpctx, 0);
+     }
+ 
+     check_async_discontinuity(mpctx, s, &nav);
+diff --git a/stream/stream.h b/stream/stream.h
+index ed40d06..e80ee0e 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -156,6 +156,9 @@ enum stream_nav_action {
+ struct stream_nav_cmd {
+     enum stream_nav_action action;
+     int x, y; // for MOUSE_*
++    // Output, MOUSE_*: whether (x, y) is over a menu button. 1 yes, 0 no,
++    // -1 the stream cannot tell (e.g. BD-J, which draws its own menus).
++    int on_button;
+ };
+ 
+ // Whether the action can activate a button / run a disc VM command.
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index cde5788..6e7c743 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -130,6 +130,7 @@ struct bluray_priv_s {
+     int current_title;
+     int current_playlist;
+     int current_playitem;
++    bool bdj_title;             // the running title is BD-J (overlay_lock)
+ 
+     // Cached map from filtered title index (0..num_titles-1) to mpls_id.
+     uint32_t *title_to_playlist;
+@@ -778,6 +779,16 @@ static int bluray_stream_fill_buffer(stream_t *s, void *buf, int len)
+             b->clip_open = false;
+             if (b->hdmv_mode)
+                 b->discontinuity_id++;
++            // titles[] is indexed 0 (Top Menu) .. num_titles; First Play
++            // has its own pointer. Anything else is unknown: assume BD-J,
++            // which only makes the mouse report "can't tell".
++            const BLURAY_DISC_INFO *di = bd_get_disc_info(b->bd);
++            const BLURAY_TITLE *t = NULL;
++            if (di && ev.param == BLURAY_TITLE_FIRST_PLAY)
++                t = di->first_play;
++            else if (di && di->titles && ev.param <= di->num_titles)
++                t = di->titles[ev.param];
++            b->bdj_title = !t || t->bdj;
+             mp_mutex_unlock(&b->overlay_lock);
+             break;
+         }
+@@ -1253,13 +1264,19 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+             key = BD_VK_POPUP;
+             break;
+         case STREAM_NAV_MOUSE_MOVE:
+-            bd_mouse_select(b->bd, -1, nav->x, nav->y);
+-            break;
+-        case STREAM_NAV_MOUSE_CLICK:
+-            bd_mouse_select(b->bd, -1, nav->x, nav->y);
+-            key = BD_VK_MOUSE_ACTIVATE;
++        case STREAM_NAV_MOUSE_CLICK: {
++            // HDMV: 1 over a button, 0 not, <0 no menu drawn. BD-J menus are
++            // Java's: libbluray only forwards the event and can't tell.
++            int r = bd_mouse_select(b->bd, -1, nav->x, nav->y);
++            mp_mutex_lock(&b->overlay_lock);
++            bool bdj = b->bdj_title;
++            mp_mutex_unlock(&b->overlay_lock);
++            nav->on_button = bdj ? -1 : r > 0;
++            if (nav->action == STREAM_NAV_MOUSE_CLICK)
++                key = BD_VK_MOUSE_ACTIVATE;
+             break;
+         }
++        }
+         if (key != BD_VK_NONE)
+             bd_user_input(b->bd, -1, key);
+         // If an activation just ran a button command, it may have released a
+diff --git a/stream/stream_dvdnav.c b/stream/stream_dvdnav.c
+index 91888bc..d4d3828 100644
+--- a/stream/stream_dvdnav.c
++++ b/stream/stream_dvdnav.c
+@@ -550,10 +550,13 @@ static bool do_nav_cmd(stream_t *stream, struct stream_nav_cmd *cmd)
+         select_neighbour_button(priv, pci, cmd->action);
+         break;
+     case STREAM_NAV_MOUSE_MOVE:
+-        dvdnav_mouse_select(priv->dvdnav, pci, cmd->x, cmd->y);
++        // libdvdnav answers OK only when (x, y) lies inside a button.
++        cmd->on_button =
++            dvdnav_mouse_select(priv->dvdnav, pci, cmd->x, cmd->y) == DVDNAV_STATUS_OK;
+         break;
+     case STREAM_NAV_MOUSE_CLICK:
+         acted = dvdnav_mouse_activate(priv->dvdnav, pci, cmd->x, cmd->y) == DVDNAV_STATUS_OK;
++        cmd->on_button = acted;
+         break;
+     case STREAM_NAV_SELECT:
+         acted = dvdnav_button_activate(priv->dvdnav, pci) == DVDNAV_STATUS_OK;
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,12 @@
+[package]
+name = "beamdisc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# No third-party dependencies in the disc-image code: the less code between
+# a user's files and the network, the better.
+[dependencies]
+
+[profile.release]
+overflow-checks = true

@@ -1,0 +1,54 @@
+#!/bin/bash
+# Download the exact third-party sources the BeamDisc client is built from
+# and apply BeamDisc's patches (patches/). Everything lands in build/vendor,
+# which the Windows and Linux build scripts read.
+#   build/fetch_sources.sh [dest]
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(dirname "$HERE")
+DEST=${1:-$HERE/vendor}
+P=$ROOT/patches
+mkdir -p "$DEST/libsrc"
+cd "$DEST"
+
+# name  url  sha256
+fetch_tarball() {
+  local dir=$1 url=$2 sum=$3 file
+  file=$(basename "$url")
+  [ -d "libsrc/$dir" ] && { echo "have $dir"; return; }
+  curl -fsSL -o "libsrc/$file" "$url"
+  echo "$sum  libsrc/$file" | sha256sum -c -
+  tar -C libsrc -xf "libsrc/$file"
+}
+# name  repo  commit
+fetch_git() {
+  local dir=$1 repo=$2 rev=$3
+  [ -n "$(ls -A "$dir" 2>/dev/null)" ] && { echo "have $dir"; return; }
+  git init -q "$dir"
+  git -C "$dir" fetch -q --depth 1 "$repo" "$rev"
+  git -C "$dir" -c advice.detachedHead=false checkout -q FETCH_HEAD
+  [ "$(git -C "$dir" rev-parse HEAD)" = "$rev" ] || { echo "$dir: wrong commit"; exit 1; }
+}
+apply() { # dir patch...
+  local dir=$1; shift
+  for p in "$@"; do git -C "$dir" apply --whitespace=nowarn "$p"; echo "patched $dir: $(basename "$p")"; done
+}
+
+if [ ! -d mpv-src ]; then
+  fetch_git mpv-src https://github.com/mpv-player/mpv.git b0841e8c4d156b8403dc1876c4cbd9011eb583f3
+  apply mpv-src "$P"/mpv-*.patch
+fi
+if [ ! -d libsrc/libdvdnav ]; then
+  fetch_git libsrc/libdvdnav https://code.videolan.org/videolan/libdvdnav.git 8147ccd35e5aae4afdd21171cf7b6b4d8f179d28
+  apply libsrc/libdvdnav "$P"/libdvdnav-*.patch
+fi
+if [ ! -d libsrc/libbluray ]; then
+  fetch_git libsrc/libbluray https://code.videolan.org/videolan/libbluray.git 9a9f9c7c10c911dcf5bb95548947b5047c72159d
+  fetch_git libsrc/libbluray/contrib/libudfread https://code.videolan.org/videolan/libudfread.git 139a2194525f2745b98a98e4d8fa627d07440176
+fi
+fetch_tarball libdvdread-7.1.1 https://download.videolan.org/pub/videolan/libdvdread/7.1.1/libdvdread-7.1.1.tar.xz a0d47876548bec806774bbf8dbf20bb19ba139464383156b32eb8e59915b90a9
+if [ ! -d libsrc/ffmpeg-9.1 ]; then
+  fetch_tarball ffmpeg-9.1 https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
+  (cd libsrc/ffmpeg-9.1 && patch -s -p1 < "$P"/ffmpeg-0001-*.patch) && echo "patched ffmpeg-9.1"
+fi
+echo "sources ready in $DEST"
