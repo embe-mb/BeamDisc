@@ -1,7 +1,7 @@
 name: beamdisc
 description: "BeamDisc: play your DVD and Blu-ray discs, menus and all, from a BeamDisc server."
 publish_to: 'none'
-version: 0.1.1+2
+version: 0.1.2+3
 
 environment:
   sdk: ^3.6.0

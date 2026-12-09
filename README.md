@@ -45,15 +45,29 @@ Keep the server window open while you watch. It keeps its data in a
    `192.168.1.20`), or `127.0.0.1` on the same computer.
 3. Enter the setup code, then your name and a password. This creates the
    admin account.
-4. Open **Settings › Libraries › Add a library**, pick a folder of discs on
-   the server and give it a name. BeamDisc finds every disc image and disc
-   folder inside it.
+4. Open **Settings › Libraries › Add a library**, choose **Movies** or
+   **TV Shows**, pick the folder on the server and give it a name. Lay the
+   folder out like this (disc images or disc folders with VIDEO_TS or BDMV):
+
+   ```
+   Movies                          TV Shows
+     Film (2001)                     Show (2004)
+       Disc 1.iso                      Season 1
+       Disc 2.iso                        Disc 1.iso
+     Other Film (1999)                   Disc 2
+       VIDEO_TS                            VIDEO_TS
+                                       Season 2
+                                         VIDEO_TS
+   ```
+
+   Each film or show is one case on the shelf, however many discs it has;
+   its page lists the discs (by season for a show).
 5. To let others in your home watch, add them under **Settings › Users**.
    They then pick their profile when they connect.
 
 ### 4. Watch
 
-Pick a disc to open its page, then:
+Pick a film or show to open its page, then, for the disc you want:
 
 - **Authentic Play** starts the disc as a disc player would, with its own
   warnings, trailers and menus.
