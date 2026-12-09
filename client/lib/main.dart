@@ -24,7 +24,7 @@ Future<void> main() async {
   final saved = dev != null && dev.isNotEmpty ? SavedServer(dev, env['BEAMDISC_TOKEN']) : await SavedServer.load();
   registerNativeLicenses();
   runApp(BeamDiscApp(saved: saved));
-  WindowsGamepad.start();
+  Gamepad.start();
   AppWindow.applySetting();
 }
 

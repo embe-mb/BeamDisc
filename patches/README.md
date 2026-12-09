@@ -261,3 +261,22 @@ Blu-ray PGS) with readable ones. BeamDisc's Settings → Subtitles uses it.
 Tested on a Japanese DVD's subtitles: the disc's grey
 text came out yellow with a black outline, and its burned-in title cards
 were untouched.
+
+## media_kit_video-0001: Linux video drawn with the GPU again
+
+Since Flutter 3.38, no EGL context is current on the thread where
+media_kit_video 2.0.1 creates its video outputs, so on Linux every output
+fell back to software rendering: mpv decoded in software and each frame was
+copied through the CPU, which stutters on DVDs and Blu-rays. On X11, GTK's
+own GLX context also blocked `eglMakeCurrent` (`EGL_BAD_ACCESS`).
+
+The patch is media-kit pull request #1466
+(<https://github.com/media-kit/media-kit/pull/1466>, commit `5c533691f0f1`)
+without its stand-alone test program. It takes the EGL display from GDK,
+puts GDK's context aside while its own isolated context is current, and
+checks that frames can be shared through an EGLImage before using the GPU
+path; otherwise it falls back to software as before, and the log says why.
+
+The patched package lives in `client/third_party/media_kit_video`, and
+`client/pubspec.yaml` points `media_kit_video` there. Remove both once a
+media_kit_video release includes the fix.

@@ -44,8 +44,10 @@ List<String> _notes(NavDevice d) => switch (d) {
           'Pads with symbol buttons: ✕ is A, ○ is B, □ is X and △ is Y. A Steam Controller works in its gamepad layout.',
           if (Platform.isWindows)
             'On Windows, pads work in XInput mode: Xbox-style pads as they are; pads with a D/X switch set to X.',
-          if (Platform.isLinux || Platform.isMacOS)
-            'This build doesn\'t read gamepads yet; the layout applies to the Windows, Android and Google TV apps.',
+          if (Platform.isLinux)
+            'On Linux, most USB and Bluetooth pads work as they are: Xbox, PlayStation, Switch Pro and others.',
+          if (Platform.isMacOS)
+            'This build doesn\'t read gamepads yet; the layout applies to the Windows, Linux, Android and Google TV apps.',
         ],
       NavDevice.remote => [
           'Not every remote has every button. Arrows, OK and Back are enough for everything; the rest are shortcuts.',

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the BeamDisc Linux client inside the build/linux image.
-#   /src    build/vendor (read-only, from build/fetch_sources.sh): mpv, libdvdnav, libdvdread, libbluray, FFmpeg sources
+#   /src    build/vendor (read-only, from build/fetch_sources.sh): mpv, libdvdnav, libdvdread, libbluray, FFmpeg, SDL sources
 #   /client the Flutter project (read-only; copied before building)
 #   /jars   libbluray's BD-J jars (build/jars, from build/build_bdj_jars.sh)
 #   /out    output: beamdisc-linux-x64/ and beamdisc-linux-x64.tar.gz
@@ -51,6 +51,21 @@ build mpv /src/mpv-src -Dlibmpv=true -Dcplayer=false -Dtests=false \
   -Dlua=disabled -Djavascript=disabled -Dmanpage-build=disabled -Dhtml-build=disabled -Dpdf-build=disabled
 grep -E "^ *(dvdnav|libbluray|dvda|gl|egl|x11|wayland|vaapi|pipewire|pulse|alsa)\b" "$WORK/mpv/meson-logs/meson-log.txt" | head -20 || true
 
+# SDL 3, for gamepads only: its mapping database gives every known pad the
+# same Xbox-style layout. Everything else in SDL is left out.
+if [ ! -f "$WORK/sdl/.done" ]; then
+  echo "=== sdl"
+  rm -rf "$WORK/sdl"
+  cmake -S /src/libsrc/SDL3-3.4.22 -B "$WORK/sdl" -G Ninja -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
+    -DSDL_AUDIO=OFF -DSDL_VIDEO=OFF -DSDL_GPU=OFF -DSDL_RENDER=OFF -DSDL_CAMERA=OFF -DSDL_DIALOG=OFF -DSDL_TRAY=OFF \
+    -DSDL_JOYSTICK=ON -DSDL_HAPTIC=ON -DSDL_HIDAPI=ON -DSDL_SENSOR=ON -DSDL_POWER=OFF -DSDL_UNIX_CONSOLE_BUILD=ON \
+    >"$WORK/sdl.setup.log" 2>&1 || { tail -30 "$WORK/sdl.setup.log"; exit 1; }
+  ninja -C "$WORK/sdl" -j"$JOBS" >"$WORK/sdl.build.log" 2>&1 || { grep -E "error" -A3 "$WORK/sdl.build.log" | head -40; exit 1; }
+  ninja -C "$WORK/sdl" install >/dev/null
+  touch "$WORK/sdl/.done"
+fi
+
 # The Flutter app, from a copy of the project.
 echo "=== flutter"
 rm -rf /home/builder/app && mkdir -p /home/builder/app
@@ -83,20 +98,18 @@ copy_deps() {
 }
 cp -L "$PREFIX/lib/libmpv.so.2" "$B/lib/libmpv.so.2"
 copy_deps "$B/lib/libmpv.so.2"
+cp -L "$PREFIX/lib/libSDL3.so.0" "$B/lib/libSDL3.so.0"
+copy_deps "$B/lib/libSDL3.so.0"
 for f in "$B"/lib/*.so*; do
   case "$(basename "$f")" in libflutter_linux_gtk.so|libapp.so) continue;; esac
   patchelf --set-rpath '$ORIGIN' "$f"
 done
 cp /jars/*.jar "$B/lib/"
-cat > "$B/beamdisc.desktop" <<'DESK'
-[Desktop Entry]
-Type=Application
-Name=BeamDisc
-Comment=Play your DVD and Blu-ray backups from a BeamDisc server
-Exec=beamdisc
-Icon=media-optical
-Categories=AudioVideo;Video;Player;
-DESK
+# libdartjni.so comes with an Android-only dependency and needs a Java VM to
+# load; nothing loads it on Linux
+rm -f "$B/lib/libdartjni.so"
+cp /scripts/install.sh "$B/install.sh"
+chmod 755 "$B/install.sh"
 ls "$B/lib" | sed 's/^/  /'
 du -sh "$B"
 tar -C /out -czf /out/beamdisc-linux-x64.tar.gz beamdisc-linux-x64

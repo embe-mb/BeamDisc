@@ -7,36 +7,39 @@ import 'package:ffi/ffi.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
-/// Gamepads on Windows. Flutter only reports gamepad buttons on Android, so
-/// on Windows this reads XInput pads (Xbox-style controllers, and
-/// switchable pads in their XInput mode) and turns their buttons into the
-/// same key events Android sends: gameButtonA, gameButtonB, …, with the
-/// d-pad and left stick as arrow keys. The events go to the focused widget
-/// the way a keyboard's do, so every screen handles them without knowing
-/// where they came from.
-class WindowsGamepad with WidgetsBindingObserver {
-  WindowsGamepad._(this._xinput);
+import 'sdl_gamepad.dart';
 
-  static WindowsGamepad? _instance;
+export 'sdl_gamepad.dart' show SdlPads, padStateFromSdl;
 
-  /// Starts reading pads; does nothing off Windows or without XInput.
+/// Gamepads on Windows and Linux. Flutter only reports gamepad buttons on
+/// Android, so on the desktop this reads the pads itself (XInput on Windows,
+/// SDL on Linux) and turns their buttons into the same key events Android
+/// sends: gameButtonA, gameButtonB, …, with the d-pad and left stick as
+/// arrow keys. The events go to the focused widget the way a keyboard's do,
+/// so every screen handles them without knowing where they came from.
+class Gamepad with WidgetsBindingObserver {
+  Gamepad._(this._source);
+
+  static Gamepad? _instance;
+
+  /// Starts reading pads; does nothing where no pad library can be loaded.
   static void start() {
-    if (!Platform.isWindows || _instance != null) return;
-    final x = XInput.open();
-    if (x == null) return;
-    final g = _instance = WindowsGamepad._(x);
+    if (_instance != null) return;
+    final PadSource? source = Platform.isWindows
+        ? XInputPads.open()
+        : Platform.isLinux
+            ? SdlPads.open()
+            : null;
+    if (source == null) return;
+    final g = _instance = Gamepad._(source);
     WidgetsBinding.instance.addObserver(g);
     g._timer = Timer.periodic(const Duration(milliseconds: 16), (_) => g._tick());
   }
 
-  final XInput _xinput;
+  final PadSource _source;
   final _translator = PadTranslator();
   final _clock = Stopwatch()..start();
   Timer? _timer;
-
-  // Slots with a pad in them. Asking an empty slot is slow, so those are
-  // only looked at again every couple of seconds.
-  final _connected = List<bool>.filled(4, false);
   Duration _lastScan = -const Duration(days: 1);
   bool _active = true;
 
@@ -51,14 +54,13 @@ class WindowsGamepad with WidgetsBindingObserver {
   void _tick() {
     if (!_active) return;
     final now = _clock.elapsed;
+    // Looking for newly connected pads is slow on some systems, so it is
+    // done every couple of seconds rather than every reading.
     final scan = now - _lastScan > const Duration(seconds: 2);
     if (scan) _lastScan = now;
     var merged = PadState.idle;
-    for (var i = 0; i < 4; i++) {
-      if (!_connected[i] && !scan) continue;
-      final s = _xinput.read(i);
-      _connected[i] = s != null;
-      if (s != null) merged = merged.merge(s);
+    for (final s in _source.read(scan: scan)) {
+      merged = merged.merge(s);
     }
     _send(_translator.update(merged, now));
   }
@@ -71,9 +73,47 @@ class WindowsGamepad with WidgetsBindingObserver {
 
   void dispose() {
     _timer?.cancel();
+    _source.close();
     WidgetsBinding.instance.removeObserver(this);
     _instance = null;
   }
+}
+
+/// Where pad readings come from: the system's pad library.
+abstract interface class PadSource {
+  /// The connected pads, read now; with [scan], newly connected ones too.
+  List<PadState> read({required bool scan});
+  void close();
+}
+
+/// Windows: XInput's four slots.
+class XInputPads implements PadSource {
+  XInputPads._(this._xinput);
+
+  static XInputPads? open() {
+    final x = XInput.open();
+    return x == null ? null : XInputPads._(x);
+  }
+
+  final XInput _xinput;
+  // Slots with a pad in them. Asking an empty slot is slow, so those are
+  // only looked at again when scanning.
+  final _connected = List<bool>.filled(4, false);
+
+  @override
+  List<PadState> read({required bool scan}) {
+    final out = <PadState>[];
+    for (var i = 0; i < 4; i++) {
+      if (!_connected[i] && !scan) continue;
+      final s = _xinput.read(i);
+      _connected[i] = s != null;
+      if (s != null) out.add(s);
+    }
+    return out;
+  }
+
+  @override
+  void close() {}
 }
 
 /// Offers [e] to the focused node and then each of its ancestors, the way
@@ -117,6 +157,7 @@ KeyEventResult dispatchKeyToFocus(KeyEvent e) {
 }
 
 /// One reading of a pad: XInput's button bits, triggers and left stick.
+/// [guide] is a bit XInput itself never sets; SDL reports that button.
 @immutable
 class PadState {
   const PadState(this.buttons, {this.leftTrigger = 0, this.rightTrigger = 0, this.stickX = 0, this.stickY = 0});
@@ -129,7 +170,7 @@ class PadState {
   // XInput button bits.
   static const dpadUp = 0x0001, dpadDown = 0x0002, dpadLeft = 0x0004, dpadRight = 0x0008;
   static const start = 0x0010, back = 0x0020, leftThumb = 0x0040, rightThumb = 0x0080;
-  static const leftShoulder = 0x0100, rightShoulder = 0x0200;
+  static const leftShoulder = 0x0100, rightShoulder = 0x0200, guide = 0x0400;
   static const a = 0x1000, b = 0x2000, x = 0x4000, y = 0x8000;
 
   /// Several pads at once act as one.
@@ -161,6 +202,7 @@ class PadTranslator {
     PadState.rightShoulder: (LogicalKeyboardKey.gameButtonRight1, PhysicalKeyboardKey.gameButtonRight1),
     PadState.start: (LogicalKeyboardKey.gameButtonStart, PhysicalKeyboardKey.gameButtonStart),
     PadState.back: (LogicalKeyboardKey.gameButtonSelect, PhysicalKeyboardKey.gameButtonSelect),
+    PadState.guide: (LogicalKeyboardKey.gameButtonMode, PhysicalKeyboardKey.gameButtonMode),
     PadState.leftThumb: (LogicalKeyboardKey.gameButtonThumbLeft, PhysicalKeyboardKey.gameButtonThumbLeft),
     PadState.rightThumb: (LogicalKeyboardKey.gameButtonThumbRight, PhysicalKeyboardKey.gameButtonThumbRight),
     PadState.dpadUp: (LogicalKeyboardKey.arrowUp, PhysicalKeyboardKey.arrowUp),

@@ -21,6 +21,7 @@ const _native = <(String, String)>[
   ('libudfread', 'GNU LGPL, version 2.1 or later. https://code.videolan.org/videolan/libudfread'),
   ('libplacebo', 'GNU LGPL, version 2.1 or later. https://code.videolan.org/videolan/libplacebo'),
   ('libass', 'ISC license. https://github.com/libass/libass'),
+  ('SDL (Linux, for gamepads)', 'zlib license. https://libsdl.org'),
   ('Other bundled libraries',
       'The Windows and Linux downloads include further libraries (codecs, fonts and text shaping, '
           'compression). Each is listed with its license in NOTICE.md, shipped with the download '

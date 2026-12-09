@@ -43,14 +43,16 @@ git archive --format=tar.gz --prefix="BeamDisc-$V/" -o "$OUT/BeamDisc-$V-source.
 T=$STAGE/tp/BeamDisc-$V-third-party-source
 mkdir -p "$T/libsrc"
 cp -r build/vendor/mpv-src "$T/"
-for d in libdvdnav libbluray libplacebo libdvdread-7.1.1 ffmpeg-9.1 ffmpeg-9.1.tar.xz libdvdread-7.1.1.tar.xz; do cp -r "build/vendor/libsrc/$d" "$T/libsrc/"; done
+for d in libdvdnav libbluray libplacebo libdvdread-7.1.1 ffmpeg-9.1 ffmpeg-9.1.tar.xz libdvdread-7.1.1.tar.xz SDL3-3.4.22 SDL3-3.4.22.tar.gz; do cp -r "build/vendor/libsrc/$d" "$T/libsrc/"; done
 find "$T" -name .git -prune -exec rm -rf {} + ; find "$T" \( -name '*.orig' -o -name '.wraplock' \) -delete
 cp -r patches "$T/patches"
 cat > "$T/README.md" <<TXT
 Third-party source code built into BeamDisc $V, as build/fetch_sources.sh
 fetches it: mpv, libdvdnav and FFmpeg with the patches in patches/ applied,
-and libbluray (with libudfread), libdvdread and libplacebo unchanged. The
-original FFmpeg and libdvdread tarballs are included as downloaded. Build
+and libbluray (with libudfread), libdvdread, libplacebo and SDL unchanged. The
+original FFmpeg, libdvdread and SDL tarballs are included as downloaded. The
+patched media_kit_video plugin is part of BeamDisc's own source
+(client/third_party). Build
 scripts are in BeamDisc's own source archive (build/).
 TXT
 (cd "$STAGE/tp" && python -I "$ROOT/build/tarball.py" "$OUT/BeamDisc-$V-third-party-source.tar.xz" "BeamDisc-$V-third-party-source")

@@ -56,4 +56,6 @@ if [ ! -d libsrc/ffmpeg-9.1 ]; then
   fetch_tarball ffmpeg-9.1 https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
   (cd libsrc/ffmpeg-9.1 && patch -s -p1 < "$P"/ffmpeg-0001-*.patch) && echo "patched ffmpeg-9.1"
 fi
+# SDL: gamepads in the Linux client.
+fetch_tarball SDL3-3.4.22 https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz 60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427
 echo "sources ready in $DEST"

@@ -26,3 +26,5 @@ ENV PATH=/opt/flutter/bin:$PATH
 USER builder
 RUN flutter config --no-analytics --enable-linux-desktop >/dev/null && flutter precache --linux >/dev/null
 USER root
+# SDL's gamepad support (hotplug through libudev, loaded at run time)
+RUN apt-get update && apt-get install -y --no-install-recommends libudev-dev     && rm -rf /var/lib/apt/lists/*

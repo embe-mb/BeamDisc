@@ -113,6 +113,59 @@ void main() {
     });
   });
 
+  group('padStateFromSdl', () {
+    List<bool> pressed(Set<int> which) => List.generate(15, which.contains);
+    List<int> axes({int lx = 0, int ly = 0, int lt = 0, int rt = 0}) => [lx, ly, 0, 0, lt, rt];
+
+    test('face buttons: west is X and north is Y', () {
+      expect(padStateFromSdl(pressed({0}), axes()).buttons, PadState.a);
+      expect(padStateFromSdl(pressed({1}), axes()).buttons, PadState.b);
+      expect(padStateFromSdl(pressed({2}), axes()).buttons, PadState.x);
+      expect(padStateFromSdl(pressed({3}), axes()).buttons, PadState.y);
+    });
+
+    test('menu buttons, shoulders, sticks and d-pad map to their bits', () {
+      final s = padStateFromSdl(pressed({4, 6, 7, 8, 9, 10, 11, 12, 13, 14}), axes());
+      expect(
+          s.buttons,
+          PadState.back |
+              PadState.start |
+              PadState.leftThumb |
+              PadState.rightThumb |
+              PadState.leftShoulder |
+              PadState.rightShoulder |
+              PadState.dpadUp |
+              PadState.dpadDown |
+              PadState.dpadLeft |
+              PadState.dpadRight);
+    });
+
+    test('the guide button is the Mode key', () {
+      final s = padStateFromSdl(pressed({5}), axes());
+      expect(s.buttons, PadState.guide);
+      final e = PadTranslator().update(s, Duration.zero);
+      expect(e.single.logicalKey, LogicalKeyboardKey.gameButtonMode);
+    });
+
+    test('stick up is positive, as XInput has it', () {
+      expect(padStateFromSdl(pressed({}), axes(ly: -32768)).stickY, 32767);
+      expect(padStateFromSdl(pressed({}), axes(ly: 32767)).stickY, -32767);
+      expect(padStateFromSdl(pressed({}), axes(lx: -32768)).stickX, -32768);
+      final up = PadTranslator().update(padStateFromSdl(pressed({}), axes(ly: -30000)), Duration.zero);
+      expect(up.single.logicalKey, LogicalKeyboardKey.arrowUp);
+    });
+
+    test('triggers scale from 0–32767 to 0–255', () {
+      expect(padStateFromSdl(pressed({}), axes(lt: 32767)).leftTrigger, 255);
+      expect(padStateFromSdl(pressed({}), axes(rt: 16384)).rightTrigger, 127);
+      expect(padStateFromSdl(pressed({}), axes(lt: -5)).leftTrigger, 0);
+    });
+
+    test('short lists read as released', () {
+      expect(padStateFromSdl(const [true], const []).buttons, PadState.a);
+    });
+  });
+
   test('XInput loads on Windows and answers for every slot', () {
     final x = XInput.open();
     expect(x, isNotNull);

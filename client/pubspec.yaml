@@ -1,7 +1,7 @@
 name: beamdisc
 description: "BeamDisc: play your DVD and Blu-ray discs, menus and all, from a BeamDisc server."
 publish_to: 'none'
-version: 0.1.0+1
+version: 0.1.1+2
 
 environment:
   sdk: ^3.6.0
@@ -14,6 +14,11 @@ dependencies:
   media_kit_libs_video: ^1.0.7
   shared_preferences: ^2.3.0
   ffi: ^2.1.0
+dependency_overrides:
+  # media_kit_video 2.0.1 with its Linux hardware-rendering fix applied
+  # (patches/media_kit_video-0001-linux-hardware-rendering.patch).
+  media_kit_video:
+    path: third_party/media_kit_video
 dev_dependencies:
   flutter_test:
     sdk: flutter

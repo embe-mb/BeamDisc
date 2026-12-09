@@ -19,6 +19,8 @@ patches in `patches/`. Each release also carries a source archive.
 | [libbluray](https://code.videolan.org/videolan/libbluray) and its BD-J jars | 1.5.2 | LGPL-2.1-or-later | none |
 | [libudfread](https://code.videolan.org/videolan/libudfread) (inside libbluray) | commit `139a2194` | LGPL-2.1-or-later | none |
 | [libplacebo](https://code.videolan.org/videolan/libplacebo) (Linux build) | 7.387.0 | LGPL-2.1-or-later | none |
+| [SDL](https://libsdl.org) (Linux build, gamepads) | 3.4.22 | Zlib | none |
+| [media_kit_video](https://github.com/media-kit/media-kit) (Flutter plugin, in `client/third_party`) | 2.0.1 | MIT | `patches/media_kit_video-0001-*.patch` (media-kit pull request #1466) |
 
 `patches/libdvdcss-0001-*.patch` is a fix offered upstream. BeamDisc does not
 ship libdvdcss.
@@ -181,7 +183,7 @@ Generated with `build/win/notice.sh`. MSYS2 packages come from
 ## Linux client: bundled libraries
 
 Built from source as above: libmpv, the FFmpeg libraries (9.1, GPL-3.0-or-later),
-libdvdnav, libdvdread, libbluray, libplacebo. Taken from Ubuntu 24.04
+libdvdnav, libdvdread, libbluray, libplacebo, SDL. Taken from Ubuntu 24.04
 (sources at <https://packages.ubuntu.com>): libass (ISC), libdisplay-info
 (MIT), ICU (Unicode-3.0), libjpeg-turbo (IJG, BSD-3-Clause, Zlib), Little CMS
 (MIT), libunibreak (Zlib), libxml2 (MIT). The Flutter engine (BSD-3-Clause)

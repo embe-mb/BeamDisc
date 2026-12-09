@@ -38,7 +38,9 @@ Keep the server window open while you watch. It keeps its data in a
 ### 3. Set up from the client
 
 1. Unzip the client and run `beamdisc.exe` (Windows) or `./beamdisc` (Linux).
-   Keep every file in its folder together.
+   Keep every file in its folder together. On Linux, run `./install.sh`
+   once to add BeamDisc to your application menu (`./install.sh --uninstall`
+   removes it; run it again if you move the folder).
 2. Enter the server's address: its IP address on your network (for example
    `192.168.1.20`), or `127.0.0.1` on the same computer.
 3. Enter the setup code, then your name and a password. This creates the
@@ -69,7 +71,11 @@ and Mobile layouts.
   **Settings › Film information**. Use **⋮ › Identify** on a disc page to
   fix a match or pick the disc's region.
 - **Blu-ray Java (BD-J) menus** need Java 8 or newer installed on the
-  watching computer. Without it, those Blu-rays still play their films.
+  watching computer. Without it, those Blu-rays still play their films. On
+  Ubuntu, Linux Mint and similar, `sudo apt install default-jre` is enough.
+- **Gamepads** work on Windows (Xbox-style pads, through XInput) and on
+  Linux (most USB and Bluetooth pads, including Xbox, PlayStation and Switch
+  Pro controllers).
 - **Copy-protected discs** don't play. Encrypted DVDs are marked on the shelf;
   rip them again without the protection.
 - **Outside your home network**, put the server behind an HTTPS reverse

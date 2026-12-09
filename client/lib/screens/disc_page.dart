@@ -411,7 +411,7 @@ class _DiscPageState extends State<DiscPage> {
   /// The disc itself: what the server read from its files and tables.
   Widget _discInfo(ThemeData t, bool wide) {
     final s = _structure;
-    final mains = s?.titles.where((x) => x.cls == TitleClass.main).toList() ?? const <DiscTitle>[];
+    final mains = s?.titles.where((x) => x.cls == TitleClass.main).toList() ?? <DiscTitle>[];
     mains.sort((a, b) => b.seconds.compareTo(a.seconds));
     final main = mains.firstOrNull;
     final extras = s?.titles.where((x) => x.cls == TitleClass.extra).length ?? 0;
