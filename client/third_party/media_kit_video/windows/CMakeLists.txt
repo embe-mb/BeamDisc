@@ -34,6 +34,7 @@ if(MEDIA_KIT_LIBS_AVAILABLE)
     "video_output_manager.cc"
     "video_output.cc"
     "utils.cc"
+    "vblank_clock.cc"
     ${PLUGIN_SOURCES}
   )
 
@@ -62,6 +63,7 @@ if(MEDIA_KIT_LIBS_AVAILABLE)
     "${LIBMPV_SRC}/libmpv.dll.a"
     "${ANGLE_SRC}/lib/libEGL.dll.lib"
     "${ANGLE_SRC}/lib/libGLESv2.dll.lib"
+    dxgi.lib
   )
 else()
   message(NOTICE "media_kit: WARNING: package:media_kit_libs_*** not found.")

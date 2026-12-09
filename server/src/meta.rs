@@ -61,6 +61,10 @@ const FIELDS: &[(&str, Kind)] = &[
     ("cast", Kind::Line(1000)),
     ("studio", Kind::Line(300)),
     ("tmdb", Kind::Digits(10)),
+    // What the tmdb id names: a film, or a TV series (then title, year and
+    // artwork are the series', or the season's when it has its own).
+    ("media", Kind::Word(&["movie", "tv"])),
+    ("season_name", Kind::Line(300)),
     ("imdb", Kind::Imdb),
     ("poster", Kind::ImagePath),
     ("backdrop", Kind::ImagePath),

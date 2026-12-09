@@ -1,6 +1,6 @@
 //! BeamDisc server.
 //!
-//!   beamdisc [--library "Movies=D:\Discs" ...]
+//!   beamdisc [--library "Movies=D:\Discs" --library "tv:Shows=D:\Shows" ...]
 //!            Libraries are managed in the app (admins); --library only sets
 //!            the first ones, when the server has none saved yet.
 //!              [--port 18080] [--bind 0.0.0.0] [--data DIR]
@@ -29,7 +29,7 @@ struct Config {
 
 fn usage(msg: &str) -> ! {
     eprintln!("beamdisc: {msg}");
-    eprintln!("usage: beamdisc --library NAME=PATH [--library ...] [--port 18080] [--bind 0.0.0.0]");
+    eprintln!("usage: beamdisc --library [tv:]NAME=PATH [--library ...] [--port 18080] [--bind 0.0.0.0]");
     eprintln!("                  [--data DIR] [--rescan-minutes 15] [--threads N]");
     eprintln!("                  [--name NAME] [--bench]");
     std::process::exit(2);
@@ -53,12 +53,18 @@ fn parse_args() -> Config {
         match a.as_str() {
             "--library" => {
                 let v = val();
-                let (name, path) = v.split_once('=').unwrap_or_else(|| usage("--library takes NAME=PATH"));
+                let (name, path) = v.split_once('=').unwrap_or_else(|| usage("--library takes [tv:]NAME=PATH"));
+                // "tv:Shows=D:\Shows" for a TV library; movies otherwise.
+                let (kind, name) = match name.split_once(':') {
+                    Some((k, n)) => (beamdisc::sets::LibraryKind::parse(k)
+                        .unwrap_or_else(|| usage("--library kind is movies: or tv:")), n),
+                    None => (beamdisc::sets::LibraryKind::Movies, name),
+                };
                 let path = PathBuf::from(path);
                 if let Err(e) = beamdisc::library::check_library_folder(&path, &c.libraries) {
                     usage(&e);
                 }
-                c.libraries.push(LibraryRoot { name: name.to_string(), path });
+                c.libraries.push(LibraryRoot { name: name.to_string(), path, kind });
             }
             "--port" => c.port = val().parse().unwrap_or_else(|_| usage("bad --port")),
             "--bind" => c.bind = val().parse().unwrap_or_else(|_| usage("bad --bind address")),
@@ -92,6 +98,7 @@ fn main() {
         usage(&format!("can't create data folder {}: {e}", c.data.display()));
     }
     let lib = Library::new(c.libraries.clone(), &c.data, c.threads);
+    let events = std::sync::Arc::new(beamdisc::events::EventLog::open(&c.data));
 
     if c.bench_quick {
         print_stats("quick scan", &lib.run_scan(false));
@@ -134,6 +141,8 @@ fn main() {
     } else {
         println!("{} user account(s)", accounts.users().len());
     }
+    events.info("server", &format!("BeamDisc {} started: {} discs in {libs} libraries", env!("CARGO_PKG_VERSION"), n));
+    lib.set_events(events.clone());
     lib.start_scan(false);
     if let Some(every) = c.rescan {
         let lib = lib.clone();
@@ -144,11 +153,25 @@ fn main() {
     }
 
     let meta = beamdisc::meta::MetaStore::open(&c.data.join("meta"));
-    let api = Api::new(lib, accounts, c.name, meta);
+    let plays = beamdisc::events::PlayStats::open(&c.data);
+    let api = Api::new(lib, accounts, c.name, meta, events.clone(), plays);
     let addr = SocketAddr::new(c.bind, c.port);
     println!("listening on http://{addr}/api/v1/");
-    if let Err(e) = beamdisc::http::serve(addr, 256, beamdisc::api::handler(api)) {
-        eprintln!("beamdisc: can't listen on {addr}: {e}");
-        std::process::exit(1);
+    // After a restart from the Dashboard the old server may still be letting
+    // go of the port for a moment.
+    let restarted = std::env::var_os("BEAMDISC_RESTARTED").is_some();
+    let t = std::time::Instant::now();
+    loop {
+        match beamdisc::http::serve(addr, 256, beamdisc::api::handler(api.clone())) {
+            Err(e) if restarted && e.kind() == std::io::ErrorKind::AddrInUse && t.elapsed() < Duration::from_secs(20) => {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(e) => {
+                events.log(beamdisc::events::Level::Error, "server", &format!("Can't listen on {addr}: {e}"), None, None);
+                eprintln!("beamdisc: can't listen on {addr}: {e}");
+                std::process::exit(1);
+            }
+            Ok(()) => return,
+        }
     }
 }

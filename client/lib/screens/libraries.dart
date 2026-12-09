@@ -102,8 +102,8 @@ class _LibrariesScreenState extends State<LibrariesScreen> {
                         const SizedBox(
                           width: 420,
                           child: Text(
-                            'A library is a folder on the server with your disc images (.iso) or disc folders '
-                            '(VIDEO_TS or BDMV) in it, shown under a name like "Films", "Anime" or "Kids".',
+                            'A library is a folder on the server holding movies or TV shows: a folder for each '
+                            'film or show, with its disc images (.iso) or disc folders (VIDEO_TS or BDMV) in it.',
                             textAlign: TextAlign.center,
                           ),
                         ),
@@ -123,9 +123,10 @@ class _LibrariesScreenState extends State<LibrariesScreen> {
                       for (final l in libs)
                         Card(
                           child: ListTile(
-                            leading: const Icon(Icons.video_library_outlined),
+                            leading: Icon(l.kind == LibraryKind.tv ? Icons.tv_outlined : Icons.movie_outlined),
                             title: Text(l.name),
-                            subtitle: Text('${l.path ?? ''}\n${l.discCount} disc${l.discCount == 1 ? '' : 's'}'),
+                            subtitle: Text('${l.kind.label} · ${l.path ?? ''}\n'
+                                '${l.discCount} disc${l.discCount == 1 ? '' : 's'}'),
                             isThreeLine: true,
                             onTap: () => _edit(l),
                             trailing: Row(mainAxisSize: MainAxisSize.min, children: [
@@ -160,6 +161,9 @@ class _LibraryDialogState extends State<_LibraryDialog> {
   bool _busy = false;
   String? _error;
 
+  /// Asked first when adding a library: its folders are read by it.
+  late LibraryKind? _kind = widget.library?.kind;
+
   bool get _isNew => widget.library == null;
 
   Future<void> _browse() async {
@@ -181,6 +185,8 @@ class _LibraryDialogState extends State<_LibraryDialog> {
   Future<void> _save() async {
     final name = _name.text.trim();
     final path = _path.text.trim();
+    final kind = _kind;
+    if (kind == null) return;
     if (name.isEmpty || path.isEmpty) return setState(() => _error = 'Give the library a name and a folder.');
     setState(() {
       _busy = true;
@@ -189,9 +195,10 @@ class _LibraryDialogState extends State<_LibraryDialog> {
     try {
       final l = widget.library;
       if (l == null) {
-        await widget.api.addLibrary(name, path);
+        await widget.api.addLibrary(name, path, kind);
       } else {
-        await widget.api.updateLibrary(l.id, name: name == l.name ? null : name, path: path == l.path ? null : path);
+        await widget.api.updateLibrary(l.id,
+            name: name == l.name ? null : name, path: path == l.path ? null : path, kind: kind == l.kind ? null : kind);
       }
       if (mounted) Navigator.pop(context, true);
     } on ApiException catch (e) {
@@ -210,17 +217,52 @@ class _LibraryDialogState extends State<_LibraryDialog> {
   }
 
   @override
-  Widget build(BuildContext context) => AlertDialog(
-        title: Text(_isNew ? 'Add library' : 'Edit library'),
+  Widget build(BuildContext context) => _kind == null ? _askKind(context) : _details(context);
+
+  /// First, when adding: movies or TV shows?
+  Widget _askKind(BuildContext context) => AlertDialog(
+        title: const Text('What kind of library?'),
+        content: SizedBox(
+          width: 560,
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            for (final k in LibraryKind.values) ...[
+              if (k != LibraryKind.values.first) const SizedBox(width: 12),
+              Expanded(child: _KindCard(kind: k, autofocus: k == LibraryKind.movies, onPressed: () => setState(() => _kind = k))),
+            ],
+          ]),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel'))],
+      );
+
+  Widget _details(BuildContext context) => AlertDialog(
+        title: Text(_isNew ? 'Add ${_kind!.label.toLowerCase()} library' : 'Edit library'),
         content: SizedBox(
           width: 460,
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            if (!_isNew) ...[
+              SegmentedButton<LibraryKind>(
+                segments: [
+                  for (final k in LibraryKind.values)
+                    ButtonSegment(
+                        value: k,
+                        label: Text(k.label),
+                        icon: Icon(k == LibraryKind.tv ? Icons.tv_outlined : Icons.movie_outlined)),
+                ],
+                selected: {_kind!},
+                onSelectionChanged: _busy ? null : (s) => setState(() => _kind = s.first),
+              ),
+              const SizedBox(height: 16),
+            ],
+            _LayoutHint(kind: _kind!),
+            const SizedBox(height: 16),
             Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Expanded(
                 child: TextField(
                   controller: _path,
                   enabled: !_busy,
-                  decoration: const InputDecoration(labelText: 'Folder on the server', hintText: r'G:\Discs\Films'),
+                  decoration: InputDecoration(
+                      labelText: 'Folder on the server',
+                      hintText: _kind == LibraryKind.tv ? r'G:\Discs\TV Shows' : r'G:\Discs\Movies'),
                 ),
               ),
               const SizedBox(width: 8),
@@ -238,7 +280,8 @@ class _LibraryDialogState extends State<_LibraryDialog> {
             TextField(
               controller: _name,
               enabled: !_busy,
-              decoration: const InputDecoration(labelText: 'Name', hintText: 'Films, Anime, Kids…'),
+              decoration: InputDecoration(
+                  labelText: 'Name', hintText: _kind == LibraryKind.tv ? 'TV Shows, Anime…' : 'Movies, Kids…'),
               onSubmitted: (_) => _save(),
             ),
             if (_error != null) ...[
@@ -248,10 +291,89 @@ class _LibraryDialogState extends State<_LibraryDialog> {
           ]),
         ),
         actions: [
+          if (_isNew)
+            TextButton(onPressed: _busy ? null : () => setState(() => _kind = null), child: const Text('Back')),
           TextButton(onPressed: _busy ? null : () => Navigator.pop(context), child: const Text('Cancel')),
           FilledButton(onPressed: _busy ? null : _save, child: Text(_isNew ? 'Add' : 'Save')),
         ],
       );
+}
+
+/// The folder layout each kind of library expects.
+String layoutFor(LibraryKind k) => switch (k) {
+      LibraryKind.movies => 'Movies\n'
+          '  Film (Year)\n'
+          '    Disc 1.iso\n'
+          '    Disc 2.iso\n'
+          '  Other Film (Year)\n'
+          '    VIDEO_TS',
+      LibraryKind.tv => 'TV Shows\n'
+          '  Show (Year)\n'
+          '    Season 1\n'
+          '      Disc 1.iso\n'
+          '      Disc 2\n'
+          '        VIDEO_TS\n'
+          '    Season 2\n'
+          '      VIDEO_TS',
+    };
+
+/// A big choice button for a kind of library, with its folder layout.
+class _KindCard extends StatelessWidget {
+  const _KindCard({required this.kind, required this.onPressed, this.autofocus = false});
+  final LibraryKind kind;
+  final VoidCallback onPressed;
+  final bool autofocus;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context);
+    return OutlinedButton(
+      autofocus: autofocus,
+      style: OutlinedButton.styleFrom(
+        padding: const EdgeInsets.all(16),
+        alignment: Alignment.topLeft,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      ),
+      onPressed: onPressed,
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Icon(kind == LibraryKind.tv ? Icons.tv_outlined : Icons.movie_outlined, size: 36),
+        const SizedBox(height: 10),
+        Text(kind.label, style: t.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
+        const SizedBox(height: 4),
+        Text(kind == LibraryKind.tv ? 'A folder for each show, a folder for each season.' : 'A folder for each film.',
+            style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant)),
+        const SizedBox(height: 12),
+        Text(layoutFor(kind),
+            style: t.textTheme.bodySmall?.copyWith(fontFamily: 'monospace', color: t.colorScheme.onSurfaceVariant, height: 1.35)),
+      ]),
+    );
+  }
+}
+
+/// How the chosen kind of library is laid out, shown above the folder.
+class _LayoutHint extends StatelessWidget {
+  const _LayoutHint({required this.kind});
+  final LibraryKind kind;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context);
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(color: t.colorScheme.surfaceContainerHighest, borderRadius: BorderRadius.circular(8)),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(
+            kind == LibraryKind.tv
+                ? 'Each show in its own folder, each season in a folder inside it ("Season 1", "Specials"), '
+                    'the season\'s discs in that.'
+                : 'Each film in its own folder, its discs in that. A film on several discs is one title; '
+                    'its discs are picked on its page.',
+            style: t.textTheme.bodySmall),
+        const SizedBox(height: 8),
+        Text(layoutFor(kind), style: t.textTheme.bodySmall?.copyWith(fontFamily: 'monospace', height: 1.35)),
+      ]),
+    );
+  }
 }
 
 /// Walk the server's folders and choose one.

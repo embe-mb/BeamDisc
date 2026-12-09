@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../api.dart';
 import '../licenses.dart';
+import '../metadata/matcher.dart';
 import '../metadata/tmdb.dart';
 import '../settings.dart';
 import '../widgets/controls_guide.dart';
@@ -31,10 +32,13 @@ class SettingsScreen extends StatefulWidget {
 class _Draft {
   UiMode ui = UiMode.auto;
   bool fullScreen = false;
+  int uiSize = 0;
   NavDevice nav = NavDevice.keyboardMouse;
   bool skipButton = true;
   bool rememberVolume = true;
   Deinterlace deinterlace = Deinterlace.auto;
+  bool matchRefresh = false;
+  bool smoothMotion = true;
   SubColor subColor = SubColor.disc;
   double subScale = 1.0;
   int subRaise = 0;
@@ -45,10 +49,13 @@ class _Draft {
   static Future<_Draft> load() async => _Draft()
     ..ui = await InterfacePrefs.mode()
     ..fullScreen = await WindowPrefs.fullScreen()
+    ..uiSize = await InterfacePrefs.size()
     ..nav = await NavigationPrefs.device()
     ..skipButton = await PlayerPrefs.skipButton()
     ..rememberVolume = await PlayerPrefs.rememberVolume()
     ..deinterlace = await VideoPrefs.deinterlace()
+    ..matchRefresh = await VideoPrefs.matchRefresh()
+    ..smoothMotion = await VideoPrefs.smoothMotion()
     ..subColor = await SubtitlePrefs.color()
     ..subScale = await SubtitlePrefs.scale()
     ..subRaise = await SubtitlePrefs.raise()
@@ -59,10 +66,13 @@ class _Draft {
   Future<void> save() async {
     await InterfacePrefs.setMode(ui);
     await WindowPrefs.setFullScreen(fullScreen);
+    await InterfacePrefs.setSize(uiSize);
     await NavigationPrefs.setDevice(nav);
     await PlayerPrefs.setSkipButton(skipButton);
     await PlayerPrefs.setRememberVolume(rememberVolume);
     await VideoPrefs.setDeinterlace(deinterlace);
+    await VideoPrefs.setMatchRefresh(matchRefresh);
+    await VideoPrefs.setSmoothMotion(smoothMotion);
     await SubtitlePrefs.setColor(subColor);
     await SubtitlePrefs.setScale(subScale);
     await SubtitlePrefs.setRaise(subRaise);
@@ -74,10 +84,13 @@ class _Draft {
   _Draft copy() => _Draft()
     ..ui = ui
     ..fullScreen = fullScreen
+    ..uiSize = uiSize
     ..nav = nav
     ..skipButton = skipButton
     ..rememberVolume = rememberVolume
     ..deinterlace = deinterlace
+    ..matchRefresh = matchRefresh
+    ..smoothMotion = smoothMotion
     ..subColor = subColor
     ..subScale = subScale
     ..subRaise = subRaise
@@ -88,10 +101,13 @@ class _Draft {
   bool same(_Draft o) =>
       ui == o.ui &&
       fullScreen == o.fullScreen &&
+      uiSize == o.uiSize &&
       nav == o.nav &&
       skipButton == o.skipButton &&
       rememberVolume == o.rememberVolume &&
       deinterlace == o.deinterlace &&
+      matchRefresh == o.matchRefresh &&
+      smoothMotion == o.smoothMotion &&
       subColor == o.subColor &&
       subScale == o.subScale &&
       subRaise == o.subRaise &&
@@ -191,6 +207,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
         .push<bool>(MaterialPageRoute(builder: (_) => LibrariesScreen(api: widget.api)));
     if (changed == true) _librariesChanged = true;
     _counts();
+  }
+
+  /// Read everything on the server again, and look up film information again
+  /// for discs that found none before.
+  Future<void> _forceRescan() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Force rescan?'),
+        content: const Text(
+            'The server reads every library folder and disc image again instead of trusting what it saw before, '
+            'so moved, renamed or replaced discs show up as they are now. Discs that found no film information '
+            'are looked up again.\n\nIt can take a few minutes on a large library. You can keep using BeamDisc meanwhile; '
+            'the activity button shows how it\'s going.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          FilledButton(autofocus: true, onPressed: () => Navigator.pop(context, true), child: const Text('Rescan')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    String message;
+    try {
+      final started = await widget.api.rescan(full: true);
+      AutoMatcher.retryNext = true;
+      _librariesChanged = true;
+      message = started
+          ? 'Rescanning. The shelf updates as it goes.'
+          : 'A scan is already running. Try again when it has finished.';
+    } on ApiException catch (e) {
+      message = e.message;
+    }
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _openUsers() async {
@@ -299,6 +348,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ]),
           ),
         ],
+        // Mobile follows the phone's own display scaling.
+        if (!(_phone ? d.ui != UiMode.tv : d.ui == UiMode.mobile)) ...[
+          const _Label('Size'),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+            child: DropdownButtonFormField<int>(
+              initialValue: d.uiSize,
+              isExpanded: true,
+              decoration: const InputDecoration(border: OutlineInputBorder()),
+              items: [
+                const DropdownMenuItem(value: 0, child: Text('Automatic (fit the display)')),
+                for (final p in const [75, 100, 125, 150, 175, 200, 250])
+                  DropdownMenuItem(value: p, child: Text('$p%')),
+              ],
+              onChanged: (v) => v == null ? null : _edit((d) => d.uiSize = v),
+            ),
+          ),
+        ],
       ]),
       _Section(icon: Icons.sports_esports_outlined, title: 'Navigation', children: [
         RadioGroup<NavDevice>(
@@ -350,6 +417,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 subtitle: Text('Show the frames exactly as they are on the disc')),
           ]),
         ),
+        const _Label('Smooth motion'),
+        SwitchListTile(
+          value: d.smoothMotion,
+          onChanged: (v) => _edit((d) => d.smoothMotion = v),
+          title: const Text('Pace the picture to the screen'),
+          subtitle: const Text("Shows the disc in step with the screen's own refresh, and softens the frame changes "
+              'that would otherwise judder when the two rates do not divide evenly (an NTSC DVD on a 75 Hz monitor). '
+              'The screen is never switched.'),
+        ),
+        if (Platform.isWindows)
+          SwitchListTile(
+            value: d.matchRefresh,
+            onChanged: (v) => _edit((d) => d.matchRefresh = v),
+            title: const Text("Also switch the screen's refresh rate"),
+            subtitle: const Text('On screens below 100 Hz, changes to a rate that suits the disc while it plays, then '
+                'back. The screen goes black for a moment at each switch.'),
+          ),
       ]),
       _Section(icon: Icons.subtitles_outlined, title: 'Subtitles', children: [
         const _Label('Text colour'),
@@ -407,6 +491,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 : '$_libraryCount librar${_libraryCount == 1 ? 'y' : 'ies'}'),
             trailing: const Icon(Icons.chevron_right),
             onTap: _openLibraries,
+          ),
+          ListTile(
+            leading: const Icon(Icons.manage_search),
+            title: const Text('Force rescan'),
+            subtitle: const Text('Read every library folder and disc again, after moving or renaming things'),
+            onTap: _forceRescan,
           ),
           ListTile(
             leading: const Icon(Icons.group_outlined),

@@ -1,4 +1,4 @@
-/// Film metadata and artwork from The Movie Database (TMDB).
+/// Film and TV series metadata and artwork from The Movie Database (TMDB).
 ///
 /// Needs a TMDB API key: built in with --dart-define=TMDB_API_KEY=..., or
 /// entered in Settings. Either a v3 key (32 hex characters, sent as a query
@@ -30,7 +30,16 @@ class TmdbException implements Exception {
 }
 
 class TmdbResult {
-  const TmdbResult({required this.id, required this.title, this.originalTitle, this.year, this.poster, this.overview = '', this.popularity = 0});
+  const TmdbResult(
+      {required this.id,
+      required this.title,
+      this.originalTitle,
+      this.year,
+      this.poster,
+      this.overview = '',
+      this.popularity = 0,
+      this.votes = 0,
+      this.tv = false});
   final int id;
   final String title;
   final String? originalTitle;
@@ -38,6 +47,13 @@ class TmdbResult {
   final String? poster;
   final String overview;
   final double popularity;
+
+  /// How many people have rated it on TMDB: a steadier sign of how well
+  /// known it is than [popularity], which follows the news.
+  final int votes;
+
+  /// A TV series rather than a film.
+  final bool tv;
 }
 
 class Tmdb {
@@ -97,8 +113,113 @@ class Tmdb {
             poster: _image(r['poster_path']),
             overview: (r['overview'] as String?) ?? '',
             popularity: (r['popularity'] as num?)?.toDouble() ?? 0,
+            votes: (r['vote_count'] as num?)?.toInt() ?? 0,
           ),
     ];
+  }
+
+  /// TV series by name, named and described in [region]'s language.
+  /// [year] is the year the series began.
+  Future<List<TmdbResult>> searchTv(String name, {int? year, DiscRegion region = northAmerica}) async {
+    final j = await _get('/search/tv', {
+      'query': name,
+      'include_adult': 'false',
+      if (year != null) 'first_air_date_year': '$year',
+    }, region);
+    final results = j['results'];
+    if (results is! List) return const [];
+    return [
+      for (final r in results.take(20))
+        if (r is Map && r['id'] is int && r['name'] is String)
+          TmdbResult(
+            id: r['id'] as int,
+            title: r['name'] as String,
+            originalTitle: r['original_name'] as String?,
+            year: _year(r['first_air_date']),
+            poster: _image(r['poster_path']),
+            overview: (r['overview'] as String?) ?? '',
+            popularity: (r['popularity'] as num?)?.toDouble() ?? 0,
+            votes: (r['vote_count'] as num?)?.toInt() ?? 0,
+            tv: true,
+          ),
+    ];
+  }
+
+  /// A series' details for one of its seasons, as the server's metadata
+  /// fields: the series' name and year, the season's own description and
+  /// poster when it has them. Season numbers TMDB doesn't know fall back to
+  /// the series alone.
+  Future<Map<String, String>> tvDetails(int id, {int? season, DiscRegion region = northAmerica}) async {
+    final show = await _get('/tv/$id', {
+      'append_to_response': 'aggregate_credits,content_ratings,images,translations,external_ids',
+      'include_image_language': '${region.language},null',
+    }, region);
+    Map<String, dynamic>? s;
+    if (season != null) {
+      try {
+        s = await _get('/tv/$id/season/$season', const {}, region);
+      } on TmdbException catch (e) {
+        if (!e.message.contains('404')) rethrow;
+      }
+    }
+    return tvDetailsFromJson(show, s, id, region);
+  }
+
+  /// [tvDetails] from TMDB's answers (split out so it can be tested offline).
+  static Map<String, String> tvDetailsFromJson(
+      Map<String, dynamic> j, Map<String, dynamic>? season, int id, DiscRegion region) {
+    String? s(Object? v) => v is String && v.trim().isNotEmpty ? v.trim() : null;
+    final na = region.code == northAmerica.code ? null : _translation(j['translations'], northAmerica);
+    final credits = j['aggregate_credits'] is Map ? j['aggregate_credits'] as Map : const {};
+    final actors = [
+      for (final c in ((credits['cast'] as List?) ?? const []).take(8))
+        if (c is Map && c['name'] is String) c['name'] as String,
+    ];
+    List<String> names(Object? list, [int take = 3]) => [
+          for (final x in ((list as List?) ?? const []).take(take))
+            if (x is Map && x['name'] is String) x['name'] as String,
+        ];
+    final votes = (j['vote_count'] as num?) ?? 0;
+    final rating = (j['vote_average'] as num?)?.toDouble();
+    final runtimes = j['episode_run_time'];
+    final runtime = runtimes is List && runtimes.isNotEmpty && runtimes.first is int ? runtimes.first as int : null;
+    final title = s(j['name']);
+    final original = s(j['original_name']);
+    String? cert;
+    final ratings = j['content_ratings'] is Map ? (j['content_ratings'] as Map)['results'] : null;
+    if (ratings is List) {
+      for (final r in ratings) {
+        if (r is Map && r['iso_3166_1'] == region.country && r['rating'] is String && (r['rating'] as String).trim().isNotEmpty) {
+          cert = (r['rating'] as String).trim();
+          break;
+        }
+      }
+    }
+    final ext = j['external_ids'] is Map ? j['external_ids'] as Map : const {};
+    final imdb = s(ext['imdb_id']);
+    return _clean({
+      'title': title,
+      if (original != null && original != title) 'original_title': original,
+      'year': _year(s(j['first_air_date']))?.toString(),
+      'release': s(season?['air_date']) ?? s(j['first_air_date']),
+      'runtime': runtime != null && runtime > 0 ? '$runtime' : null,
+      'rating': votes > 0 && rating != null ? rating.toStringAsFixed(1) : null,
+      'certification': cert,
+      'genres': names(j['genres'], 6).join(', '),
+      'tagline': s(j['tagline']) ?? s(na?['tagline']),
+      'overview': s(season?['overview']) ?? s(j['overview']) ?? s(na?['overview']),
+      'director': names(j['created_by']).join(', '),
+      'cast': actors.join(', '),
+      'studio': names(j['networks'], 2).join(', '),
+      'tmdb': '$id',
+      'imdb': imdb != null && RegExp(r'^tt\d+$').hasMatch(imdb) ? imdb : null,
+      'poster': _image(season?['poster_path']) ?? _poster(j['images'], region.language) ?? _image(j['poster_path']),
+      'backdrop': _image(j['backdrop_path']),
+      'media': 'tv',
+      'season_name': s(season?['name']),
+      'source': 'tmdb',
+      'region': region.code,
+    });
   }
 
   /// A film's details as the server's metadata fields (meta.rs), already in
@@ -245,7 +366,7 @@ class Tmdb {
 /// line breaks outside the overview, nothing too long. Empty values go.
 Map<String, String> _clean(Map<String, String?> m) {
   const limits = {
-    'title': 300, 'original_title': 300, 'certification': 20, 'genres': 300, 'tagline': 500,
+    'title': 300, 'original_title': 300, 'season_name': 300, 'certification': 20, 'genres': 300, 'tagline': 500,
     'overview': 5000, 'director': 300, 'cast': 1000, 'studio': 300,
   };
   final out = <String, String>{};

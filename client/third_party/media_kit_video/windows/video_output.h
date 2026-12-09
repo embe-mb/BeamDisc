@@ -24,6 +24,7 @@
 
 #include "angle_surface_manager.h"
 #include "thread_pool.h"
+#include "vblank_clock.h"
 
 typedef struct _VideoOutputConfiguration {
   std::optional<int64_t> width;
@@ -95,6 +96,8 @@ class VideoOutput {
 
   mpv_handle* handle_ = nullptr;
   mpv_render_context* render_context_ = nullptr;
+  // Reports the window's monitor's vblanks to mpv (H/W rendering only).
+  std::unique_ptr<VBlankClock> vblank_clock_;
   int64_t texture_id_ = 0;
   flutter::PluginRegistrarWindows* registrar_ = nullptr;
   ThreadPool* thread_pool_ref_ = nullptr;

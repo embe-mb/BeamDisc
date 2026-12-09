@@ -2,6 +2,8 @@ import 'dart:io' show Platform;
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'ui_scale.dart';
+
 /// The server this client talks to, remembered between launches.
 class SavedServer {
   SavedServer(this.address, this.token);
@@ -83,6 +85,23 @@ class InterfacePrefs {
     await p.setString(_kMode, m.name);
   }
 
+  static const _kSize = 'interface.size';
+
+  /// Interface size for Desktop and TV: 0 sizes it to the display, else a
+  /// percentage (see ui_scale.dart). Developer aid: BEAMDISC_UI_SIZE (a
+  /// percentage) overrides it.
+  static Future<int> size() async {
+    final env = int.tryParse(Platform.environment['BEAMDISC_UI_SIZE'] ?? '');
+    if (env != null && env >= 50 && env <= 300) return env;
+    return (await SharedPreferences.getInstance()).getInt(_kSize) ?? 0;
+  }
+
+  static Future<void> setSize(int percent) async {
+    final p = await SharedPreferences.getInstance();
+    await p.setInt(_kSize, percent);
+    UiScale.size.value = percent;
+  }
+
   /// The interface to show now: the setting, with Automatic worked out
   /// (Mobile on phones and tablets, Desktop on computers). Developer aid:
   /// BEAMDISC_UI=tv|desktop|mobile overrides it.
@@ -90,9 +109,11 @@ class InterfacePrefs {
     final env = UiMode.values.where((m) => m.name == Platform.environment['BEAMDISC_UI']).firstOrNull;
     final m = env ?? await mode();
     final phone = Platform.isAndroid || Platform.isIOS;
-    if (m == UiMode.tv || (m != UiMode.auto && !phone)) return m;
     // Phones, tablets and TV boxes have no Desktop layout.
-    return phone ? UiMode.mobile : UiMode.desktop;
+    final ui = m == UiMode.tv || (m != UiMode.auto && !phone) ? m : (phone ? UiMode.mobile : UiMode.desktop);
+    UiScale.mode.value = ui;
+    UiScale.size.value = await size();
+    return ui;
   }
 }
 
@@ -120,6 +141,41 @@ class VideoPrefs {
   static Future<void> setDeinterlace(Deinterlace d) async {
     final p = await SharedPreferences.getInstance();
     await p.setString(_kDeinterlace, d.name);
+  }
+
+  // A new key: the old one ('video.matchRefresh') was on by default, and
+  // switching the screen's rate is now something to opt into.
+  static const _kMatchRefresh = 'video.switchRefresh';
+  static const _kSmooth = 'video.smoothMotion';
+
+  /// Switch the screen's refresh rate to suit the disc while it plays
+  /// (refresh_match.dart). Windows only; off unless chosen (the screen goes
+  /// black for a moment at each switch). Developer aid:
+  /// BEAMDISC_MATCH_REFRESH=0|1 overrides it.
+  static Future<bool> matchRefresh() async {
+    final env = Platform.environment['BEAMDISC_MATCH_REFRESH'];
+    if (env == '0' || env == '1') return env == '1';
+    return (await SharedPreferences.getInstance()).getBool(_kMatchRefresh) ?? false;
+  }
+
+  /// Pace the picture to the screen's own refresh, blending the two frames
+  /// at a frame change where a frame would otherwise be held for an uneven
+  /// number of refreshes (a 29.97 fps DVD on a 75 Hz screen). Developer aid:
+  /// BEAMDISC_SMOOTH=0|1 overrides it.
+  static Future<bool> smoothMotion() async {
+    final env = Platform.environment['BEAMDISC_SMOOTH'];
+    if (env == '0' || env == '1') return env == '1';
+    return (await SharedPreferences.getInstance()).getBool(_kSmooth) ?? true;
+  }
+
+  static Future<void> setSmoothMotion(bool on) async {
+    final p = await SharedPreferences.getInstance();
+    await p.setBool(_kSmooth, on);
+  }
+
+  static Future<void> setMatchRefresh(bool on) async {
+    final p = await SharedPreferences.getInstance();
+    await p.setBool(_kMatchRefresh, on);
   }
 
   /// The value for mpv's deinterlace option.

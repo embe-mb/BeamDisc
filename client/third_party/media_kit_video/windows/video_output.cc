@@ -9,6 +9,7 @@
 #include "video_output.h"
 
 #include <algorithm>
+#include <string>
 
 // Limit the frame size to 1080p in software rendering.
 // This is for performance reasons & to avoid allocating too much memory.
@@ -69,6 +70,15 @@ VideoOutput::VideoOutput(int64_t handle,
                 that->NotifyRender();
               },
               reinterpret_cast<void*>(this));
+          // Tell mpv when the screen showing the window refreshes, so
+          // display-sync paces frames to it (see vblank_clock.h).
+          vblank_clock_ = std::make_unique<VBlankClock>(
+              ::GetAncestor(registrar_->GetView()->GetNativeWindow(), GA_ROOT),
+              [ctx = render_context_]() { mpv_render_context_report_swap(ctx); },
+              [handle = handle_](double hz) {
+                const auto value = std::to_string(hz);
+                mpv_set_property_string(handle, "display-fps-override", value.c_str());
+              });
           // Set flag to true, indicating that H/W rendering is supported.
           is_hardware_acceleration_enabled = true;
           std::cout << "media_kit: VideoOutput: Using H/W rendering."
@@ -109,6 +119,8 @@ VideoOutput::VideoOutput(int64_t handle,
 
 VideoOutput::~VideoOutput() {
   destroyed_ = true;
+  // Stop reporting vblanks before the render context goes.
+  vblank_clock_.reset();
   auto promise = std::promise<void>();
   if (texture_id_) {
     registrar_->texture_registrar()->UnregisterTexture(
@@ -166,8 +178,15 @@ void VideoOutput::Render() {
             surface_manager_->height(),
             0,
         };
+        // Never sleep until the frame's display time in here: this runs
+        // holding the surface lock, and Flutter's raster thread takes that
+        // same lock to copy the picture out (|Read|), so it would miss its
+        // vsync and the picture would stutter. mpv paces frames itself from
+        // the vblanks |vblank_clock_| reports.
+        int block_for_target_time = 0;
         mpv_render_param params[]{
             {MPV_RENDER_PARAM_OPENGL_FBO, &fbo},
+            {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block_for_target_time},
             {MPV_RENDER_PARAM_INVALID, nullptr},
         };
         mpv_render_context_render(render_context_, params);

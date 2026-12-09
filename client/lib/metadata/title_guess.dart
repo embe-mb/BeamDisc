@@ -66,6 +66,15 @@ TitleGuess _guess(String name) {
       s = s.substring(0, bare.start);
     }
   }
+  // Which disc of a set, or which season: "Disc 2", "D2", "S01D02", "Season 3".
+  s = s.replaceAll(
+      RegExp(r'(?<![A-Za-z0-9])(?:(?:disc|disk|cd)[\s\-#]*(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)'
+          r'|(?:season|series)\s*\d{1,3}'
+          // Bare "D2" / "S01" only after the title's first word ("D2: The
+          // Mighty Ducks" is a film).
+          r'|(?<=\S\s+)(?:s\d{1,3}\s*d\d{1,2}|d\d{1,2}|s\d{1,3}))(?![A-Za-z0-9])',
+          caseSensitive: false),
+      ' ');
   // Notes in brackets: "(Japanese DVD)", "[PAL]".
   s = s.replaceAll(RegExp(r'[\(\[][^\)\]]*[\)\]]'), ' ');
   // A release group on the end: "...BLURAY-GROUP".
@@ -90,10 +99,79 @@ String normalizeTitle(String s) {
   return w.join(' ');
 }
 
-/// How alike two titles are, 0 to 1 (shared words over all words).
+const _roman = {
+  'i': '1', 'ii': '2', 'iii': '3', 'iv': '4', 'v': '5', 'vi': '6', 'vii': '7', 'viii': '8', 'ix': '9', 'x': '10',
+};
+const _numberWords = {
+  'one': '1', 'two': '2', 'three': '3', 'four': '4', 'five': '5', 'six': '6', 'seven': '7', 'eight': '8',
+  'nine': '9', 'ten': '10',
+};
+
+/// A title reduced further for matching: apostrophes dropped ("Mary's"
+/// and "Marys" agree), Roman numerals and number words as digits ("Part
+/// III" and "Part 3" agree), full-width forms as plain ones, and no
+/// articles anywhere.
+String compareKey(String s) {
+  final plain = String.fromCharCodes(s.runes.map((c) {
+    if (c >= 0xFF01 && c <= 0xFF5E) return c - 0xFEE0; // full-width ASCII
+    if (c >= 0x2160 && c <= 0x2169) return 0x30 + (c - 0x2160 + 1) % 10; // Ⅰ..Ⅹ (Ⅹ as 0: rare)
+    return c;
+  })).replaceAll(RegExp("['’`]"), '')
+      // "Comet³", "[GATE]²": the number as a word of its own.
+      .replaceAll('¹', ' 1 ').replaceAll('²', ' 2 ').replaceAll('³', ' 3 ');
+  final words = _words(plain.replaceAll('&', ' and '))
+      .where((w) => !const {'the', 'a', 'an'}.contains(w))
+      .map((w) => _roman[w] ?? _numberWords[w] ?? w)
+      .toList();
+  return words.join(' ');
+}
+
+/// How alike two titles are, 0 to 1: the better of shared words over all
+/// words, and how few letters differ (so typos like "Requium" still match
+/// "Requiem").
 double titleSimilarity(String a, String b) {
-  final x = normalizeTitle(a).split(' ').where((w) => w.isNotEmpty).toSet();
-  final y = normalizeTitle(b).split(' ').where((w) => w.isNotEmpty).toSet();
-  if (x.isEmpty || y.isEmpty) return 0;
-  return x.intersection(y).length / x.union(y).length;
+  final ka = compareKey(a), kb = compareKey(b);
+  if (ka.isEmpty || kb.isEmpty) return 0;
+  if (ka == kb) return 1;
+  final x = ka.split(' ').toSet(), y = kb.split(' ').toSet();
+  final words = x.intersection(y).length / x.union(y).length;
+  final longest = ka.length > kb.length ? ka.length : kb.length;
+  final letters = 1 - _distance(ka, kb) / longest;
+  var best = words > letters ? words : letters;
+  // One is the other with a subtitle or a name before it ("Cold Snap 2" /
+  // "Cold Snap 2: Thaw", "Curse 2" / "Elsie: Curse II").
+  final within = ka.startsWith('$kb ') || kb.startsWith('$ka ') || ka.endsWith(' $kb') || kb.endsWith(' $ka');
+  if (best < 0.85 && within) best = 0.85;
+  // A differing number is a different film ("Cold Snap 2" isn't "Cold Snap 4"), however
+  // alike the rest is; a number on one side only is a weaker hint ("National
+  // Treasure 2 - Book of Secrets" is "National Treasure: Book of Secrets").
+  final na = RegExp(r'\d+').allMatches(ka).map((m) => m[0]).join(' ');
+  final nb = RegExp(r'\d+').allMatches(kb).map((m) => m[0]).join(' ');
+  if (na == nb) return best;
+  return na.isEmpty || nb.isEmpty ? best * 0.85 : best * 0.6;
+}
+
+/// Letters to change, add or remove to turn [a] into [b].
+int _distance(String a, String b) {
+  var prev = List<int>.generate(b.length + 1, (i) => i);
+  for (var i = 1; i <= a.length; i++) {
+    final cur = List<int>.filled(b.length + 1, 0)..[0] = i;
+    for (var j = 1; j <= b.length; j++) {
+      final cost = a.codeUnitAt(i - 1) == b.codeUnitAt(j - 1) ? 0 : 1;
+      final del = prev[j] + 1, ins = cur[j - 1] + 1, sub = prev[j - 1] + cost;
+      cur[j] = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub);
+    }
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
+/// The year a disc image's own file name gives, if any: "-1984(...)",
+/// "(1985)", "-2001年". Taken from after a dash or bracket, the last one,
+/// so a year in the title ("2001年宇宙の旅") isn't mistaken for it.
+int? yearInFileName(String name) {
+  final m = RegExp(r'[-_(\[（]\s*((?:19|20)\d\d)(?!\d)').allMatches(name).lastOrNull;
+  if (m == null) return null;
+  final y = int.parse(m.group(1)!);
+  return y >= 1900 && y <= DateTime.now().year + 1 ? y : null;
 }

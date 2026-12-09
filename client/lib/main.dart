@@ -1,4 +1,5 @@
-import 'dart:io' show File, Platform;
+import 'dart:ui' show PlatformDispatcher;
+import 'dart:io' show File, FileMode, Platform;
 
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
@@ -10,6 +11,7 @@ import 'screens/connect.dart';
 import 'screens/shelf.dart';
 import 'screens/sign_in.dart';
 import 'settings.dart';
+import 'ui_scale.dart';
 import 'window.dart';
 
 const libmpvOverride = String.fromEnvironment('BEAMDISC_LIBMPV');
@@ -22,10 +24,41 @@ Future<void> main() async {
   final env = Platform.environment;
   final dev = env['BEAMDISC_SERVER'];
   final saved = dev != null && dev.isNotEmpty ? SavedServer(dev, env['BEAMDISC_TOKEN']) : await SavedServer.load();
+  // Developer aid: BEAMDISC_ERROR_LOG=<file> appends every error drawing
+  // the interface there.
+  final errorLog = env['BEAMDISC_ERROR_LOG'];
+  // Errors in the app go to the server's log (Dashboard) too.
+  FlutterError.onError = (e) {
+    if (errorLog != null && errorLog.isNotEmpty) {
+      File(errorLog).writeAsStringSync('${e.exceptionAsString()}\n${e.stack}\n\n', mode: FileMode.append);
+    }
+    _reportCrash(e.exceptionAsString(), e.stack);
+    FlutterError.presentError(e);
+  };
+  PlatformDispatcher.instance.onError = (error, stack) {
+    _reportCrash(error.toString(), stack);
+    return false;
+  };
   registerNativeLicenses();
+  await InterfacePrefs.effective(); // sets the interface's size
   runApp(BeamDiscApp(saved: saved));
   Gamepad.start();
   AppWindow.applySetting();
+}
+
+/// An error in the app, for the server's log: what went wrong and where (the
+/// first frame of the app's own code), without file paths.
+void _reportCrash(String what, StackTrace? stack) {
+  final where = stack
+      ?.toString()
+      .split('\n')
+      .firstWhere((l) => l.contains('package:beamdisc/'), orElse: () => '')
+      .replaceAll(RegExp(r'^#\d+\s+'), '')
+      .replaceAll(RegExp(r'\(package:beamdisc/'), '(');
+  final first = what.split('\n').first;
+  final os = Platform.operatingSystem;
+  BeamDiscApi.current?.report('error', 'app',
+      'App error ($os): $first${where == null || where.isEmpty ? '' : ' at $where'}');
 }
 
 /// On Linux, the patched libmpv that ships in the bundle's lib folder,
@@ -49,6 +82,7 @@ class BeamDiscApp extends StatelessWidget {
     return MaterialApp(
       title: 'BeamDisc',
       debugShowCheckedModeBanner: false,
+      builder: (context, child) => UiScale(child: child ?? const SizedBox.shrink()),
       theme: ThemeData(
         colorScheme: scheme,
         scaffoldBackgroundColor: const Color(0xFF0E1014),

@@ -38,5 +38,10 @@ void main() {
     expect(titleSimilarity('Mr Smith', 'Mr. Smith'), 1);
     expect(titleSimilarity('Salt & Pepper', 'Salt and Pepper'), 1);
     expect(titleSimilarity('Harbor II', 'Harbor'), lessThan(1));
+    expect(titleSimilarity("Marys Garden", "Mary's Garden"), 1);
+    expect(titleSimilarity('Ranger IV', 'Ranger 4'), 1);
+    expect(titleSimilarity('Night Before Spring', 'The Night Before Spring'), 1);
+    expect(titleSimilarity('Cold Snap 5', 'Cold Snap V'), 1);
+    expect(titleSimilarity('Cold Snap 5', 'Cold Snap IV'), lessThan(0.7));
   });
 }

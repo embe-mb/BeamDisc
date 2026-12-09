@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::sets::{self, LibraryKind, SetInfo};
 use crate::vdisc::DiscKind;
 
 const MAX_DEPTH: usize = 32;
@@ -39,6 +40,8 @@ const INDEX_MAGIC_V2: &str = "DSIDX 2";
 pub struct LibraryRoot {
     pub name: String,
     pub path: PathBuf,
+    /// Movies or TV shows: how its folders are laid out (sets.rs).
+    pub kind: LibraryKind,
 }
 
 /// Check a folder the user chose as a library. BeamDisc only looks inside
@@ -123,6 +126,8 @@ pub struct Disc {
     pub encrypted: bool,
     /// Unix seconds when the disc first appeared in the library.
     pub added: i64,
+    /// Its place among the discs of a multi-disc film or a series (sets.rs).
+    pub set: Option<SetInfo>,
 }
 
 impl Disc {
@@ -146,6 +151,14 @@ pub struct Catalog {
 
 impl Catalog {
     fn new(mut discs: Vec<Disc>, roots: Arc<Vec<LibraryRoot>>) -> Catalog {
+        let mut placed: Vec<(String, Option<SetInfo>, String)> = discs.iter().map(|d| {
+            let kind = roots.get(d.library).map(|r| r.kind).unwrap_or_default();
+            (d.id.clone(), sets::place(d.library, &d.rel_path, kind, d.source == Source::Iso), d.rel_path.clone())
+        }).collect();
+        sets::link(&mut placed);
+        for (d, (_, s, _)) in discs.iter_mut().zip(placed) {
+            d.set = s;
+        }
         discs.sort_by(|a, b| {
             a.title.to_lowercase().cmp(&b.title.to_lowercase()).then(a.id.cmp(&b.id))
         });
@@ -583,6 +596,7 @@ pub fn scan(roots: &[LibraryRoot], prev: &Index, full: bool, threads: usize)
             size: f.size,
             encrypted: f.css == Css::Encrypted,
             added,
+            set: None,
         });
     }
     out.stats.full = full;
@@ -652,11 +666,14 @@ fn process(job: &Job, out: &Mutex<Out>, prev: &Index, root_keys: &[String], full
 
     let mut found = Vec::new();
     let mut isos = Vec::new();
-    if let Some(kind) = rec.disc {
+    // Every film is in a folder of its own: a disc image, or a disc's
+    // folders, lying loose in the library folder itself don't count.
+    let loose = job.rel.is_empty();
+    if let Some(kind) = rec.disc.filter(|_| !loose) {
         found.push(Found { lib: job.lib, rel: job.rel.clone(), source: Source::Folder,
                            kind: Some(kind), size: None, iso: None, css: rec.css });
     }
-    for name in &rec.isos {
+    for name in rec.isos.iter().filter(|_| !loose) {
         let rel = join_rel(&job.rel, name);
         let Ok(m) = fs::symlink_metadata(job.abs.join(name)) else { continue };
         if !is_plain_file(&m) {
@@ -722,12 +739,13 @@ fn disc_id(root: &str, rel: &str, seen: &mut HashSet<String>) -> String {
     }
 }
 
-/// A readable title from the file or folder name. Proper metadata comes later.
-fn make_title(rel: &str, root: &Path, source: Source) -> String {
-    let base = rel.rsplit('/').next().filter(|s| !s.is_empty()).map(str::to_string)
+/// A readable title: the film's or show's folder, the first one inside the
+/// library (see sets.rs for the layout). Proper metadata comes later.
+fn make_title(rel: &str, root: &Path, _source: Source) -> String {
+    let base = rel.split('/').find(|s| !s.is_empty()).map(str::to_string)
         .unwrap_or_else(|| root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-    let base = if source == Source::Iso && is_iso_name(&base) { &base[..base.len() - 4] } else { &base[..] };
-    let t = if !base.contains(' ') { base.replace(['.', '_'], " ") } else { base.to_string() };
+    let base = if is_iso_name(&base) { base[..base.len() - 4].to_string() } else { base };
+    let t = if !base.contains(' ') { base.replace(['.', '_'], " ") } else { base };
     let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
     if t.is_empty() { "Untitled disc".to_string() } else { t }
 }
@@ -746,7 +764,18 @@ pub struct Library {
     threads: usize,
     state: Mutex<State>,
     catalog: std::sync::RwLock<Arc<Catalog>>,
+    /// Bumped each time a new catalog is published, so clients can tell
+    /// when the list of discs has changed.
+    version: std::sync::atomic::AtomicU64,
+    /// Discs still waiting in the background pass that reads structures.
+    structures_left: std::sync::atomic::AtomicUsize,
     scan_lock: Mutex<()>,
+    /// Where scans report what they find (events.rs), once the server has one.
+    events: std::sync::OnceLock<Arc<crate::events::EventLog>>,
+    /// Problems already reported, so a scan every 15 minutes doesn't repeat
+    /// them; a problem that goes away is forgotten and reported again if it
+    /// comes back.
+    reported: Mutex<std::collections::HashSet<String>>,
 }
 
 #[derive(Default)]
@@ -760,6 +789,8 @@ struct State {
 pub struct Status {
     pub scanning: bool,
     pub probing: usize,
+    pub structures_left: usize,
+    pub version: u64,
     pub last: Option<ScanStats>,
 }
 
@@ -786,7 +817,11 @@ impl Library {
             threads,
             state: Mutex::new(State { index, ..Default::default() }),
             catalog: std::sync::RwLock::new(Arc::new(Catalog::default())),
+            version: std::sync::atomic::AtomicU64::new(1),
+            structures_left: std::sync::atomic::AtomicUsize::new(0),
             scan_lock: Mutex::new(()),
+            events: std::sync::OnceLock::new(),
+            reported: Mutex::new(std::collections::HashSet::new()),
         });
         lib.publish_from_index();
         lib
@@ -794,6 +829,36 @@ impl Library {
 
     pub fn catalog(&self) -> Arc<Catalog> {
         self.catalog.read().unwrap().clone()
+    }
+
+    /// Report scans and problems to [log] from now on.
+    pub fn set_events(&self, log: Arc<crate::events::EventLog>) {
+        let _ = self.events.set(log);
+    }
+
+    fn note(&self, level: crate::events::Level, category: &str, message: &str, disc: Option<&str>) {
+        if let Some(log) = self.events.get() {
+            log.log(level, category, message, None, disc);
+        }
+    }
+
+    /// Report a problem once, until [still] says it's gone.
+    fn problem(&self, key: String, still: bool, message: &str, disc: Option<&str>) {
+        let mut r = self.reported.lock().unwrap();
+        if !still {
+            r.remove(&key);
+        } else if r.insert(key) {
+            drop(r);
+            if self.events.get().is_some_and(|log| !log.seen_recently(message)) {
+                self.note(crate::events::Level::Warning, if disc.is_some() { "disc" } else { "scan" }, message, disc);
+            }
+        }
+    }
+
+    /// Make [c] the catalog every request sees from now on.
+    fn publish(&self, c: Catalog) {
+        *self.catalog.write().unwrap() = Arc::new(c);
+        self.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The library folders now.
@@ -855,7 +920,13 @@ impl Library {
 
     pub fn status(&self) -> Status {
         let s = self.state.lock().unwrap();
-        Status { scanning: s.scanning, probing: s.probing, last: s.last.clone() }
+        Status {
+            scanning: s.scanning,
+            probing: s.probing,
+            structures_left: self.structures_left.load(std::sync::atomic::Ordering::SeqCst),
+            version: self.version.load(std::sync::atomic::Ordering::SeqCst),
+            last: s.last.clone(),
+        }
     }
 
     // Serve the last known library right away, before any scan has run: the
@@ -865,7 +936,7 @@ impl Library {
         let s = self.state.lock().unwrap();
         let (discs, _, _, _) = scan_from_index_only(&roots, &s.index);
         drop(s);
-        *self.catalog.write().unwrap() = Arc::new(Catalog::new(discs, roots));
+        self.publish(Catalog::new(discs, roots));
     }
 
     /// Start a scan in the background. Returns false if one is running.
@@ -887,14 +958,23 @@ impl Library {
         use std::sync::atomic::Ordering;
         let _only_one = self.scan_lock.lock().unwrap();
         self.state.lock().unwrap().scanning = true;
+        let before: std::collections::HashSet<String> = self.catalog().discs.iter().map(|d| d.id.clone()).collect();
         let stats = loop {
             let generation = self.generation.load(Ordering::SeqCst);
             let roots = self.roots();
+            for r in roots.iter() {
+                self.problem(
+                    format!("root:{}", r.path.display()),
+                    !r.path.is_dir(),
+                    &format!("The folder of library \"{}\" can't be found: {}", r.name, r.path.display()),
+                    None,
+                );
+            }
             let prev = self.state.lock().unwrap().index.clone();
             let (discs, index, to_probe, stats) = scan(&roots, &prev, full, self.threads);
             let current = self.generation.load(Ordering::SeqCst) == generation;
             if current {
-                *self.catalog.write().unwrap() = Arc::new(Catalog::new(discs, roots.clone()));
+                self.publish(Catalog::new(discs, roots.clone()));
             }
             {
                 let mut s = self.state.lock().unwrap();
@@ -917,6 +997,37 @@ impl Library {
             let mut s = self.state.lock().unwrap();
             s.scanning = false;
             s.last = Some(stats.clone());
+        }
+        // Report what changed (a scan that found nothing new stays quiet).
+        {
+            let cat = self.catalog();
+            let after: std::collections::HashSet<&str> = cat.discs.iter().map(|d| d.id.as_str()).collect();
+            let added = after.iter().filter(|id| !before.contains(**id)).count();
+            let gone = before.iter().filter(|id| !after.contains(id.as_str())).count();
+            if added > 0 || gone > 0 || full {
+                let mut what = vec![format!("{} discs", cat.discs.len())];
+                if added > 0 {
+                    what.push(format!("{added} new"));
+                }
+                if gone > 0 {
+                    what.push(format!("{gone} gone"));
+                }
+                self.note(
+                    crate::events::Level::Success,
+                    "scan",
+                    &format!("{} finished in {:.1} s: {}", if full { "Full rescan" } else { "Scan" },
+                        stats.duration.as_secs_f64(), what.join(", ")),
+                    None,
+                );
+            }
+            for d in &cat.discs {
+                self.problem(
+                    format!("css:{}", d.id),
+                    d.encrypted,
+                    &format!("\"{}\" is copy-protected (CSS) and can't be played until it's ripped without the protection", d.title),
+                    Some(&d.id),
+                );
+            }
         }
         // Then read the structure of any disc that's new or changed, so it's
         // ready before anyone plays it.
@@ -955,16 +1066,27 @@ impl Library {
     /// Read missing or stale structures in the background pass after a
     /// scan, and drop cache files of discs that are gone.
     fn refresh_structures(&self) {
+        use std::sync::atomic::Ordering;
         let cat = self.catalog();
+        self.structures_left.store(cat.discs.len(), Ordering::SeqCst);
         let work = Mutex::new(cat.discs.iter());
         std::thread::scope(|s| {
             for _ in 0..self.threads.clamp(1, 2) {
                 s.spawn(|| loop {
                     let Some(d) = work.lock().unwrap().next() else { break };
-                    let _ = self.structure(&cat, d);
+                    let readable = self.structure(&cat, d).is_some()
+                        || !matches!(d.kind, Some(DiscKind::DvdVideo) | Some(DiscKind::Bluray));
+                    self.problem(
+                        format!("structure:{}", d.id),
+                        !readable,
+                        &format!("Can't read the menus and titles of \"{}\" ({})", d.title, d.rel_path),
+                        Some(&d.id),
+                    );
+                    self.structures_left.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
+        self.structures_left.store(0, Ordering::SeqCst);
         if let Ok(rd) = fs::read_dir(&self.structure_dir) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
@@ -991,7 +1113,20 @@ impl Library {
                         path.push(p);
                     }
                     let probe = match t.source {
-                        Source::Iso => crate::isoprobe::probe(&path).unwrap_or_default(),
+                        Source::Iso => match crate::isoprobe::probe(&path) {
+                            Ok(p) => {
+                                if p.kind.is_none() {
+                                    self.note(crate::events::Level::Warning, "disc",
+                                        &format!("\"{}\" isn't a DVD or Blu-ray image, so it's left off the shelf", t.rel), None);
+                                }
+                                p
+                            }
+                            Err(e) => {
+                                self.note(crate::events::Level::Error, "disc",
+                                    &format!("Can't read the disc image \"{}\": {e}", t.rel), None);
+                                Default::default()
+                            }
+                        },
                         Source::Folder => crate::isoprobe::Probe {
                             kind: None, // already known from the scan
                             encrypted: crate::css::check_folder(&path).ok().flatten(),
@@ -1041,7 +1176,7 @@ impl Library {
                 d.encrypted = p.encrypted == Some(true);
             }
         }
-        *self.catalog.write().unwrap() = Arc::new(Catalog::new(discs, cat.roots.clone()));
+        self.publish(Catalog::new(discs, cat.roots.clone()));
     }
 }
 
@@ -1059,16 +1194,19 @@ pub fn check_library_name(name: &str) -> Result<String, String> {
 fn load_roots(path: &Path) -> Option<Vec<LibraryRoot>> {
     let text = fs::read_to_string(path).ok()?;
     let dec = |s: &str| s.replace("%09", "\t").replace("%0A", "\n").replace("%0D", "\r").replace("%25", "%");
+    // name, folder, then kind (lists from before kinds hold movie libraries).
     Some(text.lines().filter_map(|l| {
-        let (n, p) = l.split_once('\t')?;
-        Some(LibraryRoot { name: dec(n), path: PathBuf::from(dec(p)) })
+        let mut f = l.split('\t');
+        let (n, p) = (f.next()?, f.next()?);
+        let kind = f.next().and_then(LibraryKind::parse).unwrap_or_default();
+        Some(LibraryRoot { name: dec(n), path: PathBuf::from(dec(p)), kind })
     }).collect())
 }
 
 fn save_roots(path: &Path, roots: &[LibraryRoot]) -> std::io::Result<()> {
     let enc = |s: &str| s.replace('%', "%25").replace('\t', "%09").replace('\n', "%0A").replace('\r', "%0D");
     let text: Vec<String> = roots.iter()
-        .map(|r| format!("{}\t{}", enc(&r.name), enc(&r.path.to_string_lossy()))).collect();
+        .map(|r| format!("{}\t{}\t{}", enc(&r.name), enc(&r.path.to_string_lossy()), r.kind.name())).collect();
     if let Some(d) = path.parent() {
         fs::create_dir_all(d)?;
     }
@@ -1148,12 +1286,18 @@ fn scan_from_index_only(roots: &[LibraryRoot], idx: &Index)
         let mut stack = vec![String::new()];
         while let Some(rel) = stack.pop() {
             let Some(d) = idx.dirs.get(&(rk.clone(), rel.clone())) else { continue };
+            for s in &d.subdirs {
+                stack.push(join_rel(&rel, s));
+            }
+            if rel.is_empty() {
+                continue; // loose in the library folder: not a disc (see process)
+            }
             if let Some(kind) = d.disc {
                 let id = disc_id(&rk, &rel, &mut seen);
                 discs.push(Disc { added: idx.added.get(&id).copied().unwrap_or(0), id, library: lib,
                                   title: make_title(&rel, &root.path, Source::Folder), rel_path: rel.clone(),
                                   source: Source::Folder, kind: Some(kind), size: None,
-                                  encrypted: d.css == Css::Encrypted });
+                                  encrypted: d.css == Css::Encrypted, set: None });
             }
             for iso in &d.isos {
                 let r = join_rel(&rel, iso);
@@ -1162,10 +1306,7 @@ fn scan_from_index_only(roots: &[LibraryRoot], idx: &Index)
                 discs.push(Disc { added: idx.added.get(&id).copied().unwrap_or(0), id, library: lib,
                                   title: make_title(&r, &root.path, Source::Iso), rel_path: r,
                                   source: Source::Iso, kind: i.kind, size: Some(i.size),
-                                  encrypted: i.css == Css::Encrypted });
-            }
-            for s in &d.subdirs {
-                stack.push(join_rel(&rel, s));
+                                  encrypted: i.css == Css::Encrypted, set: None });
             }
         }
     }
@@ -1182,8 +1323,8 @@ mod tests {
         let f = d.join("libraries.txt");
         assert!(load_roots(&f).is_none());
         let roots = vec![
-            LibraryRoot { name: "Films\tand %".into(), path: PathBuf::from(r"D:\Discs\Films") },
-            LibraryRoot { name: "Anime".into(), path: PathBuf::from("/srv/discs/anime") },
+            LibraryRoot { name: "Films\tand %".into(), path: PathBuf::from(r"D:\Discs\Films"), kind: LibraryKind::Movies },
+            LibraryRoot { name: "Anime".into(), path: PathBuf::from("/srv/discs/anime"), kind: LibraryKind::Tv },
         ];
         save_roots(&f, &roots).unwrap();
         let back = load_roots(&f).unwrap();
@@ -1191,6 +1332,10 @@ mod tests {
         assert_eq!(back[0].name, "Films\tand %");
         assert_eq!(back[0].path, PathBuf::from(r"D:\Discs\Films"));
         assert_eq!(back[1].path, PathBuf::from("/srv/discs/anime"));
+        assert_eq!((back[0].kind, back[1].kind), (LibraryKind::Movies, LibraryKind::Tv));
+        // A list saved before libraries had kinds: movie libraries.
+        fs::write(&f, "Old\tD:\\Old").unwrap();
+        assert_eq!(load_roots(&f).unwrap()[0].kind, LibraryKind::Movies);
         save_roots(&f, &[]).unwrap();
         assert_eq!(load_roots(&f).unwrap().len(), 0);
         assert!(check_library_name("  Kids  ").unwrap() == "Kids");
@@ -1203,8 +1348,10 @@ mod tests {
     #[test]
     fn titles() {
         let r = Path::new("/lib");
-        assert_eq!(make_title("Movies/The.Long.Summer.1965", r, Source::Folder), "The Long Summer 1965");
-        assert_eq!(make_title("Some Film (2001).iso", r, Source::Iso), "Some Film (2001)");
+        assert_eq!(make_title("The.Long.Summer.1965", r, Source::Folder), "The Long Summer 1965");
+        assert_eq!(make_title("Some Film (2001)/SOME_FILM.iso", r, Source::Iso), "Some Film (2001)");
+        assert_eq!(make_title("Some Show/Season 1/Disc_1.iso", r, Source::Iso), "Some Show");
+        assert_eq!(make_title("Some Film (1999)/Disc 2", r, Source::Folder), "Some Film (1999)");
         assert_eq!(make_title("", Path::new("/x/My_Disc"), Source::Folder), "My Disc");
     }
 
@@ -1227,6 +1374,27 @@ mod tests {
     }
 
     #[test]
+    fn films_need_a_folder_of_their_own() {
+        let d = std::env::temp_dir().join(format!("beamdisc-loose-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("Film (1985)")).unwrap();
+        fs::create_dir_all(d.join("Other Film 1990").join("VIDEO_TS")).unwrap();
+        fs::write(d.join("Loose.iso"), b"x").unwrap();
+        fs::write(d.join("Film (1985)").join("FILM.iso"), b"x").unwrap();
+        fs::write(d.join("Other Film 1990").join("VIDEO_TS").join("VIDEO_TS.IFO"), b"x").unwrap();
+        let roots = vec![LibraryRoot { name: "L".into(), path: d.clone(), kind: LibraryKind::Movies }];
+        let (discs, idx, _, _) = scan(&roots, &Index::default(), true, 2);
+        let mut got: Vec<(String, String)> = discs.iter().map(|x| (x.rel_path.clone(), x.title.clone())).collect();
+        got.sort();
+        assert_eq!(got, [("Film (1985)/FILM.iso".to_string(), "Film (1985)".to_string()),
+                         ("Other Film 1990".to_string(), "Other Film 1990".to_string())]);
+        // The same from the saved index.
+        let (again, _, _, _) = scan_from_index_only(&roots, &idx);
+        assert_eq!(again.len(), 2);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn escaping_round_trips() {
         for s in ["plain", "tab\there", "nl\nx", "back\\slash", "unit\x1fsep", ""] {
             assert_eq!(unesc(&esc(s)).as_deref(), Some(s));
@@ -1245,8 +1413,8 @@ mod tests {
         let data = d.join("data");
         fs::create_dir_all(&data).unwrap();
         let roots = vec![
-            LibraryRoot { name: "A".into(), path: d.join("A") },
-            LibraryRoot { name: "B".into(), path: d.join("B") },
+            LibraryRoot { name: "A".into(), path: d.join("A"), kind: LibraryKind::Movies },
+            LibraryRoot { name: "B".into(), path: d.join("B"), kind: LibraryKind::Movies },
         ];
         let lib = Library::new(roots, &data, 2);
         lib.run_scan(false);

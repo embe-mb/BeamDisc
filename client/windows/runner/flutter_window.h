@@ -36,6 +36,17 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> window_channel_;
   bool fullscreen_ = false;
   LONG_PTR saved_style_ = 0;
+
+  // The refresh rate of the monitor the window is on, matched to a disc
+  // while it plays ("beamdisc/window": refreshRates, setRefresh,
+  // restoreRefresh). The change is temporary (CDS_FULLSCREEN): the
+  // monitor's saved mode is never touched, and is put back on restore and
+  // when the window closes.
+  flutter::EncodableValue RefreshRates();
+  double DisplayHz();
+  bool SetRefresh(int hz);
+  void RestoreRefresh();
+  std::wstring refresh_device_;  // the monitor changed, if any
   WINDOWPLACEMENT saved_placement_ = {sizeof(WINDOWPLACEMENT)};
 };
 

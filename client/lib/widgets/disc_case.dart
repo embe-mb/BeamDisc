@@ -3,20 +3,22 @@ import 'package:flutter/services.dart';
 
 import '../api.dart';
 import '../metadata/tmdb.dart';
+import '../titles.dart';
 
-/// A disc on the shelf, drawn as a case: blue for Blu-ray, black for DVD,
-/// with the format banner across the top and the film's poster (when
-/// known) as its cover. A tick in the corner once it's been watched.
+/// A film or show on the shelf, drawn as a case: blue for Blu-ray, black for
+/// DVD, with the format banner across the top and the poster (when known) as
+/// its cover. One case however many discs it has; a badge says how many. A
+/// tick in the corner once every disc has been watched.
 class DiscCase extends StatefulWidget {
   const DiscCase(
-      {super.key, required this.disc, required this.onPlay, this.onOptions, this.autofocus = false, this.focusScale = 1.04});
-  final Disc disc;
+      {super.key, required this.title, required this.onPlay, this.onOptions, this.autofocus = false, this.focusScale = 1.04});
+  final TitleGroup title;
 
   /// How much the case grows when focused or hovered (more on a TV, seen
   /// from across the room).
   final double focusScale;
 
-  /// Tap, click or OK: open the disc.
+  /// Tap, click or OK: open the title.
   final VoidCallback onPlay;
 
   /// Right-click, long-press or the remote's menu key: a menu of actions.
@@ -46,7 +48,7 @@ class _DiscCaseState extends State<DiscCase> {
 
   @override
   Widget build(BuildContext context) {
-    final d = widget.disc;
+    final d = widget.title;
     final t = Theme.of(context);
     final lit = _focused || _hovered;
     return FocusableActionDetector(
@@ -110,7 +112,7 @@ class _DiscCaseState extends State<DiscCase> {
 
   /// The poster, with the title under it in case the art is still loading
   /// or can't be fetched.
-  Widget _cover(Disc d, bool lit) => Stack(fit: StackFit.expand, children: [
+  Widget _cover(TitleGroup d, bool lit) => Stack(fit: StackFit.expand, children: [
         _plain(d, Theme.of(context), lit),
         Image.network(
           tmdbImage(d.meta.poster!, size: 'w342'),
@@ -127,7 +129,7 @@ class _DiscCaseState extends State<DiscCase> {
         ..._marks(d),
       ]);
 
-  Widget _plain(Disc d, ThemeData t, bool lit) => Stack(fit: StackFit.expand, children: [
+  Widget _plain(TitleGroup d, ThemeData t, bool lit) => Stack(fit: StackFit.expand, children: [
         Padding(
                     padding: const EdgeInsets.all(12),
                     child: Column(
@@ -153,13 +155,15 @@ class _DiscCaseState extends State<DiscCase> {
         if (d.meta.poster == null) ..._marks(d),
       ]);
 
-  /// A green tick once watched; how far in the user is while they're part
-  /// way through.
-  static List<Widget> _marks(Disc d) {
-    final r = d.meta.resume;
+  /// How many discs or seasons; a green tick once all watched; how far in
+  /// the user is while they're part way through a disc.
+  static List<Widget> _marks(TitleGroup d) {
+    final r = d.resumeDisc?.meta.resume;
+    final count = d.countLabel;
     return [
-      if (d.meta.watched) const Positioned(top: 6, right: 6, child: _WatchedTick()),
-      if (!d.meta.watched && r != null)
+      if (count != null) Positioned(left: 6, top: 6, child: _SetBadge(count)),
+      if (d.watched) const Positioned(top: 6, right: 6, child: _WatchedTick()),
+      if (!d.watched && r != null)
         Positioned(
           left: 0,
           right: 0,
@@ -174,14 +178,34 @@ class _DiscCaseState extends State<DiscCase> {
     ];
   }
 
-  static String _subtitle(Disc d) {
-    final year = d.meta.year;
+  static String _subtitle(TitleGroup g) {
+    final year = g.meta.year;
     if (year != null) return '$year';
+    if (g.multi) return '${g.discs.length} discs';
+    final d = g.lead;
     final src = d.isFolder ? 'Folder' : 'ISO';
     final size = d.size;
     if (size == null) return src;
     return '$src · ${(size / 1e9).toStringAsFixed(1)} GB';
   }
+}
+
+/// "2 DISCS" or "3 SEASONS" on a case.
+class _SetBadge extends StatelessWidget {
+  const _SetBadge(this.label);
+  final String label;
+
+  @override
+  Widget build(BuildContext context) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.78),
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(color: Colors.white30),
+        ),
+        child: Text(label,
+            style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: 0.8)),
+      );
 }
 
 /// The colour of the watched tick, on the shelf and the disc page.

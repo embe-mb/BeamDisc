@@ -11,6 +11,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 
 import '../api.dart';
 import '../disc_loader.dart';
+import '../refresh_match.dart';
 import '../settings.dart';
 import '../tracks.dart';
 import '../widgets/chapter_timeline.dart';
@@ -176,6 +177,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
   // Marked watched once the main film reaches its last chapter (usually
   // the end credits), or 95% of it when it has no chapters.
   bool _markedWatched = false;
+  // The film of a disc with a next disc (a multi-disc film, a series) has
+  // ended: offer that disc. Asked once per session.
+  bool _nextAsked = false;
+  bool _wasAtEnd = false; // the film reached its last chapter
+  bool _handingOff = false; // replaced by the next disc's player
+  // The screen's refresh rate is matched to the disc once its video is
+  // known (refresh_match.dart).
+  bool _refreshTried = false;
+  int _videoHeight = 0;
+  double _containerFps = 0;
   // Where the user is in the film, saved now and then and on leaving.
   Timer? _resumeTimer;
   ResumePoint? _lastSaved;
@@ -260,6 +271,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // the film came out squeezed. The IFO
     // value stays as the fallback for a stream without one.
     await _mpv.setProperty('video-aspect-method', 'bitstream');
+    await _paceToDisplay();
     // Subtitle look from Settings. The colour is never applied to menus
     // (mpv leaves them alone); size and height are reset while one is up.
     final subColor = (await SubtitlePrefs.color()).mpv;
@@ -276,10 +288,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _resumeTimer = Timer.periodic(const Duration(seconds: 15), (_) {
       if (_playing) _saveResume();
     });
+    // Tell the server what's playing, for its activity list.
+    _reportPlaying();
+    _reportTimer = Timer.periodic(const Duration(seconds: 10), (_) => _reportPlaying());
     await _mpv.observeProperty('disc-menu-active', (v) async {
       final menu = v == 'yes';
       if (menu == _menu) return;
       _set(() => _menu = menu);
+      _maybeOfferNext();
       if (_subsOff) _mpv.setProperty('sid', menu ? 'auto' : 'no');
       _applySubLayout(menu: menu);
       // A menu that appeared under a still mouse: is it on a button?
@@ -302,6 +318,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
     });
     await _mpv.observeProperty('disc-menu-pointer', (v) async => _set(() => _overButton = v == 'button'));
     await _mpv.observeProperty('disc-menu-call-allowed', (v) async => _set(() => _menuCallAllowed = v != 'no'));
+    await _mpv.observeProperty('video-params/h', (v) async {
+      _videoHeight = int.tryParse(v) ?? 0;
+      await _maybeMatchRefresh();
+      // The window may be on another screen by now, or the rate changed.
+      await _paceToDisplay();
+    });
+    await _mpv.observeProperty('container-fps', (v) async {
+      final f = double.tryParse(v) ?? 0;
+      if (f == _containerFps) return;
+      _containerFps = f;
+      _maybeMatchRefresh();
+    });
     await _mpv.observeProperty('video-params/aspect', (v) async {
       final a = double.tryParse(v);
       if (a != null && a > 0) _set(() => _aspect = a);
@@ -309,7 +337,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     await _mpv.observeProperty('chapter', (v) async => _set(() => _chapter = int.tryParse(v) ?? -1));
     await _mpv.observeProperty('chapters', (v) async => _set(() => _chapters = int.tryParse(v) ?? 0));
     await _mpv.observeProperty('chapter-list', (v) async => _set(() => _chapterStarts = _parseChapters(v)));
-    await _mpv.observeProperty('current-edition', (v) async => _set(() => _title = int.tryParse(v) ?? -1));
+    await _mpv.observeProperty('current-edition', (v) async {
+      _maybeOfferNext(); // before the title changes: was the film at its end?
+      _set(() => _title = int.tryParse(v) ?? -1);
+    });
     await _mpv.observeProperty('editions', (v) async => _loadTitles());
     _showClosedCaptions = await PlaybackPrefs.closedCaptions();
     await _mpv.observeProperty('track-list', (v) async {
@@ -333,6 +364,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       final t = double.tryParse(v);
       if (t != null) _set(() => _pos = Duration(milliseconds: (t * 1000).round()));
       _maybeMarkWatched();
+      _maybeOfferNext();
     });
     await _mpv.observeProperty('duration', (v) async {
       final t = double.tryParse(v);
@@ -353,6 +385,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
         // mpv went idle after starting the disc: it couldn't go on.
         _set(() => _fatal = _lastError ?? 'The disc stopped unexpectedly.');
         _updateSpinner();
+        widget.api.report('error', 'playback',
+            'Playback of "${widget.disc.title}" stopped at ${_fmt(_pos)}: $_fatal', disc: widget.disc);
       }
     });
     if (widget.fastPlay) await _mpv.setProperty('mute', 'yes');
@@ -373,6 +407,124 @@ class _PlayerScreenState extends State<PlayerScreen> {
     widget.api.setWatched(widget.disc, true).catchError((_) => widget.disc.meta);
   }
 
+  double _pacedHz = 0;
+
+  /// Settings › Picture › Smooth motion: pace frames to the screen's real
+  /// refresh rather than to the audio clock. The picture reaches the screen
+  /// through Flutter, which shows it at its next vsync; paced to the audio,
+  /// mpv's frames fell either side of those vsyncs at random and were held
+  /// for 1, 2 or 3 refreshes. Display-sync gives every refresh a frame
+  /// (mpv learns the vsyncs from the swaps the video plugin reports), and
+  /// where a disc frame spans part of a refresh, the two frames are blended
+  /// for that one refresh only ("oversample"), which keeps the picture
+  /// sharp. The audio is resampled by a hair to stay in step.
+  Future<void> _paceToDisplay() async {
+    if (!await VideoPrefs.smoothMotion()) return;
+    // The video plugin sets video-sync=audio when it creates its output:
+    // these must come after that.
+    try {
+      await _video.platform.future.timeout(const Duration(seconds: 10));
+    } on TimeoutException {
+      return;
+    }
+    final hz = await AppWindow.displayHz();
+    if (!mounted || hz == null || (hz - _pacedHz).abs() < 0.001) return;
+    _pacedHz = hz;
+    await _mpv.setProperty('display-fps-override', hz.toStringAsFixed(6));
+    await _mpv.setProperty('video-sync', 'display-resample');
+    await _mpv.setProperty('interpolation', 'yes');
+    await _mpv.setProperty('tscale', 'oversample');
+  }
+
+  /// Switch the screen to a refresh rate that shows this disc's frames
+  /// evenly, if it isn't at one (Settings › Picture › Smooth motion, when
+  /// the user also chose to switch the screen).
+  Future<void> _maybeMatchRefresh() async {
+    if (_refreshTried || !Platform.isWindows || _videoHeight <= 0) return;
+    if (_isBluray && _containerFps <= 0) return;
+    _refreshTried = true;
+    if (!await VideoPrefs.matchRefresh()) return;
+    final screen = await AppWindow.refreshRates();
+    if (screen == null || !mounted) return;
+    final fps = discFps(bluray: _isBluray, height: _videoHeight, containerFps: _containerFps);
+    final hz = pickRefresh(fps: fps, current: screen.current, rates: screen.rates);
+    if (hz != null) await AppWindow.setRefresh(hz);
+  }
+
+  /// At the end of the main film, ask whether to go back to the disc's menu
+  /// or on to the next disc of the set. The end is the film's last couple
+  /// of seconds, or the disc leaving the film (for its menu or another
+  /// title) once the last chapter was reached.
+  void _maybeOfferNext() {
+    if (_nextAsked || widget.disc.set?.next == null || _fastPending) return;
+    if (!_menu && _endsTheDisc) {
+      if (_pastTheEnd) _wasAtEnd = true;
+      if (_pos > Duration.zero && _dur - _pos <= const Duration(seconds: 2)) _offerNext();
+      return;
+    }
+    if (_wasAtEnd) _offerNext();
+  }
+
+  /// The title playing is the one that ends the disc: its main film (the
+  /// longest programme title), or on a series' disc also its last episode.
+  bool get _endsTheDisc {
+    if (_playingClass != TitleClass.main || _dur < const Duration(minutes: 20)) return false;
+    final s = _structure;
+    if (s == null) return true;
+    final secs = _dur.inMilliseconds / 1000;
+    final t = s.isBluray
+        ? s.titles.where((x) => (x.seconds - secs).abs() <= 1.5).firstOrNull
+        : s.dvdTitle(_title);
+    if (t == null) return true;
+    if (identical(t, s.mainTitle)) return true;
+    if (widget.disc.set?.tv != true) return false;
+    final mains = s.titles.where((x) => x.cls == TitleClass.main);
+    return mains.isNotEmpty && identical(t, mains.reduce((a, b) => b.n > a.n ? b : a));
+  }
+
+  Future<void> _offerNext() async {
+    _nextAsked = true;
+    final Disc next;
+    try {
+      next = await widget.api.disc(widget.disc.set!.next!);
+    } catch (_) {
+      return; // gone since the list was read
+    }
+    if (!mounted) return;
+    String where(Disc x, {bool season = true}) =>
+        [if (season && x.seasonLabel != null) x.seasonLabel!, x.discLabel ?? 'the next disc'].join(' · ');
+    final newSeason = next.set?.season != widget.disc.set?.season;
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text('End of ${where(widget.disc)}'),
+        content: Text('Next: ${next.displayTitle}, ${where(next, season: newSeason)}.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Return to the disc menu')),
+          FilledButton.icon(
+            autofocus: true,
+            onPressed: () => Navigator.pop(c, true),
+            icon: const Icon(Icons.skip_next),
+            label: Text('Play ${where(next, season: newSeason)}'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    if (go == true) {
+      _handingOff = true;
+      Navigator.of(context).pushReplacement(MaterialPageRoute(
+          builder: (_) => PlayerScreen(
+              api: widget.api,
+              disc: next,
+              dvdStart: widget.dvdStart,
+              uiMode: widget.uiMode,
+              fastPlay: widget.fastPlay)));
+    } else if (go == false && !_menu) {
+      _menuCall(_isBluray ? 'menu' : 'title-menu');
+    }
+  }
+
   /// The main film has reached its last chapter (the end credits, as a
   /// rule), or 95% of its length when it has one chapter or none. Some
   /// discs end a title with a stub chapter of a second or so; chapters
@@ -384,6 +536,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
         orElse: () => Duration.zero);
     if (last > Duration.zero) return _pos >= last;
     return _pos.inSeconds >= _dur.inSeconds * 0.95;
+  }
+
+  Timer? _reportTimer;
+
+  void _reportPlaying() {
+    widget.api
+        .reportPlaying(widget.disc, pos: _pos.inSeconds, dur: _dur.inSeconds, paused: !_playing)
+        .catchError((_) {});
   }
 
   /// Save where the user is in the main film (not menus, warnings or
@@ -898,6 +1058,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void dispose() {
     _saveResume(leaving: true);
     _resumeTimer?.cancel();
+    _reportTimer?.cancel();
+    widget.api.stopPlaying(widget.disc).catchError((_) {});
     _osdTimer?.cancel();
     if (_rememberVolume) PlayerPrefs.setVolume(_volume);
     FocusManager.instance.removeListener(_keepFocus);
@@ -906,7 +1068,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _skipTimer?.cancel();
     _tvHide?.cancel();
     _seekFlashTimer?.cancel();
-    AppWindow.applySetting();
+    // The next disc's player keeps the window as it is.
+    if (!_handingOff) {
+      AppWindow.applySetting();
+      AppWindow.restoreRefresh();
+    }
     for (final s in _subs) {
       s.cancel();
     }

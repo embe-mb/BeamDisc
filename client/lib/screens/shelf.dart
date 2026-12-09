@@ -3,21 +3,25 @@ import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 
+import '../activity.dart';
 import '../api.dart';
 import '../metadata/matcher.dart';
 import '../settings.dart';
+import '../shelf_view.dart';
+import '../titles.dart';
 import '../widgets/disc_case.dart';
 import 'accounts.dart';
 import 'connect.dart';
+import 'dashboard.dart';
 import 'disc_page.dart';
 import 'libraries.dart';
 import 'settings_screen.dart';
 import 'sign_in.dart';
 
-enum _Sort { title, added }
-
-/// The disc shelf: every disc on the server, as cases. Pick one to open its
-/// page.
+/// The shelf: every film and show on the server, one case each however many
+/// discs it has. Pick one to open its page, which lists its discs. Libraries are picked from the side (Desktop) or a row of tabs (TV,
+/// Mobile); the shelf refreshes by itself as the server finds discs and film
+/// information arrives.
 class ShelfScreen extends StatefulWidget {
   const ShelfScreen({super.key, required this.api});
   final BeamDiscApi api;
@@ -29,25 +33,31 @@ class ShelfScreen extends StatefulWidget {
 class _ShelfScreenState extends State<ShelfScreen> {
   List<Library> _libraries = [];
   List<Disc> _discs = [];
-  int? _library; // null = all
-  _Sort _sort = _Sort.title;
+  List<TitleGroup> _titles = [];
+  int? _library; // null = all libraries (on TV: the home rows)
+  ShelfView _view = const ShelfView();
   String _query = '';
   String? _error;
   bool _loading = true;
-  bool _scanning = false;
   bool _autoplayed = false;
   // The interface the shelf is drawn for (the same setting as the player's).
   UiMode _ui = UiMode.desktop;
   bool _searching = false;
-  late final AutoMatcher _matcher = AutoMatcher(widget.api, onChanged: (_) {
-    if (mounted) setState(() {});
-  });
+  final _searchText = TextEditingController();
+  late final ServerActivity _activity = ServerActivity(widget.api)..onDiscsChanged = _load;
+  StreamSubscription<Disc>? _metaSub;
+  late final AutoMatcher _matcher = AutoMatcher(widget.api, onChanged: (_) {});
 
   @override
   void initState() {
     super.initState();
     _loadUi();
+    ShelfView.load().then((v) {
+      if (mounted) setState(() => _view = v);
+    });
+    _metaSub = widget.api.metaChanges.listen(_metaChanged);
     _load();
+    _activity.start();
   }
 
   Future<void> _loadUi() async {
@@ -58,8 +68,26 @@ class _ShelfScreenState extends State<ShelfScreen> {
   @override
   void dispose() {
     _matcher.stop();
+    _activity.dispose();
+    _metaSub?.cancel();
+    _searchText.dispose();
     super.dispose();
   }
+
+  /// A disc's information changed somewhere in the app (a lookup, an edit,
+  /// a watched tick): show it on the shelf's copy of the disc too.
+  void _metaChanged(Disc changed) {
+    if (!mounted) return;
+    for (final d in _discs) {
+      if (d.id == changed.id) {
+        if (!identical(d, changed)) d.meta = changed.meta;
+        setState(() {});
+        return;
+      }
+    }
+  }
+
+  bool get _scanning => _activity.now.scanning || _activity.now.probing > 0;
 
   Future<void> _load() async {
     setState(() => _loading = _discs.isEmpty);
@@ -71,6 +99,7 @@ class _ShelfScreenState extends State<ShelfScreen> {
       setState(() {
         _libraries = libs;
         _discs = discs;
+        _titles = groupTitles(discs);
         _error = null;
         if (_library != null && !libs.any((l) => l.id == _library)) _library = null;
       });
@@ -86,7 +115,7 @@ class _ShelfScreenState extends State<ShelfScreen> {
     }
   }
 
-  // Ask the server to look for new discs, then refresh when it's done.
+  // Ask the server to look for new discs; the shelf refreshes as it finds them.
   Future<void> _rescan() async {
     try {
       await widget.api.rescan();
@@ -94,40 +123,20 @@ class _ShelfScreenState extends State<ShelfScreen> {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message)));
       return;
     }
-    await _waitForScan();
-  }
-
-  /// While the server scans, refresh every few seconds so discs show up as
-  /// they're found; film information is looked up after each refresh.
-  Future<void> _waitForScan() async {
-    if (_scanning) return;
-    setState(() => _scanning = true);
-    try {
-      for (var i = 0; i < 600 && mounted; i++) {
-        await Future<void>.delayed(const Duration(seconds: 1));
-        final busy = await widget.api.scanning();
-        if (!busy) break;
-        if (i % 3 == 2) await _load();
-      }
-      if (mounted) await _load();
-    } on ApiException {
-      // The next load shows what's wrong.
-    } finally {
-      if (mounted) setState(() => _scanning = false);
-    }
+    _activity.poke();
   }
 
   Future<void> _manageLibraries() async {
-    final changed = await Navigator.of(context)
-        .push<bool>(MaterialPageRoute(builder: (_) => LibrariesScreen(api: widget.api)));
+    await Navigator.of(context).push<bool>(MaterialPageRoute(builder: (_) => LibrariesScreen(api: widget.api)));
     if (!mounted) return;
     await _load();
-    if (changed == true) await _waitForScan();
+    _activity.poke();
   }
 
   /// Sign out and go back to the profiles.
   Future<void> _switchUser() async {
     _matcher.stop();
+    _activity.stop();
     final saved = await SavedServer.load();
     await widget.api.logout();
     final address = saved?.address ?? widget.api.base.toString();
@@ -139,6 +148,9 @@ class _ShelfScreenState extends State<ShelfScreen> {
 
   Future<void> _account(String action) async {
     switch (action) {
+      case 'dashboard':
+        await Navigator.of(context).push(MaterialPageRoute(
+            builder: (_) => DashboardScreen(api: widget.api, onShelfChanged: () => _activity.poke())));
       case 'password':
         await showChangePassword(context, widget.api);
       case 'switch':
@@ -166,6 +178,9 @@ class _ShelfScreenState extends State<ShelfScreen> {
           ),
         ),
         const PopupMenuDivider(),
+        if (a?.admin == true)
+          const PopupMenuItem(value: 'dashboard', child: ListTile(
+              leading: Icon(Icons.space_dashboard_outlined), title: Text('Dashboard'))),
         const PopupMenuItem(value: 'password', child: ListTile(
             leading: Icon(Icons.key_outlined), title: Text('Change password'))),
         const PopupMenuItem(value: 'switch', child: ListTile(
@@ -182,6 +197,7 @@ class _ShelfScreenState extends State<ShelfScreen> {
 
   Future<void> _changeServer() async {
     _matcher.stop();
+    _activity.stop();
     await widget.api.logout();
     final saved = await SavedServer.load();
     await SavedServer.forget();
@@ -190,9 +206,9 @@ class _ShelfScreenState extends State<ShelfScreen> {
     Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => ConnectScreen(initial: saved)));
   }
 
-  Future<void> _open(Disc d) async {
+  Future<void> _open(TitleGroup g, {String? disc}) async {
     await Navigator.of(context)
-        .push(MaterialPageRoute(builder: (_) => DiscPage(api: widget.api, disc: d, ui: _ui)));
+        .push(MaterialPageRoute(builder: (_) => DiscPage(api: widget.api, title: g, disc: disc, ui: _ui)));
     if (mounted) setState(() {}); // watched state or metadata may have changed
   }
 
@@ -205,14 +221,23 @@ class _ShelfScreenState extends State<ShelfScreen> {
   // path> opens that disc once the shelf has loaded; BEAMDISC_DVD_START=menu
   // or wholeDisc picks the DVD start for it, BEAMDISC_FAST=1 uses Fast Play,
   // BEAMDISC_OPEN=1 opens the disc's page instead of playing.
+  // BEAMDISC_DASHBOARD=1 (or log, server) opens the Dashboard (on that tab).
   void _autoplay() {
+    final dash = Platform.environment['BEAMDISC_DASHBOARD'];
+    if (!_autoplayed && dash != null && dash.isNotEmpty && widget.api.isAdmin) {
+      _autoplayed = true;
+      Navigator.of(context).push(MaterialPageRoute(builder: (_) => DashboardScreen(
+          api: widget.api, initialTab: const {'log': 1, 'server': 2}[dash] ?? 0)));
+      return;
+    }
     final want = Platform.environment['BEAMDISC_AUTOPLAY'];
     if (_autoplayed || want == null || want.isEmpty) return;
     _autoplayed = true;
     final d = _discs.where((d) => d.id == want || d.path == want).firstOrNull;
     if (d == null) return;
     if (Platform.environment['BEAMDISC_OPEN'] == '1') {
-      _open(d);
+      final g = _titles.where((g) => g.contains(d.id)).firstOrNull;
+      if (g != null) _open(g, disc: d.id);
       return;
     }
     final s = Platform.environment['BEAMDISC_DVD_START'];
@@ -221,21 +246,27 @@ class _ShelfScreenState extends State<ShelfScreen> {
         start: s == 'menu' ? DvdStart.menu : s == 'wholeDisc' ? DvdStart.wholeDisc : null);
   }
 
-  Future<void> _discOptions(Disc d, Offset at) async {
+  Future<void> _discOptions(TitleGroup g, Offset at) async {
+    final d = g.resumeDisc ?? g.lead;
+    // A title on several discs: pick the disc on its page.
+    final one = !g.multi;
     final pick = await showMenu<String>(
       context: context,
       position: RelativeRect.fromLTRB(at.dx, at.dy, at.dx, at.dy),
       items: [
+        if (one)
         const PopupMenuItem(value: 'authentic', child: ListTile(
             leading: Icon(Icons.album), title: Text('Authentic Play'),
             subtitle: Text('As a disc player would play it'))),
         if (!d.meta.watched && d.meta.resume != null)
-          const PopupMenuItem(value: 'resume', child: ListTile(
-              leading: Icon(Icons.play_arrow), title: Text('Resume'), subtitle: Text('Where you stopped'))),
-        const PopupMenuItem(value: 'fast', child: ListTile(
-            leading: Icon(Icons.fast_forward), title: Text('Fast Play'), subtitle: Text('Straight to the film'))),
-        const PopupMenuItem(value: 'open', child: ListTile(
-            leading: Icon(Icons.info_outline), title: Text('Details'))),
+          PopupMenuItem(value: 'resume', child: ListTile(
+              leading: const Icon(Icons.play_arrow), title: const Text('Resume'),
+              subtitle: Text(one ? 'Where you stopped' : 'Where you stopped: ${_where(d)}'))),
+        if (one)
+          const PopupMenuItem(value: 'fast', child: ListTile(
+              leading: Icon(Icons.fast_forward), title: Text('Fast Play'), subtitle: Text('Straight to the film'))),
+        PopupMenuItem(value: 'open', child: ListTile(
+            leading: const Icon(Icons.info_outline), title: Text(one ? 'Details' : 'Discs and details'))),
       ],
     );
     switch (pick) {
@@ -246,9 +277,13 @@ class _ShelfScreenState extends State<ShelfScreen> {
       case 'fast':
         _play(d, fast: true);
       case 'open':
-        _open(d);
+        _open(g);
     }
   }
+
+  /// "Season 2 · Disc 1", for a disc of a title on several.
+  static String _where(Disc d) =>
+      [if (d.seasonLabel != null) d.seasonLabel!, d.discLabel ?? 'the disc'].join(' · ');
 
   Future<void> _settings() async {
     final librariesChanged = await Navigator.of(context)
@@ -257,21 +292,29 @@ class _ShelfScreenState extends State<ShelfScreen> {
     await _loadUi(); // the interface may have changed
     if (librariesChanged == true) {
       await _load();
-      await _waitForScan();
+      _activity.poke();
     } else if (widget.api.isAdmin) {
       _matcher.run(_discs);
     }
   }
 
-  List<Disc> get _visible {
-    final q = _query.trim().toLowerCase();
-    final v = _discs
-        .where((d) => _library == null || d.library == _library)
-        .where((d) => q.isEmpty || d.displayTitle.toLowerCase().contains(q) || d.title.toLowerCase().contains(q))
-        .toList();
-    if (_sort == _Sort.added) v.sort((a, b) => b.added.compareTo(a.added));
-    return v; // the server already sorts by title
-  }
+  void _sortFilter() => showSortFilter(
+        context,
+        view: _view,
+        tv: _ui == UiMode.tv,
+        sheet: _ui == UiMode.mobile,
+        onChanged: (v) => setState(() => _view = v),
+      );
+
+  /// The titles in [library] (null: every library), filtered, searched and
+  /// sorted as chosen.
+  List<TitleGroup> _shown(int? library) =>
+      _view.apply(_titles.where((g) => library == null || g.library == library), _query);
+
+  int _count(int? library) => library == null ? _titles.length : _titles.where((g) => g.library == library).length;
+
+  String get _placeName =>
+      _library == null ? 'Everything' : (_libraries.where((l) => l.id == _library).firstOrNull?.name ?? 'Library');
 
   @override
   Widget build(BuildContext context) => switch (_ui) {
@@ -280,9 +323,9 @@ class _ShelfScreenState extends State<ShelfScreen> {
         _ => _buildDesktop(),
       };
 
-  /// What fills the shelf: the discs as a grid, or a message when there's
+  /// What fills the shelf: the titles as a grid, or a message when there's
   /// nothing to show.
-  Widget _content(List<Disc> discs, {required double extent, required double spacing}) {
+  Widget _content(List<TitleGroup> discs, {required double extent, required double spacing, EdgeInsets? padding}) {
     if (_loading) return const Center(child: CircularProgressIndicator());
     if (_error != null) return _message(Icons.cloud_off, _error!, action: ('Try again', _load));
     if (_libraries.isEmpty) {
@@ -293,17 +336,34 @@ class _ShelfScreenState extends State<ShelfScreen> {
           : _message(Icons.video_library_outlined, 'No libraries yet. Ask an admin to add one.');
     }
     if (discs.isEmpty) {
-      return _message(Icons.album_outlined,
-          _query.isNotEmpty
-              ? 'No discs match "$_query".'
-              : _scanning
-                  ? 'Looking for discs…'
-                  : 'No discs yet. Put .iso files or disc folders (VIDEO_TS / BDMV) in a library folder.');
+      final narrowed = _query.trim().isNotEmpty || _view.filters > 0;
+      return _message(
+          narrowed ? Icons.filter_alt_off_outlined : Icons.album_outlined,
+          _query.trim().isNotEmpty
+              ? 'Nothing matches "${_query.trim()}".'
+              : _view.filters > 0
+                  ? 'Nothing matches the filters.'
+                  : _scanning
+                      ? 'Looking for discs…'
+                      : 'No discs yet. Give each film a folder of its own inside the library folder, with its '
+                          'discs in it (Disc 1.iso, Disc 2.iso, or folders with VIDEO_TS / BDMV); for a TV show, '
+                          'a folder per season inside the show\'s folder.',
+          action: narrowed
+              ? ('Clear search and filters', () {
+                  _searchText.clear();
+                  setState(() {
+                    _query = '';
+                    _view = _view.copyWith(
+                        watch: WatchFilter.all, format: FormatFilter.all, type: TypeFilter.all, missingInfo: false);
+                  });
+                  _view.save();
+                })
+              : null);
     }
     return RefreshIndicator(
       onRefresh: _load,
       child: GridView.builder(
-        padding: EdgeInsets.all(spacing),
+        padding: padding ?? EdgeInsets.all(spacing),
         gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
           maxCrossAxisExtent: extent,
           childAspectRatio: 0.66, // a disc case
@@ -316,9 +376,9 @@ class _ShelfScreenState extends State<ShelfScreen> {
     );
   }
 
-  Widget _case(Disc d, {bool autofocus = false, double focusScale = 1.04}) => DiscCase(
-        key: ValueKey(d.id),
-        disc: d,
+  Widget _case(TitleGroup d, {bool autofocus = false, double focusScale = 1.04}) => DiscCase(
+        key: ValueKey(d.key),
+        title: d,
         focusScale: focusScale,
         // Only while the shelf is on top: a covered shelf that rebuilds
         // mustn't take the player's keys.
@@ -327,27 +387,44 @@ class _ShelfScreenState extends State<ShelfScreen> {
         onOptions: (at) => _discOptions(d, at),
       );
 
-  Widget _libraryChips(EdgeInsets padding) => SizedBox(
-        height: 48,
-        child: ListView(
-          scrollDirection: Axis.horizontal,
-          padding: padding,
-          children: [
-            _chip('All discs', _discs.length, null),
-            for (final l in _libraries) _chip(l.name, l.discCount, l.id),
-          ],
-        ),
-      );
+  /// The sort and filter button, with a count of the filters in use.
+  Widget _sortFilterButton({double size = 24, bool tv = false}) {
+    final n = _view.filters;
+    final icon = Icon(Icons.tune, size: size);
+    if (tv) {
+      return _TvButton(icon: Icons.tune, label: 'Sort and filter', badge: n, onPressed: _sortFilter);
+    }
+    return IconButton(
+      tooltip: 'Sort and filter',
+      iconSize: size,
+      onPressed: _sortFilter,
+      icon: n == 0 ? icon : Badge(label: Text('$n'), child: icon),
+    );
+  }
 
-  Widget _scanBadge() => const Padding(
-        padding: EdgeInsets.symmetric(horizontal: 12),
-        child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
-      );
+  /// A line under the search saying how the shelf is narrowed and sorted.
+  Widget _viewSummary(ThemeData t, int shown) {
+    final parts = <String>[
+      '$shown ${shown == 1 ? 'title' : 'titles'}',
+      'by ${_view.sortBy.label.toLowerCase()}${_view.descending == ShelfView.defaultDescending(_view.sortBy) ? '' : ', reversed'}',
+      if (_view.watch == WatchFilter.unwatched) 'not watched',
+      if (_view.watch == WatchFilter.watched) 'watched',
+      if (_view.format == FormatFilter.dvd) 'DVD',
+      if (_view.format == FormatFilter.bluray) 'Blu-ray',
+      if (_view.type == TypeFilter.films) 'films',
+      if (_view.type == TypeFilter.series) 'TV series',
+      if (_view.missingInfo) 'missing film information',
+    ];
+    return Text(parts.join(' · '),
+        style: t.textTheme.labelMedium?.copyWith(color: t.colorScheme.onSurfaceVariant),
+        overflow: TextOverflow.ellipsis);
+  }
 
-  // ---- Mobile: a compact bar, search on demand, a denser grid ----------------
+  // ---- Mobile: a compact bar, library tabs, search on demand -----------------
 
   Widget _buildMobile() {
-    final discs = _visible;
+    final t = Theme.of(context);
+    final discs = _shown(_library);
     return Scaffold(
       appBar: AppBar(
         backgroundColor: Colors.transparent,
@@ -359,38 +436,37 @@ class _ShelfScreenState extends State<ShelfScreen> {
                 onPressed: () => setState(() {
                   _searching = false;
                   _query = '';
+                  _searchText.clear();
                 }),
               )
             : null,
         title: _searching
             ? TextField(
+                controller: _searchText,
                 autofocus: true,
-                decoration: const InputDecoration(hintText: 'Find a disc', border: InputBorder.none),
+                decoration: const InputDecoration(
+                    hintText: 'Title, year, director, cast…', border: InputBorder.none),
                 onChanged: (v) => setState(() => _query = v),
               )
             : const Text('BeamDisc'),
         actions: [
-          if (_scanning) _scanBadge(),
           if (!_searching)
             IconButton(
-              tooltip: 'Find a disc',
+              tooltip: 'Search',
               iconSize: 26,
               icon: const Icon(Icons.search),
               onPressed: () => setState(() => _searching = true),
             ),
+          _sortFilterButton(size: 26),
+          ActivityButton(activity: _activity, size: 26),
           PopupMenuButton<String>(
             tooltip: 'More',
             icon: const Icon(Icons.more_vert, size: 26),
             onSelected: (v) => switch (v) {
-              'title' => setState(() => _sort = _Sort.title),
-              'added' => setState(() => _sort = _Sort.added),
               'rescan' => _rescan(),
               _ => _settings(),
             },
             itemBuilder: (_) => [
-              CheckedPopupMenuItem(value: 'title', checked: _sort == _Sort.title, child: const Text('Sort by title')),
-              CheckedPopupMenuItem(value: 'added', checked: _sort == _Sort.added, child: const Text('Recently added first')),
-              const PopupMenuDivider(),
               if (widget.api.isAdmin) const PopupMenuItem(value: 'rescan', child: Text('Look for new discs')),
               const PopupMenuItem(value: 'settings', child: Text('Settings')),
             ],
@@ -400,38 +476,60 @@ class _ShelfScreenState extends State<ShelfScreen> {
         ],
       ),
       body: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        if (_libraries.length > 1) _libraryChips(const EdgeInsets.symmetric(horizontal: 12)),
+        if (_libraries.length > 1)
+          SizedBox(
+            height: 48,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              children: [
+                _chip('Everything', _count(null), null),
+                for (final l in _libraries) _chip(l.name, _count(l.id), l.id),
+              ],
+            ),
+          ),
+        if (_discs.isNotEmpty)
+          Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 4), child: _viewSummary(t, discs.length)),
         Expanded(child: _content(discs, extent: 132, spacing: 12)),
       ]),
     );
   }
 
-  // ---- TV: rows of cases, driven by the remote ---------------------------------
+  Widget _chip(String label, int count, int? id) => Padding(
+        padding: const EdgeInsets.only(right: 8),
+        child: ChoiceChip(
+          label: Text('$label  $count'),
+          selected: _library == id,
+          onSelected: (_) => setState(() => _library = id),
+        ),
+      );
+
+  // ---- TV: library tabs; home rows or a library's grid, driven by the remote -
 
   Widget _buildTv() {
     final t = Theme.of(context);
     final q = _query.trim();
-    final rows = <(String, List<Disc>)>[];
-    if (q.isNotEmpty) {
-      rows.add(('Results for "$q"', _visible));
-    } else {
-      if (_discs.length > 12) {
-        final recent = [..._discs]..sort((a, b) => b.added.compareTo(a.added));
+    final rows = <(String, List<TitleGroup>)>[];
+    final home = _library == null && q.isEmpty;
+    if (home) {
+      final everything = _shown(null);
+      if (everything.length > 12 && _view.filters == 0) {
+        final recent = [...everything]..sort((a, b) => b.added.compareTo(a.added));
         rows.add(('Recently added', recent.take(15).toList()));
       }
       for (final l in _libraries) {
-        final ds = _discs.where((d) => d.library == l.id).toList();
-        if (_sort == _Sort.added) ds.sort((a, b) => b.added.compareTo(a.added));
+        final ds = _shown(l.id);
         if (ds.isNotEmpty) rows.add((l.name, ds));
       }
     }
-    final empty = _loading || _error != null || _libraries.isEmpty || rows.every((r) => r.$2.isEmpty);
+    final grid = _shown(_library);
+    final empty = _loading || _error != null || _libraries.isEmpty || (home ? rows.isEmpty : grid.isEmpty);
     return Scaffold(
       body: SafeArea(
         child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           // Kept clear of the screen's edges: TVs can crop them.
           Padding(
-            padding: const EdgeInsets.fromLTRB(56, 28, 48, 8),
+            padding: const EdgeInsets.fromLTRB(56, 28, 48, 4),
             child: Row(children: [
               Icon(Icons.album, size: 36, color: t.colorScheme.primary),
               const SizedBox(width: 14),
@@ -440,11 +538,12 @@ class _ShelfScreenState extends State<ShelfScreen> {
               if (_searching)
                 Expanded(
                   child: TextField(
+                    controller: _searchText,
                     autofocus: true,
                     style: const TextStyle(fontSize: 20),
                     decoration: const InputDecoration(
                       prefixIcon: Icon(Icons.search),
-                      hintText: 'Find a disc',
+                      hintText: 'Title, year, director, cast…',
                       border: OutlineInputBorder(),
                     ),
                     onChanged: (v) => setState(() => _query = v),
@@ -452,24 +551,50 @@ class _ShelfScreenState extends State<ShelfScreen> {
                 )
               else
                 const Spacer(),
-              if (_scanning) _scanBadge(),
               _TvButton(
                 icon: _searching ? Icons.close : Icons.search,
                 label: _searching ? 'Close search' : 'Search',
                 onPressed: () => setState(() {
                   _searching = !_searching;
-                  if (!_searching) _query = '';
+                  if (!_searching) {
+                    _query = '';
+                    _searchText.clear();
+                  }
                 }),
               ),
+              _sortFilterButton(tv: true),
+              ActivityButton(activity: _activity, size: 30, tv: true),
               if (widget.api.isAdmin)
                 _TvButton(icon: Icons.refresh, label: 'Look for new discs', onPressed: _scanning ? null : _rescan),
               _TvButton(icon: Icons.settings_outlined, label: 'Settings', onPressed: _settings),
               _accountButton(),
             ]),
           ),
+          // The libraries, as tabs: Home shows a row of each.
+          if (_libraries.isNotEmpty)
+            SizedBox(
+              height: 64,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 52, vertical: 8),
+                children: [
+                  _TvTab(label: 'Home', selected: _library == null, onPressed: () => setState(() => _library = null)),
+                  for (final l in _libraries)
+                    _TvTab(
+                      label: '${l.name}  ${_count(l.id)}',
+                      selected: _library == l.id,
+                      onPressed: () => setState(() => _library = l.id),
+                    ),
+                ],
+              ),
+            ),
           Expanded(
-            child: empty
-                ? _content(_visible, extent: 220, spacing: 28)
+            child: empty || !home
+                ? FocusTraversalGroup(
+                    policy: ReadingOrderTraversalPolicy(requestFocusCallback: _tvFocus),
+                    child: _content(home ? const [] : grid,
+                        extent: 220, spacing: 28, padding: const EdgeInsets.fromLTRB(56, 16, 56, 40)),
+                  )
                 : FocusTraversalGroup(
                     // The focused case is scrolled to the middle of the screen,
                     // so the row above and below stay in view.
@@ -497,7 +622,7 @@ class _ShelfScreenState extends State<ShelfScreen> {
     }
   }
 
-  Widget _tvRow(String title, List<Disc> discs, {required bool first}) {
+  Widget _tvRow(String title, List<TitleGroup> discs, {required bool first}) {
     final t = Theme.of(context);
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Padding(
@@ -523,82 +648,117 @@ class _ShelfScreenState extends State<ShelfScreen> {
     ]);
   }
 
+  // ---- Desktop: libraries down the side, the shelf as a grid ----------------
+
   Widget _buildDesktop() {
     final t = Theme.of(context);
-    final discs = _visible;
+    final discs = _shown(_library);
     return Scaffold(
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         title: const Row(children: [Icon(Icons.album), SizedBox(width: 10), Text('BeamDisc')]),
         actions: [
           SizedBox(
-            width: 260,
+            width: 300,
             child: TextField(
-              decoration: const InputDecoration(
-                prefixIcon: Icon(Icons.search),
-                hintText: 'Find a disc',
+              controller: _searchText,
+              decoration: InputDecoration(
+                prefixIcon: const Icon(Icons.search),
+                hintText: 'Title, year, director, cast…',
                 isDense: true,
-                border: OutlineInputBorder(),
+                border: const OutlineInputBorder(),
+                suffixIcon: _query.isEmpty
+                    ? null
+                    : IconButton(
+                        tooltip: 'Clear',
+                        icon: const Icon(Icons.close, size: 18),
+                        onPressed: () => setState(() {
+                          _searchText.clear();
+                          _query = '';
+                        }),
+                      ),
               ),
               onChanged: (v) => setState(() => _query = v),
             ),
           ),
           const SizedBox(width: 8),
-          PopupMenuButton<_Sort>(
-            tooltip: 'Sort',
-            icon: const Icon(Icons.sort),
-            initialValue: _sort,
-            onSelected: (s) => setState(() => _sort = s),
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: _Sort.title, child: Text('Title')),
-              PopupMenuItem(value: _Sort.added, child: Text('Recently added')),
-            ],
-          ),
+          _sortFilterButton(),
           if (widget.api.isAdmin)
             IconButton(
               tooltip: 'Look for new discs',
               onPressed: _scanning ? null : _rescan,
-              icon: _scanning
-                  ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Icon(Icons.refresh),
+              icon: const Icon(Icons.refresh),
             ),
+          ActivityButton(activity: _activity),
           IconButton(tooltip: 'Settings', onPressed: _settings, icon: const Icon(Icons.settings_outlined)),
           _accountButton(),
           const SizedBox(width: 8),
         ],
       ),
-      body: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (_libraries.length > 1)
-            SizedBox(
-              height: 48,
-              child: ListView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                children: [
-                  _chip('All discs', _discs.length, null),
-                  for (final l in _libraries) _chip(l.name, l.discCount, l.id),
-                ],
-              ),
+      body: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        if (_libraries.isNotEmpty) _sidebar(t),
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 0),
+              child: Row(crossAxisAlignment: CrossAxisAlignment.baseline, textBaseline: TextBaseline.alphabetic, children: [
+                Text(_placeName, style: t.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w600)),
+                const SizedBox(width: 16),
+                if (_discs.isNotEmpty) Expanded(child: _viewSummary(t, discs.length)),
+              ]),
             ),
-          Expanded(child: _content(discs, extent: 190, spacing: 20)),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
-            child: Text('${discs.length} discs · ${widget.api.base.authority}',
-                style: t.textTheme.labelSmall?.copyWith(color: t.colorScheme.onSurfaceVariant)),
-          ),
-        ],
-      ),
+            Expanded(child: _content(discs, extent: 190, spacing: 20)),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+              child: Text(widget.api.base.authority,
+                  style: t.textTheme.labelSmall?.copyWith(color: t.colorScheme.onSurfaceVariant)),
+            ),
+          ]),
+        ),
+      ]),
     );
   }
 
-  Widget _chip(String label, int count, int? id) => Padding(
-        padding: const EdgeInsets.only(right: 8),
-        child: ChoiceChip(
-          label: Text('$label  $count'),
+  Widget _sidebar(ThemeData t) => Container(
+        width: 230,
+        margin: const EdgeInsets.fromLTRB(12, 4, 0, 12),
+        decoration: BoxDecoration(
+          color: t.colorScheme.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: ListView(padding: const EdgeInsets.symmetric(vertical: 10), children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(18, 4, 18, 8),
+            child: Text('LIBRARIES',
+                style: t.textTheme.labelSmall?.copyWith(letterSpacing: 1.2, color: t.colorScheme.onSurfaceVariant)),
+          ),
+          _sideItem(t, Icons.home_outlined, 'Everything', _count(null), null),
+          for (final l in _libraries)
+            _sideItem(t, l.kind == LibraryKind.tv ? Icons.tv_outlined : Icons.movie_outlined, l.name, _count(l.id), l.id),
+          if (widget.api.isAdmin) ...[
+            const Divider(indent: 16, endIndent: 16, height: 24),
+            ListTile(
+              dense: true,
+              leading: const Icon(Icons.add, size: 20),
+              title: const Text('Manage libraries'),
+              onTap: _manageLibraries,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+            ),
+          ],
+        ]),
+      );
+
+  Widget _sideItem(ThemeData t, IconData icon, String label, int count, int? id) => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
+        child: ListTile(
+          dense: true,
           selected: _library == id,
-          onSelected: (_) => setState(() => _library = id),
+          selectedTileColor: t.colorScheme.primary.withValues(alpha: 0.16),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+          leading: Icon(icon, size: 20),
+          title: Text(label, overflow: TextOverflow.ellipsis),
+          trailing: Text('$count', style: t.textTheme.labelMedium?.copyWith(color: t.colorScheme.onSurfaceVariant)),
+          onTap: () => setState(() => _library = id),
         ),
       );
 
@@ -623,10 +783,11 @@ class _ShelfScreenState extends State<ShelfScreen> {
 
 /// A round icon button for the TV header, with a clear focus ring.
 class _TvButton extends StatelessWidget {
-  const _TvButton({required this.icon, required this.label, required this.onPressed});
+  const _TvButton({required this.icon, required this.label, required this.onPressed, this.badge = 0});
   final IconData icon;
   final String label;
   final VoidCallback? onPressed;
+  final int badge;
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -635,7 +796,7 @@ class _TvButton extends StatelessWidget {
           tooltip: label,
           iconSize: 30,
           onPressed: onPressed,
-          icon: Icon(icon),
+          icon: badge == 0 ? Icon(icon) : Badge(label: Text('$badge'), child: Icon(icon)),
           style: IconButton.styleFrom(
             padding: const EdgeInsets.all(12),
           ).copyWith(
@@ -645,4 +806,35 @@ class _TvButton extends StatelessWidget {
           ),
         ),
       );
+}
+
+/// A library tab on the TV shelf: a pill that lights up when chosen and
+/// shows a ring when the remote is on it.
+class _TvTab extends StatelessWidget {
+  const _TvTab({required this.label, required this.selected, required this.onPressed});
+  final String label;
+  final bool selected;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(right: 12),
+      child: TextButton(
+        onPressed: onPressed,
+        style: TextButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 10),
+          backgroundColor: selected ? c.primary : c.surfaceContainerHigh,
+          foregroundColor: selected ? c.onPrimary : c.onSurface,
+          textStyle: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+          shape: const StadiumBorder(),
+        ).copyWith(
+          side: WidgetStateProperty.resolveWith(
+              (s) => s.contains(WidgetState.focused) ? BorderSide(color: c.onSurface, width: 3) : BorderSide.none),
+        ),
+        child: Text(label),
+      ),
+    );
+  }
 }

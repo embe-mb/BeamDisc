@@ -18,8 +18,9 @@
 //!
 //!   GET  /api/v1/libraries                libraries, with disc counts (and
 //!                                         folders, for admins)
-//!   POST /api/v1/libraries                (admin) name, path: add a library
-//!   PUT  /api/v1/libraries/{id}           (admin) name and/or path
+//!   POST /api/v1/libraries                (admin) name, path, kind (movies
+//!                                         or tv): add a library
+//!   PUT  /api/v1/libraries/{id}           (admin) any of name, path, kind
 //!   DELETE /api/v1/libraries/{id}         (admin) stop showing a library
 //!   GET  /api/v1/browse[?path=P]          (admin) the folders in P (drives
 //!                                         or / without P), to pick a library
@@ -45,9 +46,23 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// "1:02:03" or "2:03".
+fn clock(s: u32) -> String {
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
 
 use crate::accounts::{Accounts, AuthError, User};
+use crate::events::{EventLog, Level, PlayStats};
 use crate::http::{RangeSource, Request, Response};
 use crate::json::{opt_string, string};
 use crate::library::{Disc, Library, Source};
@@ -62,11 +77,50 @@ pub struct Api {
     pub server_name: String,
     pub meta: MetaStore,
     vimages: Mutex<HashMap<String, (Arc<VirtualImage>, Instant)>>,
+    /// Who is playing what, as the players report it: (user id, disc id).
+    playing: Mutex<HashMap<(String, String), Playing>>,
+    /// What happened, for the Dashboard (events.rs).
+    pub events: Arc<EventLog>,
+    pub plays: PlayStats,
+    /// Unix seconds when the server started.
+    started: i64,
+    /// Events each user's apps have sent this minute: (minute, count).
+    reports: Mutex<HashMap<String, (i64, u32)>>,
 }
 
+/// Events one user's apps may send a minute.
+const REPORTS_PER_MINUTE: u32 = 30;
+
+/// A player's last report of where it is in a disc.
+struct Playing {
+    user: String,
+    since: i64,
+    pos: u32,
+    dur: u32,
+    paused: bool,
+    seen: Instant,
+}
+
+/// A player that hasn't reported for this long has stopped.
+const PLAYING_TIMEOUT: Duration = Duration::from_secs(45);
+/// At most this many players at once are tracked.
+const PLAYING_MAX: usize = 64;
+
 impl Api {
-    pub fn new(lib: Arc<Library>, accounts: Accounts, server_name: String, meta: MetaStore) -> Arc<Api> {
-        Arc::new(Api { lib, accounts, server_name, meta, vimages: Mutex::new(HashMap::new()) })
+    pub fn new(lib: Arc<Library>, accounts: Accounts, server_name: String, meta: MetaStore,
+               events: Arc<EventLog>, plays: PlayStats) -> Arc<Api> {
+        Arc::new(Api {
+            lib,
+            accounts,
+            server_name,
+            meta,
+            vimages: Mutex::new(HashMap::new()),
+            playing: Mutex::new(HashMap::new()),
+            events,
+            plays,
+            started: unix_now(),
+            reports: Mutex::new(HashMap::new()),
+        })
     }
 
     pub fn handle(self: &Arc<Self>, req: &Request) -> Response {
@@ -121,7 +175,15 @@ impl Api {
             (["", "api", "v1", "discs", id, "resume"], false, "PUT") => self.resume(id, req, &user, true),
             (["", "api", "v1", "discs", id, "resume"], false, "DELETE") => self.resume(id, req, &user, false),
             (["", "api", "v1", "scan"], true, _) => self.scan_status(),
+            (["", "api", "v1", "activity"], true, _) => self.activity(&user),
+            (["", "api", "v1", "discs", id, "playing"], false, "PUT") => self.playing(id, req, &user, true),
+            (["", "api", "v1", "discs", id, "playing"], false, "DELETE") => self.playing(id, req, &user, false),
             (["", "api", "v1", "scan"], false, "POST") => admin(&|| self.scan_start(req)),
+            (["", "api", "v1", "events"], false, "POST") => self.report(req, &user),
+            (["", "api", "v1", "dashboard"], true, _) => admin(&|| self.dashboard()),
+            (["", "api", "v1", "logs"], true, _) => admin(&|| self.logs(req)),
+            (["", "api", "v1", "server", "restart"], false, "POST") => admin(&|| self.stop_server(&user, true)),
+            (["", "api", "v1", "server", "shutdown"], false, "POST") => admin(&|| self.stop_server(&user, false)),
             _ => Response::error(405, "method not allowed"),
         }
     }
@@ -148,7 +210,17 @@ impl Api {
     fn login(&self, req: &Request) -> Response {
         let Some(f) = form_pairs(&req.body) else { return Response::error(400, "bad form") };
         let get = |k: &str| f.get(k).map(String::as_str).unwrap_or("");
-        signed_in(self.accounts.login(req.peer, get("name"), get("password")))
+        let r = self.accounts.login(req.peer, get("name"), get("password"));
+        let name = crate::events::clean(get("name"), 60);
+        match &r {
+            Ok((_, u)) => self.events.log(Level::Info, "account", &format!("{} signed in from {}", u.name, req.peer), Some(&u.name), None),
+            Err(AuthError::BadLogin) => self.events.log(Level::Warning, "account",
+                &format!("Wrong name or password for \"{name}\" from {}", req.peer), None, None),
+            Err(AuthError::Wait(s)) => self.events.log(Level::Warning, "account",
+                &format!("Sign-ins for \"{name}\" from {} paused for {s} s after repeated wrong passwords", req.peer), None, None),
+            Err(_) => {}
+        }
+        signed_in(r)
     }
 
     fn own_password(&self, req: &Request, user: &User, token: &str) -> Response {
@@ -208,7 +280,7 @@ impl Api {
         let items: Vec<String> = cat.roots.iter().enumerate().map(|(i, r)| {
             let n = cat.discs.iter().filter(|d| d.library == i).count();
             let path = if user.admin { format!(",\"path\":{}", string(&r.path.to_string_lossy())) } else { String::new() };
-            format!("{{\"id\":{i},\"name\":{}{path},\"discs\":{n}}}", string(&r.name))
+            format!("{{\"id\":{i},\"name\":{}{path},\"kind\":{},\"discs\":{n}}}", string(&r.name), string(r.kind.name()))
         }).collect();
         let s = self.lib.status();
         Response::json(200, format!("{{\"libraries\":[{}],\"scanning\":{}}}", items.join(","), s.scanning || s.probing > 0))
@@ -220,6 +292,10 @@ impl Api {
         let name = match crate::library::check_library_name(get("name")) {
             Ok(n) => n,
             Err(e) => return Response::error(400, &e),
+        };
+        // Asked every time: it decides how the folder's layout is read.
+        let Some(kind) = crate::sets::LibraryKind::parse(get("kind")) else {
+            return Response::error(400, "say whether the library holds movies or TV shows");
         };
         let mut roots = (*self.lib.roots()).clone();
         if roots.len() >= 64 {
@@ -235,7 +311,7 @@ impl Api {
         if let Err(e) = crate::library::check_library_folder(&path, &roots) {
             return Response::error(400, &e);
         }
-        roots.push(crate::library::LibraryRoot { name, path });
+        roots.push(crate::library::LibraryRoot { name, path, kind });
         self.set_roots(roots)
     }
 
@@ -265,6 +341,12 @@ impl Api {
                 return Response::error(400, &e);
             }
             roots[i].path = path;
+        }
+        if let Some(k) = f.get("kind") {
+            let Some(kind) = crate::sets::LibraryKind::parse(k) else {
+                return Response::error(400, "kind is movies or tv");
+            };
+            roots[i].kind = kind;
         }
         self.set_roots(roots)
     }
@@ -331,7 +413,7 @@ impl Api {
             self.vimages.lock().unwrap().get(&d.id).map(|(v, _)| v.size())
         });
         format!(
-            "{{\"id\":{},\"title\":{},\"library\":{},\"path\":{},\"source\":{},\"kind\":{},\"size\":{},\"added\":{},\"encrypted\":{},\"image\":{},\"meta\":{}}}",
+            "{{\"id\":{},\"title\":{},\"library\":{},\"path\":{},\"source\":{},\"kind\":{},\"size\":{},\"added\":{},\"encrypted\":{},\"image\":{},\"set\":{},\"meta\":{}}}",
             string(&d.id), string(&d.title), d.library, string(&d.rel_path),
             string(match d.source { Source::Iso => "iso", Source::Folder => "folder" }),
             opt_string(d.kind.map(kind_name)),
@@ -339,6 +421,7 @@ impl Api {
             d.added,
             d.encrypted,
             string(&format!("/api/v1/discs/{}/image.iso", d.id)),
+            set_json(d.set.as_ref()),
             self.meta.get(&d.id).for_user(watched_at, resume).summary_json())
     }
 
@@ -362,8 +445,27 @@ impl Api {
             Ok(f) => f,
             Err(e) => return Response::error(400, &e.to_string()),
         };
+        let title = self.lib.catalog().get(id).map(|d| d.title.clone()).unwrap_or_default();
+        let was = self.meta.get(id);
         match self.meta.set_fields(id, fields) {
-            Ok(_) => Response::json(200, self.user_meta(id, user)),
+            Ok(m) => {
+                let film = |m: &crate::meta::Meta| match (m.get("title"), m.get("year")) {
+                    (Some(t), Some(y)) => format!("{t} ({y})"),
+                    (Some(t), None) => t.to_string(),
+                    _ => String::new(),
+                };
+                if m.get("tried").is_some() && m.get("source").is_none() {
+                    if was.get("tried").is_none() {
+                        self.events.log(Level::Warning, "lookup",
+                            &format!("No film information found for \"{title}\": use Identify on its page"), Some(&user.name), Some(id));
+                    }
+                } else if m.get("edited") == Some("1") {
+                    self.events.log(Level::Info, "lookup", &format!("Film information for \"{title}\" edited"), Some(&user.name), Some(id));
+                } else if film(&m) != film(&was) && !film(&m).is_empty() {
+                    self.events.log(Level::Success, "lookup", &format!("\"{title}\" matched to {}", film(&m)), Some(&user.name), Some(id));
+                }
+                Response::json(200, self.user_meta(id, user))
+            }
             Err(_) => Response::error(500, "the metadata couldn't be saved"),
         }
     }
@@ -477,9 +579,268 @@ impl Api {
         Response::json(200, format!("{{\"scanning\":{},\"probing\":{},\"last\":{last}}}", s.scanning, s.probing))
     }
 
+    /// A player reports where it is (every few seconds), or that it stopped.
+    fn playing(&self, id: &str, req: &Request, user: &User, on: bool) -> Response {
+        if self.lib.catalog().get(id).is_none() {
+            return Response::error(404, "no such disc");
+        }
+        let key = (user.id.clone(), id.to_string());
+        let title = self.lib.catalog().get(id).map(|d| d.title.clone()).unwrap_or_default();
+        let mut p = self.playing.lock().unwrap();
+        p.retain(|_, v| v.seen.elapsed() < PLAYING_TIMEOUT);
+        if !on {
+            if let Some(v) = p.remove(&key) {
+                drop(p);
+                self.plays.save();
+                self.events.log(Level::Info, "playback",
+                    &format!("{} stopped \"{title}\" at {}", user.name, clock(v.pos)), Some(&user.name), Some(id));
+            }
+            return Response::json(200, "{}".into());
+        }
+        let num = |k| query_param(&req.query, k).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let (pos, dur) = (num("pos").min(1_000_000), num("dur").min(1_000_000));
+        let paused = query_param(&req.query, "paused").as_deref() == Some("1");
+        if !p.contains_key(&key) && p.len() >= PLAYING_MAX {
+            return Response::error(429, "too many players");
+        }
+        let since = match p.get(&key) {
+            Some(v) => {
+                // Time watched since the last report (players report every
+                // 10 s; a longer gap counts for at most 30 s).
+                if !v.paused {
+                    self.plays.watched(id, &user.name, v.seen.elapsed().as_secs().min(30));
+                }
+                v.since
+            }
+            None => {
+                self.plays.started(id, &user.name);
+                self.events.log(Level::Info, "playback", &format!("{} started \"{title}\"", user.name), Some(&user.name), Some(id));
+                unix_now()
+            }
+        };
+        p.insert(key, Playing { user: user.name.clone(), since, pos, dur, paused, seen: Instant::now() });
+        Response::json(200, "{}".into())
+    }
+
+    // ---- dashboard -------------------------------------------------------------
+
+    /// An event from an app: a playback error, a crash. POST form: level
+    /// (info, success, warning, error), category (playback, lookup, app),
+    /// message, and optionally disc.
+    fn report(&self, req: &Request, user: &User) -> Response {
+        let Some(f) = form_pairs(&req.body) else { return Response::error(400, "bad form") };
+        if let Some(k) = f.keys().find(|k| !matches!(k.as_str(), "level" | "category" | "message" | "disc")) {
+            return Response::error(400, &format!("unknown field {k}"));
+        }
+        let Some(level) = f.get("level").and_then(|l| Level::parse(l)) else {
+            return Response::error(400, "level must be info, success, warning or error");
+        };
+        let category = f.get("category").map(String::as_str).unwrap_or("app");
+        if !matches!(category, "playback" | "lookup" | "app") {
+            return Response::error(400, "category must be playback, lookup or app");
+        }
+        let message = crate::events::clean(f.get("message").map(String::as_str).unwrap_or(""), 400);
+        if message.is_empty() {
+            return Response::error(400, "message is empty");
+        }
+        let disc = f.get("disc").filter(|d| self.lib.catalog().get(d).is_some());
+        {
+            let minute = unix_now() / 60;
+            let mut r = self.reports.lock().unwrap();
+            if r.len() > 1000 {
+                r.retain(|_, (m, _)| *m == minute);
+            }
+            let e = r.entry(user.id.clone()).or_insert((minute, 0));
+            if e.0 != minute {
+                *e = (minute, 0);
+            }
+            if e.1 >= REPORTS_PER_MINUTE {
+                return Response::error(429, "too many events: try again in a minute");
+            }
+            e.1 += 1;
+        }
+        self.events.log(level, category, &message, Some(&user.name), disc.map(String::as_str));
+        Response::json(201, "{}".into())
+    }
+
+    /// The server's figures for the Dashboard.
+    fn dashboard(&self) -> Response {
+        let cat = self.lib.catalog();
+        let status = self.lib.status();
+        let now = unix_now();
+        let num = |v: usize| v.to_string();
+
+        // The library.
+        let mut dvd = 0;
+        let mut bluray = 0;
+        let mut other = 0;
+        let mut size = 0u64;
+        let mut films = std::collections::HashSet::new();
+        let mut shows = std::collections::HashSet::new();
+        let mut matched = 0;
+        let mut edited = 0;
+        let mut unmatched = 0;
+        let mut waiting = 0;
+        for d in &cat.discs {
+            match d.kind {
+                Some(DiscKind::DvdVideo) | Some(DiscKind::DvdAudio) => dvd += 1,
+                Some(DiscKind::Bluray) => bluray += 1,
+                None => other += 1,
+            }
+            size += d.size.unwrap_or(0);
+            match &d.set {
+                Some(s) if s.tv => {
+                    shows.insert(s.key.clone());
+                }
+                Some(s) => {
+                    films.insert(s.key.clone());
+                }
+                None => {
+                    films.insert(d.id.clone());
+                }
+            }
+            let m = self.meta.get(&d.id);
+            if m.get("edited") == Some("1") {
+                edited += 1;
+            } else if m.get("source").is_some() {
+                matched += 1;
+            } else if m.get("tried").is_some() {
+                unmatched += 1;
+            } else {
+                waiting += 1;
+            }
+        }
+        let encrypted = cat.discs.iter().filter(|d| d.encrypted).count();
+        let libraries: Vec<String> = cat.roots.iter().enumerate().map(|(i, r)| {
+            let n = cat.discs.iter().filter(|d| d.library == i).count();
+            format!("{{\"name\":{},\"discs\":{n},\"found\":{}}}", string(&r.name), r.path.is_dir())
+        }).collect();
+        let recent: Vec<String> = {
+            let mut v: Vec<&Disc> = cat.discs.iter().collect();
+            v.sort_by(|a, b| b.added.cmp(&a.added));
+            v.iter().take(8).map(|d| format!("{{\"id\":{},\"title\":{},\"added\":{}}}", string(&d.id), string(&d.title), d.added)).collect()
+        };
+
+        // Playing.
+        let title_of = |id: &str| cat.get(id).map(|d| d.title.clone());
+        let tally = |t: crate::events::Tally| format!("\"plays\":{},\"seconds\":{}", t.plays, t.seconds);
+        let mut top: Vec<(String, crate::events::Tally)> = self.plays.discs().into_iter().filter(|(id, _)| cat.get(id).is_some()).collect();
+        top.sort_by(|a, b| b.1.plays.cmp(&a.1.plays).then(b.1.seconds.cmp(&a.1.seconds)));
+        let top: Vec<String> = top.iter().take(10).map(|(id, t)| {
+            format!("{{\"id\":{},\"title\":{},{}}}", string(id), string(&title_of(id).unwrap_or_default()), tally(*t))
+        }).collect();
+        let mut users: Vec<(String, crate::events::Tally)> = self.plays.users();
+        users.sort_by(|a, b| b.1.seconds.cmp(&a.1.seconds));
+        let users: Vec<String> = users.iter().map(|(u, t)| format!("{{\"name\":{},{}}}", string(u), tally(*t))).collect();
+        let days: Vec<String> = (0..30).rev().map(|i| {
+            let day = crate::events::day_of(now - i * 86400);
+            let t = self.plays.day(&day);
+            format!("{{\"day\":{},{}}}", string(&day), tally(t))
+        }).collect();
+        let now_playing = {
+            let mut p = self.playing.lock().unwrap();
+            p.retain(|_, v| v.seen.elapsed() < PLAYING_TIMEOUT);
+            p.len()
+        };
+        let (errors, warnings) = self.events.today_counts();
+        let accounts = self.accounts.users();
+        let last = status.last.as_ref().map(|s| format!(
+            "{{\"full\":{},\"ms\":{},\"folders\":{},\"discs\":{}}}",
+            s.full, s.duration.as_millis(), s.dirs_read + s.dirs_cached, s.discs)).unwrap_or_else(|| "null".into());
+
+        Response::json(200, format!(
+            concat!("{{\"server\":{{\"name\":{},\"version\":{},\"os\":{},\"started\":{},\"now\":{},\"keep_days\":{}}},",
+                    "\"today\":{{\"errors\":{},\"warnings\":{}}},",
+                    "\"library\":{{\"discs\":{},\"dvd\":{},\"bluray\":{},\"other\":{},\"films\":{},\"shows\":{},\"encrypted\":{},",
+                    "\"bytes\":{},\"libraries\":[{}],\"recent\":[{}],\"scanning\":{},\"last_scan\":{}}},",
+                    "\"info\":{{\"matched\":{},\"edited\":{},\"unmatched\":{},\"waiting\":{}}},",
+                    "\"users\":{{\"count\":{},\"admins\":{}}},",
+                    "\"plays\":{{{},\"playing\":{},\"top\":[{}],\"users\":[{}],\"days\":[{}]}}}}"),
+            string(&self.server_name), string(env!("CARGO_PKG_VERSION")), string(std::env::consts::OS), self.started, now,
+            crate::events::KEEP_DAYS,
+            errors, warnings,
+            num(cat.discs.len()), dvd, bluray, other, films.len(), shows.len(), encrypted,
+            size, libraries.join(","), recent.join(","), status.scanning || status.probing > 0, last,
+            matched, edited, unmatched, waiting,
+            accounts.len(), accounts.iter().filter(|u| u.admin).count(),
+            tally(self.plays.total()), now_playing, top.join(","), users.join(","), days.join(",")))
+    }
+
+    /// A day's log (?day=YYYY-MM-DD, today if left out), newest first, and
+    /// the days there are logs for.
+    fn logs(&self, req: &Request) -> Response {
+        let today = crate::events::day_of(unix_now());
+        let day = query_param(&req.query, "day").unwrap_or(&today);
+        if !crate::events::is_day(day) {
+            return Response::error(400, "day must be YYYY-MM-DD");
+        }
+        let mut ev = self.events.day(day);
+        ev.reverse();
+        let items: Vec<String> = ev.iter().map(|e| e.to_json()).collect();
+        let days: Vec<String> = self.events.days().iter().map(|d| string(d)).collect();
+        Response::json(200, format!("{{\"day\":{},\"events\":[{}],\"days\":[{}]}}", string(day), items.join(","), days.join(",")))
+    }
+
+    /// Restart the server (the same program, with the same options) or shut
+    /// it down, just after answering.
+    fn stop_server(&self, user: &User, restart: bool) -> Response {
+        self.events.log(Level::Info, "server",
+            &format!("{} {} the server", user.name, if restart { "restarted" } else { "shut down" }), Some(&user.name), None);
+        self.plays.save();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            if restart {
+                let started = std::env::current_exe().and_then(|exe| {
+                    std::process::Command::new(exe)
+                        .args(std::env::args_os().skip(1))
+                        .env("BEAMDISC_RESTARTED", "1")
+                        .spawn()
+                });
+                if let Err(e) = started {
+                    eprintln!("beamdisc: couldn't restart: {e}");
+                    return;
+                }
+            }
+            println!("beamdisc: {}", if restart { "restarting" } else { "shut down from the Dashboard" });
+            std::process::exit(0);
+        });
+        Response::json(202, format!("{{\"restarting\":{restart}}}"))
+    }
+
+    /// What the server is doing: scanning, reading discs, and who is playing
+    /// what (everyone's for an admin, a user's own otherwise). `version`
+    /// changes whenever the list of discs does.
+    fn activity(&self, user: &User) -> Response {
+        let s = self.lib.status();
+        let cat = self.lib.catalog();
+        let mut p = self.playing.lock().unwrap();
+        p.retain(|_, v| v.seen.elapsed() < PLAYING_TIMEOUT);
+        let mut rows: Vec<_> = p
+            .iter()
+            .filter(|((uid, _), _)| user.admin || *uid == user.id)
+            .filter_map(|((_, did), v)| cat.get(did).map(|d| (d, v)))
+            .collect();
+        rows.sort_by_key(|(_, v)| v.since);
+        let playing: Vec<String> = rows
+            .iter()
+            .map(|(d, v)| {
+                format!(
+                    "{{\"user\":{},\"disc\":{},\"title\":{},\"since\":{},\"pos\":{},\"dur\":{},\"paused\":{}}}",
+                    string(&v.user), string(&d.id), string(&d.title), v.since, v.pos, v.dur, v.paused)
+            })
+            .collect();
+        Response::json(200, format!(
+            "{{\"version\":{},\"scanning\":{},\"probing\":{},\"structures\":{},\"discs\":{},\"playing\":[{}]}}",
+            s.version, s.scanning, s.probing, s.structures_left, cat.discs.len(), playing.join(",")))
+    }
+
     fn scan_start(&self, req: &Request) -> Response {
         let full = req.query_flag("full");
         if self.lib.start_scan(full) {
+            // Disc folders are read again as they are now, not as cached.
+            if full {
+                self.vimages.lock().unwrap().clear();
+            }
             Response::json(202, format!("{{\"started\":true,\"full\":{full}}}"))
         } else {
             Response::error(409, "a scan is already running")
@@ -576,14 +937,25 @@ fn auth_error(e: AuthError) -> Response {
 }
 
 fn known_path(parts: &[&str]) -> bool {
-    matches!(parts, ["", "api", "v1", "info" | "libraries" | "discs" | "scan" | "users" | "browse"]
+    matches!(parts, ["", "api", "v1", "info" | "libraries" | "discs" | "scan" | "activity" | "users" | "browse"
+                                     | "events" | "dashboard" | "logs"]
+                  | ["", "api", "v1", "server", "restart" | "shutdown"]
                   | ["", "api", "v1", "libraries", _]
                   | ["", "api", "v1", "auth", "profiles" | "setup" | "login" | "me" | "logout" | "password"]
                   | ["", "api", "v1", "users", _]
                   | ["", "api", "v1", "discs", _]
-                  | ["", "api", "v1", "discs", _, "image.iso" | "structure" | "meta" | "watched" | "resume"])
+                  | ["", "api", "v1", "discs", _, "image.iso" | "structure" | "meta" | "watched" | "resume" | "playing"])
 }
 
+
+/// The title a disc belongs to and its place in it (sets.rs), or null.
+fn set_json(s: Option<&crate::sets::SetInfo>) -> String {
+    let Some(s) = s else { return "null".into() };
+    let num = |n: Option<u16>| n.map(|n| n.to_string()).unwrap_or_else(|| "null".into());
+    format!("{{\"key\":{},\"name\":{},\"tv\":{},\"season\":{},\"disc\":{},\"label\":{},\"next\":{}}}",
+            string(&s.key), string(&s.name), s.tv, num(s.season), num(s.disc), string(&s.label),
+            opt_string(s.next.as_deref()))
+}
 pub fn kind_name(k: DiscKind) -> &'static str {
     match k {
         DiscKind::DvdVideo => "dvd-video",

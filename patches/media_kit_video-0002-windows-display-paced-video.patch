@@ -1,0 +1,275 @@
+From: BeamDisc <noreply@beamdisc>
+Subject: [PATCH] windows: pace video to the window's monitor, don't stall Flutter's raster thread
+
+Two causes of uneven motion in the Windows video output:
+
+- It rendered with mpv's default block-for-target-time, sleeping until
+  each frame's display time while holding the surface lock that Flutter's
+  raster thread also takes to copy the picture (Read). The raster thread
+  then missed vsyncs. Render without blocking.
+
+- mpv was never told when the screen refreshes, so frames timed to the
+  audio clock landed on uneven refreshes. Flutter's own composites can't
+  tell it either: on Windows they follow the fastest monitor (a window on
+  a 75 Hz screen next to a 165 Hz one is composited 165 times a second).
+  A VBlankClock thread waits on the vblank of the monitor the window is
+  on (IDXGIOutput::WaitForVBlank, following the window between monitors)
+  and reports each one with mpv_render_context_report_swap, and sets
+  display-fps-override to each monitor's exact rate when the window
+  lands on it, so
+  video-sync=display-resample paces frames to the screen actually used.
+
+---
+diff --git a/windows/CMakeLists.txt b/windows/CMakeLists.txt
+index bd33504..df3cd9e 100644
+--- a/windows/CMakeLists.txt
++++ b/windows/CMakeLists.txt
+@@ -34,6 +34,7 @@ if(MEDIA_KIT_LIBS_AVAILABLE)
+     "video_output_manager.cc"
+     "video_output.cc"
+     "utils.cc"
++    "vblank_clock.cc"
+     ${PLUGIN_SOURCES}
+   )
+ 
+@@ -62,6 +63,7 @@ if(MEDIA_KIT_LIBS_AVAILABLE)
+     "${LIBMPV_SRC}/libmpv.dll.a"
+     "${ANGLE_SRC}/lib/libEGL.dll.lib"
+     "${ANGLE_SRC}/lib/libGLESv2.dll.lib"
++    dxgi.lib
+   )
+ else()
+   message(NOTICE "media_kit: WARNING: package:media_kit_libs_*** not found.")
+diff --git a/windows/vblank_clock.cc b/windows/vblank_clock.cc
+new file mode 100644
+index 0000000..734c4a5
+--- /dev/null
++++ b/windows/vblank_clock.cc
+@@ -0,0 +1,98 @@
++#include "vblank_clock.h"
++
++#include <chrono>
++#include <string>
++#include <vector>
++
++using Microsoft::WRL::ComPtr;
++
++VBlankClock::VBlankClock(HWND window, std::function<void()> on_vblank, std::function<void(double)> on_rate)
++    : window_(window), on_vblank_(std::move(on_vblank)), on_rate_(std::move(on_rate)) {
++  thread_ = std::thread(&VBlankClock::Run, this);
++}
++
++VBlankClock::~VBlankClock() {
++  stop_ = true;
++  if (thread_.joinable()) {
++    thread_.join();
++  }
++}
++
++ComPtr<IDXGIOutput> VBlankClock::OutputFor(HMONITOR monitor) {
++  ComPtr<IDXGIFactory1> factory;
++  if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
++    return nullptr;
++  }
++  ComPtr<IDXGIAdapter1> adapter;
++  for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
++    ComPtr<IDXGIOutput> output;
++    for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
++      DXGI_OUTPUT_DESC desc;
++      if (SUCCEEDED(output->GetDesc(&desc)) && desc.Monitor == monitor) {
++        return output;
++      }
++    }
++  }
++  return nullptr;
++}
++
++double VBlankClock::RefreshRate(IDXGIOutput* output) {
++  DXGI_OUTPUT_DESC desc;
++  if (output == nullptr || FAILED(output->GetDesc(&desc))) return 0;
++  UINT32 npaths = 0, nmodes = 0;
++  if (::GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &npaths, &nmodes) != ERROR_SUCCESS) return 0;
++  std::vector<DISPLAYCONFIG_PATH_INFO> paths(npaths);
++  std::vector<DISPLAYCONFIG_MODE_INFO> modes(nmodes);
++  if (::QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &npaths, paths.data(), &nmodes, modes.data(), nullptr) !=
++      ERROR_SUCCESS) {
++    return 0;
++  }
++  for (UINT32 i = 0; i < npaths; ++i) {
++    DISPLAYCONFIG_SOURCE_DEVICE_NAME src = {};
++    src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
++    src.header.size = sizeof(src);
++    src.header.adapterId = paths[i].sourceInfo.adapterId;
++    src.header.id = paths[i].sourceInfo.id;
++    if (::DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS ||
++        std::wstring(src.viewGdiDeviceName) != desc.DeviceName) {
++      continue;
++    }
++    const DISPLAYCONFIG_RATIONAL& r = paths[i].targetInfo.refreshRate;
++    return r.Denominator ? static_cast<double>(r.Numerator) / r.Denominator : 0;
++  }
++  return 0;
++}
++
++void VBlankClock::Run() {
++  // Timing matters more than throughput here: a late wake-up is a late
++  // swap report.
++  ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
++  HMONITOR monitor = nullptr;
++  ComPtr<IDXGIOutput> output;
++  auto checked = std::chrono::steady_clock::time_point();
++  while (!stop_) {
++    // Follow the window to another monitor (checked twice a second).
++    const auto now = std::chrono::steady_clock::now();
++    if (now - checked > std::chrono::milliseconds(500)) {
++      checked = now;
++      const HMONITOR m = ::MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
++      if (m != monitor || output == nullptr) {
++        monitor = m;
++        output = OutputFor(m);
++        // The rate mpv paces frames for must be this monitor's too.
++        const double hz = RefreshRate(output.Get());
++        if (hz > 1 && !stop_) on_rate_(hz);
++      }
++    }
++    if (output == nullptr || FAILED(output->WaitForVBlank())) {
++      // No output (a remote session, a display change under way): no
++      // reports, so mpv falls back to its own timing for a moment.
++      output = nullptr;
++      ::Sleep(100);
++      continue;
++    }
++    if (!stop_) {
++      on_vblank_();
++    }
++  }
++}
+diff --git a/windows/vblank_clock.h b/windows/vblank_clock.h
+new file mode 100644
+index 0000000..6dc2a83
+--- /dev/null
++++ b/windows/vblank_clock.h
+@@ -0,0 +1,49 @@
++// The vertical blanks of the monitor a window is on, reported to mpv.
++//
++// Flutter puts the video texture on screen when it composites, and on
++// Windows it composites in step with the fastest monitor (DWM's clock), not
++// with the one the window is on: a window on a 75 Hz screen next to a
++// 165 Hz one is composited 165 times a second. Swaps reported from there
++// gave mpv the wrong display timing. This waits on the window's own
++// monitor's vblank (DXGI) on a thread of its own and reports each one, so
++// display-sync paces frames to the screen the picture is actually shown on.
++
++#ifndef VBLANK_CLOCK_H_
++#define VBLANK_CLOCK_H_
++
++#include <Windows.h>
++#include <dxgi.h>
++#include <wrl/client.h>
++
++#include <atomic>
++#include <functional>
++#include <thread>
++
++class VBlankClock {
++ public:
++  // Calls |on_vblank| once per vertical blank of |window|'s monitor until
++  // destroyed. The window may move to another monitor at any time:
++  // |on_rate| gets the exact refresh rate (Hz) of each monitor it lands on.
++  VBlankClock(HWND window, std::function<void()> on_vblank, std::function<void(double)> on_rate);
++
++  // The exact refresh rate of the display |output| shows (74.973, 165.0),
++  // or 0 if Windows doesn't say.
++  static double RefreshRate(IDXGIOutput* output);
++  ~VBlankClock();
++
++  VBlankClock(const VBlankClock&) = delete;
++  VBlankClock& operator=(const VBlankClock&) = delete;
++
++ private:
++  void Run();
++  // The DXGI output showing |monitor|, or null.
++  Microsoft::WRL::ComPtr<IDXGIOutput> OutputFor(HMONITOR monitor);
++
++  HWND window_;
++  std::function<void()> on_vblank_;
++  std::function<void(double)> on_rate_;
++  std::atomic<bool> stop_{false};
++  std::thread thread_;
++};
++
++#endif  // VBLANK_CLOCK_H_
+diff --git a/windows/video_output.cc b/windows/video_output.cc
+index 1153ce0..2037a9c 100644
+--- a/windows/video_output.cc
++++ b/windows/video_output.cc
+@@ -9,6 +9,7 @@
+ #include "video_output.h"
+ 
+ #include <algorithm>
++#include <string>
+ 
+ // Limit the frame size to 1080p in software rendering.
+ // This is for performance reasons & to avoid allocating too much memory.
+@@ -69,6 +70,15 @@ VideoOutput::VideoOutput(int64_t handle,
+                 that->NotifyRender();
+               },
+               reinterpret_cast<void*>(this));
++          // Tell mpv when the screen showing the window refreshes, so
++          // display-sync paces frames to it (see vblank_clock.h).
++          vblank_clock_ = std::make_unique<VBlankClock>(
++              ::GetAncestor(registrar_->GetView()->GetNativeWindow(), GA_ROOT),
++              [ctx = render_context_]() { mpv_render_context_report_swap(ctx); },
++              [handle = handle_](double hz) {
++                const auto value = std::to_string(hz);
++                mpv_set_property_string(handle, "display-fps-override", value.c_str());
++              });
+           // Set flag to true, indicating that H/W rendering is supported.
+           is_hardware_acceleration_enabled = true;
+           std::cout << "media_kit: VideoOutput: Using H/W rendering."
+@@ -109,6 +119,8 @@ VideoOutput::VideoOutput(int64_t handle,
+ 
+ VideoOutput::~VideoOutput() {
+   destroyed_ = true;
++  // Stop reporting vblanks before the render context goes.
++  vblank_clock_.reset();
+   auto promise = std::promise<void>();
+   if (texture_id_) {
+     registrar_->texture_registrar()->UnregisterTexture(
+@@ -166,8 +178,15 @@ void VideoOutput::Render() {
+             surface_manager_->height(),
+             0,
+         };
++        // Never sleep until the frame's display time in here: this runs
++        // holding the surface lock, and Flutter's raster thread takes that
++        // same lock to copy the picture out (|Read|), so it would miss its
++        // vsync and the picture would stutter. mpv paces frames itself from
++        // the vblanks |vblank_clock_| reports.
++        int block_for_target_time = 0;
+         mpv_render_param params[]{
+             {MPV_RENDER_PARAM_OPENGL_FBO, &fbo},
++            {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block_for_target_time},
+             {MPV_RENDER_PARAM_INVALID, nullptr},
+         };
+         mpv_render_context_render(render_context_, params);
+diff --git a/windows/video_output.h b/windows/video_output.h
+index eebf30d..b431009 100644
+--- a/windows/video_output.h
++++ b/windows/video_output.h
+@@ -24,6 +24,7 @@
+ 
+ #include "angle_surface_manager.h"
+ #include "thread_pool.h"
++#include "vblank_clock.h"
+ 
+ typedef struct _VideoOutputConfiguration {
+   std::optional<int64_t> width;
+@@ -95,6 +96,8 @@ class VideoOutput {
+ 
+   mpv_handle* handle_ = nullptr;
+   mpv_render_context* render_context_ = nullptr;
++  // Reports the window's monitor's vblanks to mpv (H/W rendering only).
++  std::unique_ptr<VBlankClock> vblank_clock_;
+   int64_t texture_id_ = 0;
+   flutter::PluginRegistrarWindows* registrar_ = nullptr;
+   ThreadPool* thread_pool_ref_ = nullptr;
