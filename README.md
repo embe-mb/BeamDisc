@@ -18,6 +18,11 @@ decrypt copy protection; rip your discs without it.
 > **BeamDisc is still very much in the building stages.** Expect missing
 > features and rough edges. It will be improved upon over time.
 
+<p align="center">
+  <img src="docs/images/library.png" alt="The BeamDisc library" width="820"><br>
+  <sub>The library in the Desktop layout: one case per film, with posters and details from TMDB.</sub>
+</p>
+
 ## How to use
 
 ### 1. Download
@@ -93,6 +98,11 @@ Keep the server window open while you watch. It keeps its data in a
 5. To let others in your home watch, add them under **Settings › Users**.
    They then pick their profile when they connect.
 
+<p align="center">
+  <img src="docs/images/title-page-two-discs.png" alt="A film on two discs" width="820"><br>
+  <sub>A film's page. Its two discs share one case, and each disc has its own Authentic Play and Fast Play.</sub>
+</p>
+
 ### 4. Watch
 
 Pick a film or show to open its page, then, for the disc you want:
@@ -100,6 +110,11 @@ Pick a film or show to open its page, then, for the disc you want:
 - **Authentic Play** starts the disc as a disc player would, with its own
   warnings, trailers and menus.
 - **Fast Play** goes straight to the film.
+
+<p align="center">
+  <img src="docs/images/authentic-play-disc-menu.png" alt="A DVD menu in Authentic Play" width="820"><br>
+  <sub>Authentic Play: the DVD's own menu, working as it would on a disc player.</sub>
+</p>
 
 Use the arrow keys and Enter (or the mouse) on disc menus. **Settings ›
 Navigation** has a picture of the controls for keyboard and mouse, a remote
@@ -136,6 +151,15 @@ and Mobile layouts.
 - **Server:** a single binary with no dependencies. Fast library scans, user
   accounts with salted password hashes, film information from TMDB, and a
   per-disc structure cache (no video is ever copied).
+- **DVD subtitles as the disc authored them:** fades and staged reveals
+  (the CHG_COLCON command), each title's own subtitle colours, and optional
+  recolouring for hard-to-read subtitles. Most players drop these effects;
+  BeamDisc's patched FFmpeg and mpv show them.
+
+<p align="center">
+  <img src="docs/images/dvd-subtitle-fade.gif" alt="A DVD subtitle fading in and out" width="820"><br>
+  <sub>A Japanese DVD subtitle fading in and out as the disc authored it, shown at half speed. Most players show it abruptly, or not at all.</sub>
+</p>
 
 ## How it works
 
