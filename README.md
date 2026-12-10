@@ -14,6 +14,10 @@ BeamDisc plays disc images (`.iso`) and disc folders (`VIDEO_TS`, `BDMV`) of
 discs you own. It is disc-only: it doesn't play loose video files. It does not
 decrypt copy protection; rip your discs without it.
 
+> [!NOTE]
+> **BeamDisc is still very much in the building stages.** Expect missing
+> features and rough edges. It will be improved upon over time.
+
 ## How to use
 
 ### 1. Download
