@@ -16,6 +16,7 @@ import 'dashboard.dart';
 import 'disc_page.dart';
 import 'libraries.dart';
 import 'settings_screen.dart';
+import '../widgets/logo.dart';
 import 'sign_in.dart';
 
 /// The shelf: every film and show on the server, one case each however many
@@ -531,7 +532,7 @@ class _ShelfScreenState extends State<ShelfScreen> {
           Padding(
             padding: const EdgeInsets.fromLTRB(56, 28, 48, 4),
             child: Row(children: [
-              Icon(Icons.album, size: 36, color: t.colorScheme.primary),
+              const BeamDiscLogo(size: 40),
               const SizedBox(width: 14),
               Text('BeamDisc', style: t.textTheme.headlineMedium?.copyWith(fontWeight: FontWeight.w600)),
               const SizedBox(width: 32),
@@ -656,7 +657,7 @@ class _ShelfScreenState extends State<ShelfScreen> {
     return Scaffold(
       appBar: AppBar(
         backgroundColor: Colors.transparent,
-        title: const Row(children: [Icon(Icons.album), SizedBox(width: 10), Text('BeamDisc')]),
+        title: const Row(children: [BeamDiscLogo(size: 28), SizedBox(width: 10), Text('BeamDisc')]),
         actions: [
           SizedBox(
             width: 300,

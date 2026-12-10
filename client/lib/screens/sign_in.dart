@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../api.dart';
 import '../settings.dart';
 import 'connect.dart';
+import '../widgets/logo.dart';
 import 'shelf.dart';
 
 /// The centred column the connect, setup and sign-in screens share.
@@ -27,7 +28,7 @@ class AuthScaffold extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Icon(Icons.album, size: 64, color: t.colorScheme.primary),
+                  const Center(child: BeamDiscLogo(size: 72)),
                   const SizedBox(height: 12),
                   Text(title, textAlign: TextAlign.center, style: t.textTheme.headlineMedium),
                   if (subtitle != null) ...[

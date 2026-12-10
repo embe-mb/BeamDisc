@@ -20,7 +20,12 @@ patches in `patches/`. Each release also carries a source archive.
 | [libudfread](https://code.videolan.org/videolan/libudfread) (inside libbluray) | commit `139a2194` | LGPL-2.1-or-later | none |
 | [libplacebo](https://code.videolan.org/videolan/libplacebo) (Linux build) | 7.387.0 | LGPL-2.1-or-later | none |
 | [SDL](https://libsdl.org) (Linux build, gamepads) | 3.4.22 | Zlib | none |
-| [media_kit_video](https://github.com/media-kit/media-kit) (Flutter plugin, in `client/third_party`) | 2.0.1 | MIT | `patches/media_kit_video-0001-*.patch` (media-kit pull request #1466) |
+| [FreeType](https://freetype.org) (Android build) | 2.13.3 | FTL or GPL-2.0-or-later (used under GPL-2.0-or-later) | none |
+| [FriBidi](https://github.com/fribidi/fribidi) (Android build) | 1.0.16 | LGPL-2.1-or-later | none |
+| [HarfBuzz](https://harfbuzz.github.io) (Android build) | 11.2.1 | MIT | none |
+| [libass](https://github.com/libass/libass) (Android build) | 0.17.4 | ISC | none |
+| [media_kit_video](https://github.com/media-kit/media-kit) (Flutter plugin, in `client/third_party`) | 2.0.1 | MIT | `patches/media_kit_video-0001-*.patch` (media-kit pull request #1466), `patches/media_kit_video-0002-*.patch` |
+| [media_kit_libs_android_video](https://github.com/media-kit/media-kit) (Flutter plugin, in `client/third_party`) | 1.3.8 | MIT | takes BeamDisc's libmpv instead of downloading the stock one |
 
 `patches/libdvdcss-0001-*.patch` is a fix offered upstream. BeamDisc does not
 ship libdvdcss.
@@ -188,3 +193,15 @@ libdvdnav, libdvdread, libbluray, libplacebo, SDL. Taken from Ubuntu 24.04
 (MIT), ICU (Unicode-3.0), libjpeg-turbo (IJG, BSD-3-Clause, Zlib), Little CMS
 (MIT), libunibreak (Zlib), libxml2 (MIT). The Flutter engine (BSD-3-Clause)
 and the media_kit plugins (MIT) are listed in the app.
+
+## Android client: bundled libraries
+
+`libmpv.so` is one library with everything below linked in, built from
+source by `build/android/build.sh`: mpv, FFmpeg (9.1, GPL-3.0-or-later,
+with MediaCodec), libdvdnav, libdvdread, libbluray (without BD-J),
+libudfread, libplacebo, FreeType, FriBidi, HarfBuzz, libass, and LLVM's
+libc++ (Apache-2.0 WITH LLVM-exception) from the Android NDK.
+`libmediakitandroidhelper.so` (media_kit's JNI helper, MIT) is taken
+unchanged from media_kit's libmpv-android-video-build v1.1.7 release. The
+Flutter engine (BSD-3-Clause) and the media_kit plugins (MIT) are listed in
+the app.

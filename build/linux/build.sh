@@ -109,6 +109,8 @@ cp /jars/*.jar "$B/lib/"
 # load; nothing loads it on Linux
 rm -f "$B/lib/libdartjni.so"
 cp /scripts/install.sh "$B/install.sh"
+# The menu icon install.sh gives the desktop entry (build/make_icons.py).
+cp /client/linux/beamdisc.png "$B/beamdisc.png"
 chmod 755 "$B/install.sh"
 ls "$B/lib" | sed 's/^/  /'
 du -sh "$B"

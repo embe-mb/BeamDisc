@@ -1,8 +1,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- The BeamDisc server is reached over the network, by plain http on a home network. -->
+    <uses-permission android:name="android.permission.INTERNET"/>
     <application
-        android:label="beamdisc"
+        android:label="BeamDisc"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:usesCleartextTraffic="true">
         <activity
             android:name=".MainActivity"
             android:exported="true"

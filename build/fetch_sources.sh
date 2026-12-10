@@ -58,4 +58,10 @@ if [ ! -d libsrc/ffmpeg-9.1 ]; then
 fi
 # SDL: gamepads in the Linux client.
 fetch_tarball SDL3-3.4.22 https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz 60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427
+# Subtitle rendering for the Android client's libmpv (the other builds use
+# the system's or MSYS2's).
+fetch_tarball freetype-2.13.3 https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz 0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289
+fetch_tarball fribidi-1.0.16 https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz 1b1cde5b235d40479e91be2f0e88a309e3214c8ab470ec8a2744d82a5a9ea05c
+fetch_tarball harfbuzz-11.2.1 https://github.com/harfbuzz/harfbuzz/releases/download/11.2.1/harfbuzz-11.2.1.tar.xz 093714c8548a285094685f0bdc999e202d666b59eeb3df2ff921ab68b8336a49
+fetch_tarball libass-0.17.4 https://github.com/libass/libass/releases/download/0.17.4/libass-0.17.4.tar.xz 78f1179b838d025e9c26e8fef33f8092f65611444ffa1bfc0cfac6a33511a05a
 echo "sources ready in $DEST"

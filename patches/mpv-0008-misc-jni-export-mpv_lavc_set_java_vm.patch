@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 09:30:00 +0000
+Subject: [PATCH] misc/jni: export mpv_lavc_set_java_vm
+
+An app embedding libmpv on Android, with FFmpeg linked into libmpv, has
+no libavcodec.so on which to call av_jni_set_java_vm. Export a function
+that does it, under the name media_kit looks up.
+---
+ misc/jni.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/misc/jni.c b/misc/jni.c
+index 0244072..6e8fa6d 100644
+--- a/misc/jni.c
++++ b/misc/jni.c
+@@ -23,6 +23,7 @@
+ #include <stdlib.h>
+ 
+ #include "jni.h"
++#include "mpv/client.h"
+ #include "mpv_talloc.h"
+ #include "osdep/threads.h"
+ 
+@@ -381,3 +382,11 @@ int mp_jni_reset_jfields(JNIEnv *env, void *jfields,
+ 
+     return 0;
+ }
++
++// For an embedding app on Android whose libmpv has FFmpeg built in (so
++// there is no libavcodec.so to call): hand FFmpeg, and so mpv, the app's
++// Java VM, which MediaCodec decoding and the Android outputs need.
++MPV_EXPORT int mpv_lavc_set_java_vm(void *vm)
++{
++    return av_jni_set_java_vm(vm, NULL);
++}
+-- 
+2.54.0.windows.1
+

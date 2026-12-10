@@ -11,6 +11,7 @@ build/tmdb_key.txt
 /build/win/work/
 /build/win/host/
 /build/linux/out/
+/build/android/out/
 /server/dist/
 /server/target/
 
@@ -24,3 +25,10 @@ seeds.bin
 /spike/
 /build/linux/jars/
 /build/release/
+
+# Design sources and the originals of the logo and banner (the app and README
+# use the copies in client/assets/brand and docs/images)
+*.psd
+/logo.png
+/android logo.png
+/beamdisc banner for github.png

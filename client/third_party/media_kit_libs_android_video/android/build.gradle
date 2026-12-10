@@ -1,0 +1,76 @@
+import java.io.File
+import java.nio.file.Files
+import java.security.MessageDigest
+
+group 'com.alexmercerind.media_kit_libs_android_video'
+version '1.0'
+
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.13.0'
+    }
+}
+
+rootProject.allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+apply plugin: 'com.android.library'
+
+android {
+    // Conditional for compatibility with AGP <4.2.
+    if (project.android.hasProperty("namespace")) {
+        namespace 'com.alexmercerind.media_kit_libs_android_video'
+    }
+
+    compileSdkVersion 36
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    defaultConfig {
+        minSdkVersion 16
+    }
+
+    dependencies {
+        implementation fileTree(dir: "$buildDir/output", include: "*.jar")
+    }
+}
+
+// BeamDisc: libmpv is BeamDisc's own build (the patched mpv with its disc
+// libraries, build/android/build.sh), not the stock one this package
+// downloads. BEAMDISC_ANDROID_LIBMPV names the folder holding a
+// beamdisc-libmpv-<abi>.jar per ABI (lib/<abi>/libmpv.so and
+// libmediakitandroidhelper.so).
+task copyBeamDiscLibmpv {
+    def outputDir = file("$buildDir/output")
+    doLast {
+        def src = System.getenv("BEAMDISC_ANDROID_LIBMPV")
+        if (src == null || !file(src).isDirectory()) {
+            throw new GradleException("BEAMDISC_ANDROID_LIBMPV must name the folder with BeamDisc's libmpv jars (build/android/build.sh)")
+        }
+        if (outputDir.exists()) {
+            outputDir.deleteDir()
+        }
+        outputDir.mkdirs()
+        copy {
+            from(src) { include "beamdisc-libmpv-*.jar" }
+            into outputDir
+        }
+        if (outputDir.listFiles().length == 0) {
+            throw new GradleException("no beamdisc-libmpv-*.jar in ${src}")
+        }
+    }
+}
+
+preBuild.dependsOn(copyBeamDiscLibmpv)

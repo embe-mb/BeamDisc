@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner-dark.png">
+    <img src="docs/images/banner-light.png" alt="BeamDisc" width="520">
+  </picture>
+</p>
+
 # BeamDisc
 
 Stream your DVD and Blu-ray backups from a home server and play them like the
@@ -15,13 +22,30 @@ From the [latest release](https://github.com/embe-mb/BeamDisc/releases/latest),
 get the **server** for the computer that holds your discs and the **client**
 for each computer you'll watch on:
 
-| | Windows | Linux |
-|---|---|---|
-| Server | `BeamDisc-Server-…-windows-x64.zip` | `BeamDisc-Server-…-linux-x64.tar.gz` |
-| Client | `BeamDisc-Client-…-windows-x64.zip` | `BeamDisc-Client-…-linux-x64.tar.gz` |
+| | Windows | Linux | Android |
+|---|---|---|---|
+| Server | `BeamDisc-Server-…-windows-x64.zip` | `BeamDisc-Server-…-linux-x64.tar.gz` | |
+| Client | `BeamDisc-Client-…-windows-x64.zip` | `BeamDisc-Client-…-linux-x64.tar.gz` | `BeamDisc-Client-…-android-arm64-v8a.apk` |
 
 The Linux client needs Ubuntu 24.04 or newer (or another distribution with
 glibc 2.39 or newer). The Linux server runs on any 64-bit Linux.
+
+> [!WARNING]
+> **The Android client is in early development.** It plays discs, but not
+> everything works properly yet. Expect rough edges, and please report what
+> you find.
+
+**Android:** Android 8.0 or newer. The APK is **not universal**: its name says
+which processor type (ABI) it is built for. `arm64-v8a` covers most phones and
+tablets from the last several years. Some TV devices, such as the Chromecast
+with Google TV and many streaming sticks, run 32-bit Android (`armeabi-v7a`)
+even on 64-bit chips, and can't install it; a build for them will come later.
+To check a device, an app such as *Device Info HW* shows its "supported
+ABIs". Android can't run Blu-ray Java (BD-J) menus, so those Blu-rays play
+without their menus there.
+
+Install the APK by opening it on the device (allow installs from your
+browser or file manager when Android asks).
 
 ### 2. Start the server
 
@@ -122,7 +146,7 @@ security notes).
 | Folder | What |
 |---|---|
 | `server/` | Rust server (no third-party crates) |
-| `client/` | Flutter client (Windows, Linux; Android in progress) |
+| `client/` | Flutter client (Windows, Linux; Android in early development) |
 | `patches/` | Patches to mpv, FFmpeg, libdvdnav and libdvdcss, with notes |
 | `build/` | Scripts to fetch sources and build libmpv and the clients |
 | `tests/mpv/` | Docker-based security and playback tests for the patched mpv |
@@ -159,6 +183,17 @@ pwsh build/win/build_client.ps1
 **Linux client** (Docker; runs on Ubuntu 24.04 or newer):
 ```
 build/linux/build_in_docker.sh
+```
+
+**Android client** (Docker; `ABIS="arm64-v8a"` by default, also `armeabi-v7a`
+and `x86_64`):
+```
+build/android/build_in_docker.sh
+```
+
+**App icons** (after changing the logo in `client/assets/brand`):
+```
+python build/make_icons.py
 ```
 
 **Release packages** (downloads, source archives and checksums):
