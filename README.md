@@ -48,6 +48,8 @@ glibc 2.39 or newer). The Linux server runs on any 64-bit Linux.
 device's supported ABIs. Use `arm64-v8a` for most recent phones and tablets.
 Use `armeabi-v7a` for TV devices that run 32-bit Android, including Chromecast
 with Google TV. An app such as *Device Info HW* shows the supported ABIs.
+The 32-bit build is new: on a Chromecast with Google TV (HD) it signs in and
+opens discs, but playback was choppy in testing.
 Android can't run Blu-ray Java (BD-J) menus, so those Blu-rays play
 without their menus there.
 
