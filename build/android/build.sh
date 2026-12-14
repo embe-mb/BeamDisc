@@ -160,6 +160,14 @@ tar -C /client --exclude=./build --exclude=./.dart_tool --exclude=./android/.gra
 sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=768m -XX:ReservedCodeCacheSize=256m/' /home/builder/app/android/gradle.properties
 printf '%s\n' 'kotlin.compiler.execution.strategy=in-process' 'org.gradle.workers.max=2' >>/home/builder/app/android/gradle.properties
 chown -R builder /home/builder/app
+# Sign every build with the same key, or Android refuses to update the app.
+if [ ! -s /keystore/debug.keystore ]; then
+  "$JAVA_HOME/bin/keytool" -genkeypair -keystore /keystore/debug.keystore -storetype PKCS12 \
+    -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 4096 \
+    -validity 10950 -dname "CN=BeamDisc"
+fi
+install -d -o builder /home/builder/.android
+install -o builder -m 600 /keystore/debug.keystore /home/builder/.android/debug.keystore
 target_platforms=$(IFS=,; echo "${platforms[*]}")
 # Preserve the app's version code across architectures for sideloaded updates.
 su builder -c "export PATH=/opt/flutter/bin:\$PATH ANDROID_HOME=$ANDROID_HOME JAVA_HOME=$JAVA_HOME BEAMDISC_ANDROID_LIBMPV=/out/jars GRADLE_USER_HOME=/work/gradle; \

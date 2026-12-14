@@ -35,3 +35,6 @@ seeds.bin
 
 # Screenshots waiting for review before they go in docs/images
 /screenshots-review/
+
+# The Android signing key: private, and needed for every later release.
+/build/android/keystore/
