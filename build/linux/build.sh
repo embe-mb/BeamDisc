@@ -12,21 +12,31 @@ export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PREFIX/lib/x86_64-linux-gnu/pkgco
 export LD_LIBRARY_PATH="$PREFIX/lib"
 JOBS=$(nproc)
 
+# A finished build is kept only while its source, everything built before it
+# and this script are unchanged: .done holds a checksum of all three.
+CHAIN=$(sha256sum < "$0")
+stamp() { # srcdir
+  CHAIN=$({ echo "$CHAIN"; cd "$1"; find . -name .git -prune -o -type f -print0 | sort -z | xargs -0 sha256sum; } | sha256sum)
+}
+built() { [ "$(cat "$WORK/$1/.done" 2>/dev/null)" = "$CHAIN" ]; } # name
+
 build() { # name, srcdir, meson options...
   local name=$1 src=$2; shift 2
-  [ -f "$WORK/$name/.done" ] && return
+  stamp "$src"
+  built "$name" && return
   echo "=== $name"
   rm -rf "$WORK/$name"
   meson setup "$WORK/$name" "$src" --prefix="$PREFIX" --libdir=lib --buildtype=release --default-library=shared "$@" \
     >"$WORK/$name.setup.log" 2>&1 || { tail -30 "$WORK/$name.setup.log"; exit 1; }
   ninja -C "$WORK/$name" -j"$JOBS" >"$WORK/$name.build.log" 2>&1 || { grep -E "error" -A3 "$WORK/$name.build.log" | head -40; exit 1; }
   ninja -C "$WORK/$name" install >/dev/null
-  touch "$WORK/$name/.done"
+  echo "$CHAIN" >"$WORK/$name/.done"
 }
 
 # FFmpeg 9.1 with the dvdsub patch (patches/ffmpeg-0001-*), already
 # applied in the vendored source. Only what playing discs needs.
-if [ ! -f "$WORK/ffmpeg/.done" ]; then
+stamp /src/libsrc/ffmpeg-9.1
+if ! built ffmpeg; then
   echo "=== ffmpeg"
   rm -rf "$WORK/ffmpeg" && mkdir -p "$WORK/ffmpeg" && cd "$WORK/ffmpeg"
   GIT_DIR=/dev/null /src/libsrc/ffmpeg-9.1/configure --prefix="$PREFIX" --libdir="$PREFIX/lib" \
@@ -35,7 +45,7 @@ if [ ! -f "$WORK/ffmpeg/.done" ]; then
     --enable-vaapi --enable-vdpau --enable-libdrm >configure.out 2>&1 || { tail -20 configure.out; exit 1; }
   make -j"$JOBS" >make.out 2>&1 || { grep -E "error" -A3 make.out | head -40; exit 1; }
   make install >/dev/null
-  touch .done
+  echo "$CHAIN" >.done
 fi
 
 build libbluray /src/libsrc/libbluray -Dbdj_jar=disabled -Dembed_udfread=true \
@@ -53,7 +63,8 @@ grep -E "^ *(dvdnav|libbluray|dvda|gl|egl|x11|wayland|vaapi|pipewire|pulse|alsa)
 
 # SDL 3, for gamepads only: its mapping database gives every known pad the
 # same Xbox-style layout. Everything else in SDL is left out.
-if [ ! -f "$WORK/sdl/.done" ]; then
+stamp /src/libsrc/SDL3-3.4.22
+if ! built sdl; then
   echo "=== sdl"
   rm -rf "$WORK/sdl"
   cmake -S /src/libsrc/SDL3-3.4.22 -B "$WORK/sdl" -G Ninja -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib \
@@ -63,7 +74,7 @@ if [ ! -f "$WORK/sdl/.done" ]; then
     >"$WORK/sdl.setup.log" 2>&1 || { tail -30 "$WORK/sdl.setup.log"; exit 1; }
   ninja -C "$WORK/sdl" -j"$JOBS" >"$WORK/sdl.build.log" 2>&1 || { grep -E "error" -A3 "$WORK/sdl.build.log" | head -40; exit 1; }
   ninja -C "$WORK/sdl" install >/dev/null
-  touch "$WORK/sdl/.done"
+  echo "$CHAIN" >"$WORK/sdl/.done"
 fi
 
 # The Flutter app, from a copy of the project.

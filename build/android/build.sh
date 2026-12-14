@@ -27,6 +27,15 @@ helper_jar() { # abi -> url sha256
   esac
 }
 
+# A finished build is kept only while its source, everything built before it
+# and this script are unchanged: .done holds a checksum of all three.
+CHAIN=$(sha256sum < "$0")
+stamp() { # srcdir
+  CHAIN=$({ echo "$CHAIN"; cd "$1"; find . -name .git -prune -o -type f -print0 | sort -z | xargs -0 sha256sum; } | sha256sum)
+}
+built() { [ "$(cat "$WORK/$1/.done" 2>/dev/null)" = "$CHAIN" ]; } # name
+SCRIPT=$CHAIN
+
 platforms=()
 for ABI in "${abis[@]}"; do
   case $ABI in
@@ -38,6 +47,7 @@ for ABI in "${abis[@]}"; do
   WORK=/work/$ABI
   PREFIX=$WORK/prefix
   mkdir -p "$PREFIX/lib/pkgconfig"
+  CHAIN="$SCRIPT $ABI"
   export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
   unset PKG_CONFIG_PATH
   CC="$TC/bin/$CCT$API-clang"
@@ -69,7 +79,8 @@ EOF
 
   build() { # name, srcdir, meson options... (static libraries)
     local name=$1 src=$2; shift 2
-    [ -f "$WORK/$name/.done" ] && return
+    stamp "$src"
+    built "$name" && return
     echo "=== $ABI: $name"
     rm -rf "$WORK/$name"
     meson setup "$WORK/$name" "$src" --cross-file "$WORK/cross.txt" --prefix="$PREFIX" --libdir=lib \
@@ -77,12 +88,13 @@ EOF
       >"$WORK/$name.setup.log" 2>&1 || { tail -30 "$WORK/$name.setup.log"; exit 1; }
     ninja -C "$WORK/$name" -j"$JOBS" >"$WORK/$name.build.log" 2>&1 || { grep -E "error" -A3 "$WORK/$name.build.log" | head -40; exit 1; }
     ninja -C "$WORK/$name" install >/dev/null
-    touch "$WORK/$name/.done"
+    echo "$CHAIN" >"$WORK/$name/.done"
   }
 
   # FFmpeg 9.1 with the dvdsub patch (already applied in the vendored source).
   # MediaCodec for hardware decoding; no TLS (the server speaks plain http).
-  if [ ! -f "$WORK/ffmpeg/.done" ]; then
+  stamp /src/libsrc/ffmpeg-9.1
+  if ! built ffmpeg; then
     echo "=== $ABI: ffmpeg"
     rm -rf "$WORK/ffmpeg" && mkdir -p "$WORK/ffmpeg" && cd "$WORK/ffmpeg"
     GIT_DIR=/dev/null /src/libsrc/ffmpeg-9.1/configure --prefix="$PREFIX" --libdir="$PREFIX/lib" \
@@ -95,7 +107,7 @@ EOF
       --disable-vulkan --disable-iconv --disable-avdevice >configure.out 2>&1 || { tail -20 configure.out; tail -30 ffbuild/config.log; exit 1; }
     make -j"$JOBS" >make.out 2>&1 || { grep -E "error" -A3 make.out | head -40; exit 1; }
     make install >/dev/null
-    touch .done
+    echo "$CHAIN" >.done
   fi
 
   build freetype /src/libsrc/freetype-2.13.3 -Dbrotli=disabled -Dbzip2=disabled -Dharfbuzz=disabled -Dpng=disabled -Dzlib=disabled -Dtests=disabled
@@ -114,7 +126,8 @@ EOF
 
   # mpv as the one shared library, the rest linked in statically. libc++ is
   # linked in too (harfbuzz and libplacebo use it).
-  if [ ! -f "$WORK/mpv/.done" ]; then
+  stamp /src/mpv-src
+  if ! built mpv; then
     echo "=== $ABI: mpv"
     rm -rf "$WORK/mpv"
     meson setup "$WORK/mpv" /src/mpv-src --cross-file "$WORK/cross.txt" --prefix="$PREFIX" --libdir=lib \
@@ -128,7 +141,7 @@ EOF
       -Dmanpage-build=disabled -Dhtml-build=disabled -Dpdf-build=disabled \
       >"$WORK/mpv.setup.log" 2>&1 || { tail -40 "$WORK/mpv.setup.log"; exit 1; }
     ninja -C "$WORK/mpv" -j"$JOBS" >"$WORK/mpv.build.log" 2>&1 || { grep -E "error" -A3 "$WORK/mpv.build.log" | head -40; exit 1; }
-    touch "$WORK/mpv/.done"
+    echo "$CHAIN" >"$WORK/mpv/.done"
   fi
   grep -E "^ *(dvdnav|libbluray|dvda|egl-android|android-media-ndk|audiotrack|aaudio|opensles|libass)\b" "$WORK/mpv/meson-logs/meson-log.txt" | head -12 || true
 
