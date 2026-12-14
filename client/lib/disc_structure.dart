@@ -1,7 +1,7 @@
 /// What a disc holds, as the server reads it from the disc's own tables
 /// (GET /api/v1/discs/{id}/structure): its titles (DVD) or playlists
 /// (Blu-ray), their lengths, and whether each is the main programme, an
-/// extra, a short clip or a menu loop.
+/// extra, a short clip, a menu loop, or a game or gallery worked with buttons.
 ///
 /// The player uses it to tell the programme (show the playback controls)
 /// from what a disc plays around it: warnings, logos, trailers before the
@@ -10,7 +10,7 @@ library;
 
 import 'tracks.dart';
 
-enum TitleClass { main, extra, clip, loop }
+enum TitleClass { main, extra, clip, loop, interactive }
 
 class DiscTitle {
   DiscTitle(this.n, this.seconds, this.cls, {this.audio = const [], this.subs = const []});
@@ -36,6 +36,7 @@ class DiscTitle {
           'main' => TitleClass.main,
           'extra' => TitleClass.extra,
           'loop' => TitleClass.loop,
+          'interactive' => TitleClass.interactive,
           _ => TitleClass.clip,
         },
         audio: _tracks(j['audio']),
@@ -83,7 +84,7 @@ class DiscStructure {
   /// longest title at all, if none is).
   DiscTitle? get mainTitle {
     final mains = titles.where((t) => t.cls == TitleClass.main).toList();
-    final pool = mains.isNotEmpty ? mains : titles.where((t) => t.cls != TitleClass.loop).toList();
+    final pool = mains.isNotEmpty ? mains : titles.where((t) => t.cls != TitleClass.loop && t.cls != TitleClass.interactive).toList();
     if (pool.isEmpty) return null;
     return pool.reduce((a, b) => b.seconds > a.seconds ? b : a);
   }
@@ -94,6 +95,12 @@ class DiscStructure {
     if (isBluray || edition < 0) return null;
     return titles.where((t) => t.n == edition + 1).firstOrNull;
   }
+
+  /// The DVD titles that are games, galleries or menus, as mpv's
+  /// dvd-button-titles takes them ("3,7"): it handles their buttons like a
+  /// menu's. Empty when there are none.
+  String get buttonTitles =>
+      isBluray ? '' : [for (final t in titles) if (t.cls == TitleClass.interactive) t.n].join(',');
 
   /// Without the disc's tables: the same thresholds the server uses.
   static TitleClass byLength(double seconds) {
@@ -108,7 +115,8 @@ class DiscStructure {
 /// Only for the programme: the main feature at any time (also on a disc that
 /// starts it with no menu), and extras once the disc has shown its menu, so
 /// the user picked them (trailers a disc plays before its menu are extras
-/// too, and stay bare). Never on a menu, a short clip, or a menu loop.
+/// too, and stay bare). Never on a menu, a short clip, a menu loop, or a game:
+/// seeking in one would break it.
 bool isProgramme({
   required bool menuActive,
   required bool menuSeen,
@@ -118,6 +126,6 @@ bool isProgramme({
   return switch (playing) {
     TitleClass.main => true,
     TitleClass.extra => menuSeen,
-    TitleClass.clip || TitleClass.loop => false,
+    TitleClass.clip || TitleClass.loop || TitleClass.interactive => false,
   };
 }

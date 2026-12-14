@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 22:09:00 +0000
+Subject: [PATCH] stream_dvdnav, player: handle DVD titles that are worked with
+ buttons
+
+Bonus discs keep games, galleries and menus in ordinary titles, where
+buttons were ignored: no highlight, and no way to press them. Add
+--dvd-button-titles to name such titles. While one has buttons up it is
+handled like a menu domain. It is an option because films can have buttons
+too, and those should keep playing as films.
+
+Also apply the disc's subtitle choice when a menu closes. The jump out of
+the menu was often seen while the menu still showed and then not again, so
+the film kept whatever was selected before.
+---
+ DOCS/man/options.rst   |  8 ++++++
+ demux/demux_disc.c     |  2 +-
+ player/discnav.c       | 30 ++++++++++++++------
+ stream/stream.h        |  1 +
+ stream/stream_dvdnav.c | 62 ++++++++++++++++++++++++++++++++++++------
+ 5 files changed, 85 insertions(+), 18 deletions(-)
+
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index 4009e99..4dbfcc7 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -4091,6 +4091,14 @@ Disc Devices
+     Some DVDs contain scenes that can be viewed from multiple angles.
+     This option tells mpv which angle to use (default: 1).
+ 
++``--dvd-button-titles=<title1,title2,...>``
++    DVD titles (numbered from 1) that are games, galleries or menus rather than
++    something to watch. While such a title has buttons on screen it is handled
++    like a disc menu: they can be selected and activated, their highlights are
++    drawn, and ``disc-menu-active`` is true. Other titles with buttons play as
++    usual, since some films have them too. Can be changed during playback, and
++    then applies from the next video block.
++
+ ``--bluray-angle=<ID>``
+     Some Blu-ray discs contain scenes that can be viewed from multiple angles.
+     This option tells mpv which angle to use (default: 1).
+diff --git a/demux/demux_disc.c b/demux/demux_disc.c
+index 47ebe30..1edebe0 100644
+--- a/demux/demux_disc.c
++++ b/demux/demux_disc.c
+@@ -649,7 +649,7 @@ static void sync_initial_edition(struct demuxer *demuxer)
+         // whichever edition happened to be marked before.
+         demuxer->edition = demuxer->num_editions - 1;
+     }
+-    if (in_disc_nav && nav.menu_active)
++    if (in_disc_nav && nav.menu_active && !nav.menu_in_title)
+         demuxer->edition = demuxer->num_editions - 1;
+ }
+ 
+diff --git a/player/discnav.c b/player/discnav.c
+index 6d20dc1..1e7fefd 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -68,6 +68,7 @@ struct disc_nav_state {
+     bool track_sync_seen;
+     // Last disc-discontinuity id we acted on for track sync.
+     uint32_t last_track_disc_id;
++    bool last_track_menu;
+ 
+     // Last audio id we logged as "not in tracks yet" (avoids log spam).
+     int last_missing_audio_id;
+@@ -301,7 +302,7 @@ static void sync_current_edition(struct MPContext *mpctx, struct stream *s,
+         return;
+ 
+     int desired = demuxer->edition;
+-    if (nav->menu_active) {
++    if (nav->menu_active && !nav->menu_in_title) {
+         desired = demuxer->num_editions - 1;
+     } else {
+         unsigned title;
+@@ -361,8 +362,12 @@ static void sync_disc_track_selection(struct MPContext *mpctx, struct stream *s,
+ {
+     struct disc_nav_state *st = get_state(mpctx);
+     bool first = !st->track_sync_seen;
+-    bool hopped = nav->discontinuity_id != st->last_track_disc_id;
++    // Leaving a menu counts as a jump: the one that led out of it is often
++    // seen while the menu still shows, when subtitles are the menu's.
++    bool hopped = nav->discontinuity_id != st->last_track_disc_id ||
++                  (st->last_track_menu && !nav->menu_active);
+     st->last_track_disc_id = nav->discontinuity_id;
++    st->last_track_menu = nav->menu_active;
+     st->track_sync_seen = true;
+ 
+     // The deselect below leaves aid at "auto", so a stream surfacing later
+@@ -440,7 +445,8 @@ static void sync_disc_track_selection(struct MPContext *mpctx, struct stream *s,
+             st->last_sub_visible = false;
+         }
+     } else if (first) {
+-        st->last_sub_id = nav->active_sub_id;
++        // Subtitles the disc already has on are for the next call to select.
++        st->last_sub_id = nav->sub_visible ? -2 : nav->active_sub_id;
+         st->last_sub_visible = nav->sub_visible;
+     }
+ 
+@@ -456,8 +462,10 @@ static void sync_disc_track_selection(struct MPContext *mpctx, struct stream *s,
+ 
+ // Make sure a dvd_subtitle track is selected while a menu is visible,
+ // so the SPU graphics decoded by sd_lavc reach the OSD.
+-static void ensure_menu_sub_selection(struct MPContext *mpctx, bool menu_on)
++static void ensure_menu_sub_selection(struct MPContext *mpctx,
++                                      struct stream_nav_state *nav)
+ {
++    bool menu_on = nav->menu_active;
+     struct disc_nav_state *st = get_state(mpctx);
+     struct track *cur = mpctx->current_track[0][STREAM_SUB];
+ 
+@@ -489,8 +497,10 @@ static void ensure_menu_sub_selection(struct MPContext *mpctx, bool menu_on)
+             return;
+         if (mpctx->opts->stream_id[0][STREAM_SUB] == -2)
+             return;
+-        struct track *pick = NULL;
+-        for (int n = 0; n < mpctx->num_tracks; n++) {
++        // A title's buttons are drawn in the subpicture stream the disc chose.
++        struct track *pick = !nav->menu_in_title ? NULL :
++            find_track_by_demuxer_id(mpctx, STREAM_SUB, nav->active_sub_id);
++        for (int n = 0; n < mpctx->num_tracks && !pick; n++) {
+             if (is_dvd_sub_track(mpctx->tracks[n])) {
+                 pick = mpctx->tracks[n];
+                 break;
+@@ -612,9 +622,13 @@ void disc_nav_update(struct MPContext *mpctx)
+ 
+     check_async_discontinuity(mpctx, s, &nav);
+     sync_current_edition(mpctx, s, &nav);
++    bool is_bd = strcmp(s->info->name, "bd") == 0 || strcmp(s->info->name, "bdmv/bluray") == 0;
++    // Give back the menu's subtitle track before applying the disc's choice
++    // for what follows, which skips a track the menu still holds.
++    if (!is_bd && !nav.menu_active)
++        ensure_menu_sub_selection(mpctx, &nav);
+     sync_disc_track_selection(mpctx, s, &nav);
+ 
+-    bool is_bd = strcmp(s->info->name, "bd") == 0 || strcmp(s->info->name, "bdmv/bluray") == 0;
+     bool visible = nav.menu_active &&
+                    (is_bd || (mp_rect_w(nav.hl.rect) > 0 && mp_rect_h(nav.hl.rect) > 0));
+ 
+@@ -622,7 +636,7 @@ void disc_nav_update(struct MPContext *mpctx)
+         push_bd_overlay(mpctx, s, &nav, visible);
+     } else {
+         push_dvd_overlay(mpctx, &nav);
+-        ensure_menu_sub_selection(mpctx, nav.menu_active);
++        ensure_menu_sub_selection(mpctx, &nav);
+     }
+ 
+     if (!st->overlay_change_seen || nav.change_id != st->last_overlay_change_id) {
+diff --git a/stream/stream.h b/stream/stream.h
+index 04a3c76..8d2b863 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -195,6 +195,7 @@ struct mp_dvdnav_highlight {
+ struct stream_nav_state {
+     bool nav_active;         // interactive disc navigation is enabled
+     bool menu_active;        // a selectable menu/highlight is currently visible
++    bool menu_in_title;      // ...and it is a title with buttons (DVD only)
+     bool still_active;       // holding an indefinite still frame
+     int  src_w, src_h;       // dimensions of the coordinate space mouse uses
+     struct mp_dvdnav_highlight hl; // focused button highlight (DVD only)
+diff --git a/stream/stream_dvdnav.c b/stream/stream_dvdnav.c
+index 8432aa5..7abb293 100644
+--- a/stream/stream_dvdnav.c
++++ b/stream/stream_dvdnav.c
+@@ -104,7 +104,8 @@ struct priv {
+     int sub_physical;                   // 0..31 from DVDNAV_SPU_STREAM_CHANGE
+     bool sub_visible;                   // SPU "on" flag from same event
+ 
+-    struct dvd_opts *opts;
++    struct m_config_cache *opts_cache;
++    struct dvd_opts *opts;              // = opts_cache->opts
+ 
+     // What demux_disc maps the data by, see STREAM_CTRL_GET_SEGMENTS.
+     struct stream_segment *segs;        // VOBUs read, not collected yet
+@@ -122,6 +123,7 @@ struct dvd_opts {
+     int speed;
+     int region;
+     char *device;
++    char **button_titles;
+ };
+ 
+ #define OPT_BASE_STRUCT struct dvd_opts
+@@ -132,6 +134,7 @@ const struct m_sub_options dvd_conf = {
+         {"speed", OPT_INT(speed)},
+         {"angle", OPT_INT(angle), M_RANGE(1, 99)},
+         {"region", OPT_CHOICE(region, {"auto", 0}), M_RANGE(1, 8)},
++        {"button-titles", OPT_STRINGLIST(button_titles)},
+         {0}
+     },
+     .size = sizeof(struct dvd_opts),
+@@ -263,6 +266,43 @@ static bool in_menu_domain(dvdnav_t *dvdnav)
+            dvdnav_is_domain_fp(dvdnav) == 1;
+ }
+ 
++static bool pci_has_buttons(const pci_t *pci)
++{
++    return pci->hli.hl_gi.hli_ss != 0 && pci->hli.hl_gi.btn_ns > 0;
++}
++
++// Whether the title playing is one of --dvd-button-titles. Runs with
++// priv->lock held, which also guards the option cache.
++static bool in_button_title(struct priv *priv)
++{
++    m_config_cache_update(priv->opts_cache);
++    char **list = priv->opts->button_titles;
++    int32_t title = 0, part = 0;
++    if (!list || !list[0] ||
++        dvdnav_current_title_info(priv->dvdnav, &title, &part) != DVDNAV_STATUS_OK ||
++        title <= 0)
++        return false;
++    for (int n = 0; list[n]; n++) {
++        if (atoi(list[n]) == title)
++            return true;
++    }
++    return false;
++}
++
++// The disc shows a menu: it is in one of its menu domains, or in a title that
++// is really a game or a gallery (--dvd-button-titles) while that has buttons
++// up. Right after a jump the buttons are not known yet; keep the last answer
++// then, or the menu would close and open again on every page. Runs with
++// priv->lock held.
++static bool menu_showing(struct priv *priv)
++{
++    if (in_menu_domain(priv->dvdnav))
++        return true;
++    if (!in_button_title(priv))
++        return false;
++    return priv->pci_valid ? pci_has_buttons(&priv->pci) : priv->in_menu;
++}
++
+ static void compute_button_rect(struct priv *priv, pci_t *pci, int btn)
+ {
+     priv->hl.rect = (struct mp_rect){0};
+@@ -413,9 +453,9 @@ static void update_highlight(struct priv *priv)
+     bool prev_menu = priv->in_menu;
+     struct mp_dvdnav_highlight prev_hl = priv->hl;
+ 
+-    priv->in_menu = in_menu_domain(priv->dvdnav);
++    priv->in_menu = menu_showing(priv);
+     pci_t *pci = priv->in_menu && priv->pci_valid ? &priv->pci : NULL;
+-    bool has_buttons = pci && pci->hli.hl_gi.hli_ss != 0 && pci->hli.hl_gi.btn_ns > 0;
++    bool has_buttons = pci && pci_has_buttons(pci);
+     bool prev_buttons = priv->menu_buttons;
+     priv->menu_buttons = has_buttons;
+ 
+@@ -537,7 +577,7 @@ static bool do_nav_cmd(stream_t *stream, struct stream_nav_cmd *cmd)
+         break;
+     }
+ 
+-    if (!in_menu_domain(priv->dvdnav) || !priv->pci_valid)
++    if (!menu_showing(priv) || !priv->pci_valid)
+         return false;
+ 
+     pci_t *pci = &priv->pci;
+@@ -890,8 +930,7 @@ static int process_event(stream_t *s, int event, void *buf, int len)
+         // Reset selection to first button if the current selection is out of
+         // range. libdvdnav holds stale button selections when the menu changes,
+         // which makes the new page unusable.
+-        if (in_menu_domain(dvdnav) && pci->hli.hl_gi.hli_ss &&
+-            pci->hli.hl_gi.btn_ns > 0)
++        if (pci_has_buttons(pci) && menu_showing(priv))
+         {
+             int32_t btn = 0;
+             dvdnav_get_current_highlight(dvdnav, &btn);
+@@ -1226,7 +1265,10 @@ static int control(stream_t *stream, int cmd, void *arg)
+         double d = req->target;
+         int flags = req->flags;
+         req->skip_until = MP_NOPTS_VALUE;
+-        if (in_menu_domain(dvdnav)) {
++        mp_mutex_lock(&priv->lock);
++        bool menu = menu_showing(priv);
++        mp_mutex_unlock(&priv->lock);
++        if (menu) {
+             // The menu subpicture (buttons, highlight) is a one-shot packet
+             // at its cell start, and dvdnav's time search lands mid-cell,
+             // past it, so the menu would show without buttons until its next
+@@ -1274,7 +1316,7 @@ static int control(stream_t *stream, int cmd, void *arg)
+         priv->tl_anchor = true;
+         mp_mutex_unlock(&priv->lock);
+         stream_drop_buffers(stream);
+-        if (!in_menu_domain(dvdnav) && land_on_picture(stream)) {
++        if (!menu && land_on_picture(stream)) {
+             req->skip_until = d;
+             return STREAM_OK;
+         }
+@@ -1422,6 +1464,7 @@ static int control(stream_t *stream, int cmd, void *arg)
+             .nav_active = true,
+             .no_audio = no_audio,
+             .menu_active = priv->in_menu,
++            .menu_in_title = priv->in_menu && !in_menu_domain(dvdnav),
+             .still_active = priv->still_active,
+             .src_w = priv->src_w,
+             .src_h = priv->src_h,
+@@ -1595,7 +1638,8 @@ static int open_s_internal(stream_t *stream)
+     priv->sub_visible = false;
+     priv->tl_anchor = true;
+ 
+-    p->opts = mp_get_config_group(stream, stream->global, &dvd_conf);
++    p->opts_cache = m_config_cache_alloc(stream, stream->global, &dvd_conf);
++    p->opts = p->opts_cache->opts;
+ 
+     if (p->device && p->device[0])
+         filename = p->device;
+-- 
+2.54.0.windows.1
+

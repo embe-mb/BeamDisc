@@ -260,6 +260,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // menu highlights and its subtitles are pictures that only mpv draws,
     // so mpv draws them all (media_kit's own layer is off, see build()).
     await _mpv.setProperty('sub-visibility', 'yes');
+    // Subtitles start only when the disc turns them on or the user picks
+    // some. media_kit asks mpv to fall back on any subtitle it finds, and on
+    // a DVD that was whichever stream turned up first: a language nobody
+    // chose, or the closed captions hidden in the video.
+    await _mpv.setProperty('subs-fallback', 'no');
     // Interlaced discs (TV material, 1080i) show combing on motion unless
     // deinterlaced; mpv's default is off. "auto" deinterlaces only frames
     // the disc marks as interlaced, on the GPU when decoding there.
@@ -283,7 +288,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _rememberVolume = await PlayerPrefs.rememberVolume();
     if (_rememberVolume) await _mpv.setProperty('volume', (await PlayerPrefs.volume()).toStringAsFixed(0));
     final structure = widget.api.structure(widget.disc);
-    structure.then((s) => _set(() => _structure = s));
+    structure.then((s) {
+      _set(() => _structure = s);
+      // Games and galleries kept in titles: their buttons work like a menu's.
+      final buttons = s?.buttonTitles ?? '';
+      if (mounted && buttons.isNotEmpty) _mpv.setProperty('dvd-button-titles', buttons);
+    });
     if (widget.fastPlay) _fastPending = true;
     _resumeTimer = Timer.periodic(const Duration(seconds: 15), (_) {
       if (_playing) _saveResume();

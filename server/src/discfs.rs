@@ -34,6 +34,9 @@ pub trait DiscFs {
     fn list(&self, path: &[&str]) -> io::Result<Option<Vec<Entry>>>;
     /// A file's contents, if it exists and is at most `max` bytes.
     fn read(&self, path: &[&str], max: u64) -> io::Result<Option<Vec<u8>>>;
+    /// Single 2048-byte blocks of a file, by their number in it, in the
+    /// order asked for. None for a block past its end.
+    fn blocks(&self, path: &[&str], which: &[u64]) -> io::Result<Vec<Option<[u8; SECTOR]>>>;
 }
 
 /// Open a disc for reading: an .iso image or a disc folder.
@@ -129,6 +132,13 @@ impl DiscFs for FolderFs {
         use std::io::Read;
         f.take(max).read_to_end(&mut buf)?;
         Ok(Some(buf))
+    }
+
+    fn blocks(&self, path: &[&str], which: &[u64]) -> io::Result<Vec<Option<[u8; SECTOR]>>> {
+        let Some(p) = self.resolve(path, false)? else { return Ok(vec![None; which.len()]) };
+        let f = File::open(p)?;
+        let r = Reader { size: f.metadata()?.len(), f };
+        which.iter().map(|&n| r.sector(n)).collect()
     }
 }
 
@@ -234,6 +244,29 @@ impl DiscFs for ImageFs {
                 Ok(self.r.bytes(lba, len, &mut out)?.then_some(out))
             }
             _ => Ok(None),
+        }
+    }
+
+    fn blocks(&self, path: &[&str], which: &[u64]) -> io::Result<Vec<Option<[u8; SECTOR]>>> {
+        match (&self.fs, self.walk(path)?) {
+            (ImageKind::Udf(u), Some(Node::Udf(icb))) => {
+                let exts = u.extents(&self.r, icb)?.unwrap_or_default();
+                which.iter().map(|&n| {
+                    let mut left = n;
+                    for &(part, lbn, bytes) in &exts {
+                        let have = bytes / SECTOR as u64;
+                        if left < have {
+                            return u.block(&self.r, part, lbn.wrapping_add(left as u32));
+                        }
+                        left -= have;
+                    }
+                    Ok(None)
+                }).collect()
+            }
+            (_, Some(Node::Iso { lba, len, is_dir: false })) => which.iter()
+                .map(|&n| if n < len / SECTOR as u64 { self.r.sector(lba.saturating_add(n)) } else { Ok(None) })
+                .collect(),
+            _ => Ok(vec![None; which.len()]),
         }
     }
 }

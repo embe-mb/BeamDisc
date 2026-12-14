@@ -262,6 +262,34 @@ Tested on a Japanese DVD's subtitles: the disc's grey
 text came out yellow with a black outline, and its burned-in title cards
 were untouched.
 
+## mpv-0009: the last frame before a still
+
+With display-sync (BeamDisc's Smooth motion), a DVD menu or gallery page made
+of a single still picture could stay black, with only its button highlight
+showing, until a key was pressed. The last frame before a held still has no
+known duration, so display-sync gave it 0 vsyncs and the frame was dropped.
+Such a frame is now timed the way audio sync does it, and shown.
+
+## mpv-0010: DVD titles worked with buttons
+
+Bonus discs keep games, picture galleries and even menus in ordinary titles.
+mpv only took buttons from the disc's menu domains, so in those titles no
+highlight showed and nothing could be pressed.
+
+- `--dvd-button-titles=2,7,...` names them. While one has buttons up, it
+  counts as a menu (`disc-menu-active`, `disc-menu-buttons`, `discnav`);
+  between its pages it is ordinary video. `current-edition` stays the title.
+- It is a list from outside because buttons alone don't tell: some films and
+  concerts have them too, and must keep playing as films. The BeamDisc server
+  works the list out (`server/src/structure.rs`, class `interactive`): buttons
+  in the title's navigation packs, together with short program chains or a
+  run of short slides.
+- When a menu closes, the disc's own subtitle choice is applied. The jump out
+  of a menu was often seen while the menu still showed and then not again.
+
+The button data read is what libdvdnav already parsed, with the button count
+clamped as for menus.
+
 ## media_kit_video-0001: Linux video drawn with the GPU again
 
 Since Flutter 3.38, no EGL context is current on the thread where

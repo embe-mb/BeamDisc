@@ -693,6 +693,8 @@ class _DiscPageState extends State<DiscPage> {
     mains.sort((a, b) => b.seconds.compareTo(a.seconds));
     final main = mains.firstOrNull;
     final extras = s?.titles.where((x) => x.cls == TitleClass.extra).length ?? 0;
+    final games = s?.titles.where((x) => x.cls == TitleClass.interactive).length ?? 0;
+    final counts = [if (extras > 0) '$extras extras', if (games > 0) '$games interactive'].join(', ');
     String langs(List<DiscTrack> tr) {
       final names = <String>[];
       for (final x in tr) {
@@ -715,7 +717,7 @@ class _DiscPageState extends State<DiscPage> {
       ('Location', d.path),
       if (main != null) ('Main feature', '${_runtime((main.seconds / 60).round())}'
           '${s!.isBluray ? ' · playlist ${main.n.toString().padLeft(5, '0')}' : ' · title ${main.n}'}'),
-      if (s != null) ('Titles', '${s.titles.length}${extras > 0 ? ' ($extras extras)' : ''}'),
+      if (s != null) ('Titles', '${s.titles.length}${counts.isEmpty ? '' : ' ($counts)'}'),
       if (main != null) ('Audio', langs(main.audio)),
       if (main != null) ('Subtitles', langs(main.subs)),
       ('Added', _date(d.added)),

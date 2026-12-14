@@ -47,6 +47,34 @@ void main() {
     expect(show(false, true, null), isFalse); // nothing playing yet
   });
 
+  test('games and galleries are not the film', () {
+    // A bonus disc: the longest title is a game.
+    final bonus = DiscStructure.fromJson({
+      'kind': 'dvd',
+      'titles': [
+        {'n': 1, 'seconds': 1446.4, 'class': 'interactive'},
+        {'n': 2, 'seconds': 1279.9, 'class': 'main'},
+        {'n': 3, 'seconds': 400.7, 'class': 'interactive'},
+        {'n': 4, 'seconds': 203.6, 'class': 'extra'},
+      ],
+    });
+    expect(bonus.mainTitle?.n, 2);
+    expect(bonus.buttonTitles, '1,3');
+    expect(bonus.classify(edition: 0, seconds: 1446), TitleClass.interactive);
+    expect(isProgramme(menuActive: false, menuSeen: true, playing: TitleClass.interactive), isFalse);
+    // Nothing but games and a short extra: the extra, not the longest game.
+    final games = DiscStructure.fromJson({
+      'kind': 'dvd',
+      'titles': [
+        {'n': 1, 'seconds': 1446.4, 'class': 'interactive'},
+        {'n': 2, 'seconds': 203.6, 'class': 'extra'},
+      ],
+    });
+    expect(games.mainTitle?.n, 2);
+    expect(castAway.buttonTitles, isEmpty);
+    expect(som.buttonTitles, isEmpty);
+  });
+
   test('junk from the server is tolerated', () {
     final s = DiscStructure.fromJson({'kind': 'dvd', 'titles': [1, 'x', {'class': 'main'}, {}]});
     expect(s.titles.length, 2);

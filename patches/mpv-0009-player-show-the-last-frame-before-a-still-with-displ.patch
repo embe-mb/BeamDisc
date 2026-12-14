@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 22:09:00 +0000
+Subject: [PATCH] player: show the last frame before a still with display-sync
+
+The last frame before a held disc still, or the end of the file, has no
+known duration. Display-sync gave it 0 vsyncs, so the VO dropped it: a DVD
+menu made of one still picture stayed black under its button highlight
+until something forced a redraw. Time such a frame like audio sync does.
+---
+ player/video.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/player/video.c b/player/video.c
+index a4fb7e6..4d32713 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -879,6 +879,11 @@ static void handle_display_sync_frame(struct MPContext *mpctx,
+     if (adjusted_duration > 0.5)
+         return;
+ 
++    // The last frame before a held still or the end has no known duration.
++    // It would get 0 vsyncs, i.e. be dropped, and the still never be seen.
++    if (approx_duration <= 0 && frame->num_frames < 2)
++        return;
++
+     mpctx->speed_factor_v = 1.0;
+     if (mode != VS_DISP_VDROP)
+         mpctx->speed_factor_v = find_best_speed(mpctx, vsync);
+-- 
+2.54.0.windows.1
+

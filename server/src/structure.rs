@@ -1,7 +1,8 @@
 //! What is on a disc: its titles (DVD) or playlists (Blu-ray), how long each
 //! one is, its chapters and languages, which are menus and which are the
-//! programme, and what each file is for. Read from
-//! the disc's own tables, never from its video.
+//! programme, and what each file is for. Read from the disc's own tables,
+//! never from its video. (A DVD keeps its buttons in navigation packs among
+//! the video; a few of those are looked at to tell games from programmes.)
 //!
 //! The result is a small JSON document (a few KB) cached per disc in the
 //! server's data folder. Only these tables are read and stored: no audio,
@@ -24,7 +25,7 @@ use crate::discfs::{DiscFs, Entry};
 use crate::json::string;
 
 /// Bump when the parser's output changes, so cached entries are redone.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 const MAX_IFO: u64 = 4 << 20;
 const MAX_INDEX: u64 = 1 << 20;
@@ -34,6 +35,14 @@ const MAX_PLAYLISTS: usize = 2000;
 const CLIP_SECONDS: f64 = 60.0;
 /// The main programme: at least this long, and at least half the longest.
 const MAIN_SECONDS: f64 = 20.0 * 60.0;
+/// A DVD title with buttons whose program chains are this short on average
+/// is a game, a gallery or a menu. Films with buttons run as one long chain.
+const INTERACTIVE_CHAIN: f64 = 120.0;
+/// Likewise one cut into cells this short, with buttons in most of them: a
+/// slide show the viewer pages through.
+const SLIDE_SECONDS: f64 = 15.0;
+/// Cells looked at per title when looking for buttons.
+const BUTTON_SAMPLES: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Class {
@@ -46,6 +55,9 @@ pub enum Class {
     /// Blu-ray: a few clips repeated over and over, a menu's background
     /// loop (it can be hours long).
     Loop,
+    /// DVD: a title worked with buttons rather than watched: a game, a
+    /// picture gallery, or a menu the disc keeps in a title.
+    Interactive,
 }
 
 impl Class {
@@ -55,7 +67,42 @@ impl Class {
             Class::Extra => "extra",
             Class::Clip => "clip",
             Class::Loop => "loop",
+            Class::Interactive => "interactive",
         }
+    }
+}
+
+/// What says whether a DVD title is there to be watched or worked.
+#[derive(Debug, Default)]
+struct Shape {
+    chains: usize,
+    cells: usize,
+    /// The title table says its buttons have commands. Not enough by itself:
+    /// many films with no buttons at all carry it, and some galleries don't.
+    button_flag: bool,
+    /// First and last VOBU of each cell, as blocks from the start of the
+    /// title set's video.
+    vobus: Vec<(u32, u32)>,
+}
+
+impl Shape {
+    fn slides(&self, seconds: f64) -> bool {
+        self.cells >= 8 && seconds / self.cells as f64 <= SLIDE_SECONDS
+    }
+
+    /// Worth reading navigation packs for.
+    fn maybe_interactive(&self, seconds: f64) -> bool {
+        self.slides(seconds)
+            || (self.button_flag && self.chains > 0 && seconds / self.chains as f64 <= INTERACTIVE_CHAIN)
+    }
+
+    /// `with_buttons` of the `looked_at` navigation packs had buttons.
+    fn interactive(&self, seconds: f64, with_buttons: usize, looked_at: usize) -> bool {
+        if with_buttons == 0 || self.chains == 0 {
+            return false;
+        }
+        seconds / self.chains as f64 <= INTERACTIVE_CHAIN
+            || (self.slides(seconds) && with_buttons * 10 >= looked_at * 8)
     }
 }
 
@@ -172,7 +219,9 @@ fn read_dvd(fs: &dyn DiscFs) -> io::Result<Option<Structure>> {
         let e = tt + 8 + i * 12;
         let (Some(angles), Some(ptts), Some(vts), Some(ttn)) =
             (u8at(&vmg, e + 1), be16(&vmg, e + 2), u8at(&vmg, e + 6), u8at(&vmg, e + 7)) else { break };
-        raw.push((i as u32 + 1, angles, ptts as u32, vts, ttn));
+        // Playback type, bit 3: the title has button commands.
+        let buttons = u8at(&vmg, e).unwrap_or(0) & 8 != 0;
+        raw.push((i as u32 + 1, angles, ptts as u32, vts, ttn, buttons));
     }
 
     // Each title set's IFO, read once.
@@ -189,17 +238,26 @@ fn read_dvd(fs: &dyn DiscFs) -> io::Result<Option<Structure>> {
     }
 
     let mut titles = Vec::new();
-    for (n, angles, ptts, vts, ttn) in raw {
+    let mut interactive = Vec::new();
+    for (n, angles, ptts, vts, ttn, button_flag) in raw {
         let mut t = Title { n, seconds: 0.0, chapters: ptts, angles, audio: Vec::new(), subs: Vec::new(),
                             class: Class::Clip, vts, same_as: Vec::new() };
         if let Some(Some(ifo)) = sets.get(&vts) {
-            dvd_title(ifo, ttn, &mut t);
+            let mut shape = Shape { button_flag, ..Default::default() };
+            dvd_title(ifo, ttn, &mut t, &mut shape);
+            if shape.maybe_interactive(t.seconds) {
+                let (with, of) = count_buttons(fs, &entries, vts, &shape.vobus);
+                if shape.interactive(t.seconds, with, of) {
+                    interactive.push(n);
+                }
+            }
         }
         titles.push(t);
     }
-    let longest = titles.iter().map(|t| t.seconds).fold(0.0, f64::max);
+    // A long game mustn't make the real programme look short beside it.
+    let longest = titles.iter().filter(|t| !interactive.contains(&t.n)).map(|t| t.seconds).fold(0.0, f64::max);
     for t in &mut titles {
-        t.class = classify(t.seconds, longest);
+        t.class = if interactive.contains(&t.n) { Class::Interactive } else { classify(t.seconds, longest) };
     }
 
     // What each file is for.
@@ -212,9 +270,50 @@ fn read_dvd(fs: &dyn DiscFs) -> io::Result<Option<Structure>> {
     Ok(Some(s))
 }
 
+/// How many of a sample of a title's cells have buttons, and how many were
+/// looked at. Buttons are in the navigation pack that opens each VOBU; a cell
+/// often gets them only at its end, so both its first and last are read.
+/// What can't be read counts as no buttons.
+fn count_buttons(fs: &dyn DiscFs, entries: &[Entry], vts: u8, vobus: &[(u32, u32)]) -> (usize, usize) {
+    let step = vobus.len().div_ceil(BUTTON_SAMPLES).max(1);
+    let mut want: Vec<u64> = vobus.iter().step_by(step).flat_map(|&(a, b)| [a as u64, b as u64]).collect();
+    want.sort_unstable();
+    want.dedup();
+    let (mut with, mut of) = (0, 0);
+    // The video is split over VTS_nn_1.VOB to VTS_nn_9.VOB, counted as one.
+    let mut base = 0u64;
+    for part in 1..=9 {
+        let name = format!("VTS_{vts:02}_{part}.VOB");
+        let Some(e) = entries.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(&name)) else { break };
+        let end = base + e.size / 2048;
+        let here: Vec<u64> = want.iter().filter(|&&n| n >= base && n < end).map(|n| n - base).collect();
+        if !here.is_empty() {
+            for b in fs.blocks(&["VIDEO_TS", &name], &here).unwrap_or_default().into_iter().flatten() {
+                if let Some(buttons) = nav_buttons(&b) {
+                    of += 1;
+                    with += (buttons > 0) as usize;
+                }
+            }
+        }
+        base = end;
+    }
+    (with, of)
+}
+
+/// The number of buttons a navigation pack puts up, or None if the block
+/// isn't one. Its PCI packet: private stream 2, substream 0, then the data.
+fn nav_buttons(b: &[u8]) -> Option<u8> {
+    if b.get(0x26..0x2A)? != [0, 0, 1, 0xBF] || u8at(b, 0x2C)? != 0 {
+        return None;
+    }
+    const HLI: usize = 0x2D + 0x60; // highlight information
+    let status = be16(b, HLI)? & 3;
+    Some(if status == 0 { 0 } else { u8at(b, HLI + 17)? & 0x3F })
+}
+
 /// Length, chapters' program chains, and languages of title `ttn` in a
 /// title set IFO.
-fn dvd_title(ifo: &[u8], ttn: u8, t: &mut Title) {
+fn dvd_title(ifo: &[u8], ttn: u8, t: &mut Title, shape: &mut Shape) {
     let ptt = be32(ifo, 0xC8).unwrap_or(0) as usize * 2048;
     let pgcit = be32(ifo, 0xCC).unwrap_or(0) as usize * 2048;
     if ptt == 0 || pgcit == 0 || ttn == 0 {
@@ -249,6 +348,15 @@ fn dvd_title(ifo: &[u8], ttn: u8, t: &mut Title) {
         let pgc = pgcit + off as usize;
         t.seconds += pgc_seconds(ifo, pgc).unwrap_or(0.0);
         first_pgc.get_or_insert(pgc);
+        shape.chains += 1;
+        let cells = u8at(ifo, pgc + 3).unwrap_or(0) as usize;
+        let table = be16(ifo, pgc + 0xE8).unwrap_or(0) as usize;
+        for c in 0..if table == 0 { 0 } else { cells } {
+            let at = pgc + table + c * 24;
+            let (Some(first), Some(last)) = (be32(ifo, at + 8), be32(ifo, at + 16)) else { break };
+            shape.cells += 1;
+            shape.vobus.push((first, last));
+        }
     }
 
     // Streams declared for the title set, kept if the title's PGC enables them.
@@ -600,6 +708,45 @@ mod tests {
     }
 
     #[test]
+    fn interactive_titles() {
+        let shape = |chains, cells, button_flag| Shape { chains, cells, button_flag, vobus: vec![] };
+        // A 24-minute game on a bonus disc: many short chains, some buttons.
+        let game = shape(34, 125, true);
+        assert!(game.maybe_interactive(1446.0) && game.interactive(1446.0, 12, 36));
+        // A play-all of featurettes: the flag and the chains, no buttons.
+        let reel = shape(11, 11, true);
+        assert!(reel.maybe_interactive(1088.0) && !reel.interactive(1088.0, 0, 20));
+        // A film that puts up a button now and then.
+        let film = shape(1, 55, true);
+        assert!(!film.maybe_interactive(5283.0) && !film.interactive(5283.0, 8, 38));
+        // A concert with a prompt after each song.
+        let concert = shape(33, 97, true);
+        assert!(!concert.maybe_interactive(9455.0) && !concert.interactive(9455.0, 16, 17));
+        // Production notes: one chain of slides, flagged or not.
+        let notes = shape(1, 247, false);
+        assert!(notes.maybe_interactive(557.0) && notes.interactive(557.0, 32, 34));
+        assert!(!notes.interactive(557.0, 3, 34));
+        // A menu kept in a title: one half-second still.
+        assert!(shape(1, 1, true).interactive(0.5, 1, 1));
+        assert!(!Shape::default().interactive(0.0, 1, 1));
+    }
+
+    #[test]
+    fn navigation_pack_buttons() {
+        let mut b = vec![0u8; 2048];
+        assert_eq!(nav_buttons(&b), None); // not a navigation pack
+        b[0x26..0x2A].copy_from_slice(&[0, 0, 1, 0xBF]);
+        assert_eq!(nav_buttons(&b), Some(0));
+        b[0x2D + 0x60 + 17] = 4; // buttons, but the highlight is off
+        assert_eq!(nav_buttons(&b), Some(0));
+        b[0x2D + 0x60 + 1] = 1;
+        assert_eq!(nav_buttons(&b), Some(4));
+        for n in 0..b.len() {
+            let _ = nav_buttons(&b[..n]);
+        }
+    }
+
+    #[test]
     fn loops() {
         let a = ("00030".to_string(), 0, 100);
         let b = ("00031".to_string(), 0, 100);
@@ -642,7 +789,8 @@ mod tests {
             let _ = mpls(&j, 1);
             let mut t = Title { n: 0, seconds: 0.0, chapters: 0, angles: 1, audio: vec![], subs: vec![],
                                 class: Class::Clip, vts: 0, same_as: vec![] };
-            dvd_title(&junk, 1, &mut t);
+            dvd_title(&junk, 1, &mut t, &mut Shape::default());
+            let _ = nav_buttons(&junk);
             let _ = menu_count(&junk, 0);
         }
     }
