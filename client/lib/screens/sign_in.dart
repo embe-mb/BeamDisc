@@ -1,4 +1,7 @@
+import 'dart:io' show Platform;
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../api.dart';
 import '../settings.dart';
@@ -229,9 +232,11 @@ class SignInScreen extends StatefulWidget {
 }
 
 class _SignInScreenState extends State<SignInScreen> {
+  static const _androidTv = MethodChannel('app.beamdisc.beamdisc/android_tv');
   List<Account>? _profiles;
   Account? _picked;
   bool _typeName = false;
+  bool _nativePassword = false;
   final _name = TextEditingController();
   final _password = TextEditingController();
   final _passwordFocus = FocusNode();
@@ -247,10 +252,12 @@ class _SignInScreenState extends State<SignInScreen> {
   Future<void> _loadProfiles() async {
     try {
       final p = await widget.api.profiles();
+      final nativePassword = Platform.isAndroid && (await _androidTv.invokeMethod<bool>('isTelevision') ?? false);
       if (!mounted) return;
       setState(() {
         _profiles = p;
         _typeName = p.isEmpty;
+        _nativePassword = nativePassword;
       });
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
@@ -264,18 +271,25 @@ class _SignInScreenState extends State<SignInScreen> {
       _password.clear();
       _error = null;
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) => _passwordFocus.requestFocus());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && (!_nativePassword || a != null)) _passwordFocus.requestFocus();
+    });
   }
 
-  Future<void> _signIn() async {
+  Future<void> _enterTvPassword() async {
+    final password = await _androidTv.invokeMethod<String>('enterPassword');
+    if (mounted && password != null) await _signIn(password);
+  }
+
+  Future<void> _signIn(String password) async {
     final name = _picked?.name ?? _name.text.trim();
-    if (name.isEmpty || _password.text.isEmpty) return;
+    if (_busy || name.isEmpty || password.isEmpty) return;
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      await widget.api.login(name, _password.text);
+      await widget.api.login(name, password);
       if (mounted) await _enter(context, widget.api, widget.address);
     } on ApiException catch (e) {
       setState(() => _error = _message(e));
@@ -356,18 +370,19 @@ class _SignInScreenState extends State<SignInScreen> {
             ),
             const SizedBox(height: 16),
           ],
-          TextField(
-            controller: _password,
-            focusNode: _passwordFocus,
-            enabled: !_busy,
-            obscureText: true,
-            autofillHints: const [AutofillHints.password],
-            decoration: InputDecoration(
-              labelText: _picked == null ? 'Password' : "${_picked!.name}'s password",
-              border: const OutlineInputBorder(),
+          if (!_nativePassword)
+            TextField(
+              controller: _password,
+              focusNode: _passwordFocus,
+              enabled: !_busy,
+              obscureText: true,
+              autofillHints: const [AutofillHints.password],
+              decoration: InputDecoration(
+                labelText: _picked == null ? 'Password' : "${_picked!.name}'s password",
+                border: const OutlineInputBorder(),
+              ),
+              onSubmitted: _signIn,
             ),
-            onSubmitted: (_) => _signIn(),
-          ),
         ],
         if (_error != null) ...[
           const SizedBox(height: 16),
@@ -375,7 +390,14 @@ class _SignInScreenState extends State<SignInScreen> {
         ],
         if (asking) ...[
           const SizedBox(height: 24),
-          BusyButton(busy: _busy, label: 'Sign in', onPressed: _signIn),
+          if (_nativePassword)
+            FilledButton(
+              focusNode: _passwordFocus,
+              onPressed: _busy ? null : _enterTvPassword,
+              child: const Text('Enter password'),
+            )
+          else
+            BusyButton(busy: _busy, label: 'Sign in', onPressed: () => _signIn(_password.text)),
         ],
         const SizedBox(height: 8),
         TextButton(onPressed: () => _changeServer(context, widget.api, widget.address), child: const Text('Change server')),

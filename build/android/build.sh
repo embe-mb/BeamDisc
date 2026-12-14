@@ -2,15 +2,16 @@
 # Builds the BeamDisc Android client inside the build/android image.
 #   /src     build/vendor (read-only, from build/fetch_sources.sh)
 #   /client  the Flutter project (read-only; copied before building)
-#   /out     output: jars/beamdisc-libmpv-<abi>.jar and beamdisc-android.apk
-# ABIS picks the processor types (default arm64-v8a; also armeabi-v7a, x86_64).
+#   /out     output: jars/beamdisc-libmpv-<abi>.jar and beamdisc-android-<abi>.apk
+# ABIS picks the processor types (default arm64-v8a and armeabi-v7a).
 #
 # libmpv is built as one libmpv.so, with the patched mpv, FFmpeg (with
 # MediaCodec), libdvdnav, libdvdread, libbluray and the subtitle libraries
 # linked into it, as media_kit expects on Android. Blu-ray Java menus (BD-J)
 # can't run on Android, so libbluray is built without them.
 set -euo pipefail
-ABIS=${ABIS:-arm64-v8a}
+read -r -a abis <<< "${ABIS:-arm64-v8a armeabi-v7a}"
+[ "${#abis[@]}" -gt 0 ] || { echo "ABIS must contain at least one ABI" >&2; exit 1; }
 API=26
 JOBS=$(nproc)
 TC=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64
@@ -22,15 +23,16 @@ helper_jar() { # abi -> url sha256
   case $1 in
     arm64-v8a) echo "default-arm64-v8a.jar 4363dfa5d3d415b91c1f16f6fb90c3fe59a77dfd3f9b824d2b24b492d6b09df9";;
     x86_64) echo "default-x86_64.jar 90268cd15f0766e07fb8e427388c621161177c9eb343c544f327bd63232bb236";;
-    armeabi-v7a) echo "default-armeabi-v7a.jar ${HELPER_V7A_SHA256:?set HELPER_V7A_SHA256}";;
+    armeabi-v7a) echo "default-armeabi-v7a.jar 8ead114fc5a43348d89dc0eb8f41823e549b15115c29f73ee26973f973620995";;
   esac
 }
 
-for ABI in $ABIS; do
+platforms=()
+for ABI in "${abis[@]}"; do
   case $ABI in
-    arm64-v8a)   TRIPLE=aarch64-linux-android;    CCT=aarch64-linux-android;     ARCH=aarch64; FAMILY=aarch64; CPU=armv8-a;;
-    armeabi-v7a) TRIPLE=arm-linux-androideabi;    CCT=armv7a-linux-androideabi;  ARCH=arm;     FAMILY=arm;     CPU=armv7-a;;
-    x86_64)      TRIPLE=x86_64-linux-android;     CCT=x86_64-linux-android;      ARCH=x86_64;  FAMILY=x86_64;  CPU=x86_64;;
+    arm64-v8a)   CCT=aarch64-linux-android;    ARCH=aarch64; FAMILY=aarch64; CPU=armv8-a; platforms+=(android-arm64);;
+    armeabi-v7a) CCT=armv7a-linux-androideabi; ARCH=arm;     FAMILY=arm;     CPU=armv7-a; platforms+=(android-arm);;
+    x86_64)      CCT=x86_64-linux-android;     ARCH=x86_64;  FAMILY=x86_64;  CPU=x86_64;  platforms+=(android-x64);;
     *) echo "unknown ABI $ABI"; exit 1;;
   esac
   WORK=/work/$ABI
@@ -158,8 +160,23 @@ tar -C /client --exclude=./build --exclude=./.dart_tool --exclude=./android/.gra
 sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=768m -XX:ReservedCodeCacheSize=256m/' /home/builder/app/android/gradle.properties
 printf '%s\n' 'kotlin.compiler.execution.strategy=in-process' 'org.gradle.workers.max=2' >>/home/builder/app/android/gradle.properties
 chown -R builder /home/builder/app
-platforms=$(for a in $ABIS; do case $a in arm64-v8a) echo -n android-arm64,;; armeabi-v7a) echo -n android-arm,;; x86_64) echo -n android-x64,;; esac; done)
+target_platforms=$(IFS=,; echo "${platforms[*]}")
+# Preserve the app's version code across architectures for sideloaded updates.
 su builder -c "export PATH=/opt/flutter/bin:\$PATH ANDROID_HOME=$ANDROID_HOME JAVA_HOME=$JAVA_HOME BEAMDISC_ANDROID_LIBMPV=/out/jars GRADLE_USER_HOME=/work/gradle; \
-  cd /home/builder/app && flutter pub get >/dev/null && flutter build apk --release --target-platform ${platforms%,}" 2>&1 | grep -vE "^\s*$" | tail -25
-cp /home/builder/app/build/app/outputs/flutter-apk/app-release.apk /out/beamdisc-android.apk
-ls -la /out/beamdisc-android.apk
+  cd /home/builder/app && flutter pub get >/dev/null && \
+  flutter build apk --release --split-per-abi --target-platform $target_platforms -P force-version-code-ignoring-abi=true" 2>&1 | grep -vE "^\s*$" | tail -25
+
+apk_dir=/home/builder/app/build/app/outputs/flutter-apk
+for ABI in "${abis[@]}"; do
+  apk=$apk_dir/app-$ABI-release.apk
+  entries=$(unzip -Z1 "$apk")
+  native_abis=$(awk -F/ '$1 == "lib" && $3 ~ /\.so$/ { print $2 }' <<< "$entries" | sort -u)
+  [ "$native_abis" = "$ABI" ] || { echo "$apk: expected $ABI, found $native_abis" >&2; exit 1; }
+  for library in libapp.so libflutter.so libmpv.so libmediakitandroidhelper.so; do
+    grep -Fxq "lib/$ABI/$library" <<< "$entries" || { echo "$apk: missing $library for $ABI" >&2; exit 1; }
+  done
+done
+for ABI in "${abis[@]}"; do
+  cp "$apk_dir/app-$ABI-release.apk" "/out/beamdisc-android-$ABI.apk"
+  ls -l "/out/beamdisc-android-$ABI.apk"
+done

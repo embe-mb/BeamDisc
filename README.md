@@ -34,7 +34,7 @@ for each computer you'll watch on:
 | | Windows | Linux | Android |
 |---|---|---|---|
 | Server | `BeamDisc-Server-…-windows-x64.zip` | `BeamDisc-Server-…-linux-x64.tar.gz` | |
-| Client | `BeamDisc-Client-…-windows-x64.zip` | `BeamDisc-Client-…-linux-x64.tar.gz` | `BeamDisc-Client-…-android-arm64-v8a.apk` |
+| Client | `BeamDisc-Client-…-windows-x64.zip` | `BeamDisc-Client-…-linux-x64.tar.gz` | `BeamDisc-Client-…-android-<abi>.apk` |
 
 The Linux client needs Ubuntu 24.04 or newer (or another distribution with
 glibc 2.39 or newer). The Linux server runs on any 64-bit Linux.
@@ -44,13 +44,11 @@ glibc 2.39 or newer). The Linux server runs on any 64-bit Linux.
 > everything works properly yet. Expect rough edges, and please report what
 > you find.
 
-**Android:** Android 8.0 or newer. The APK is **not universal**: its name says
-which processor type (ABI) it is built for. `arm64-v8a` covers most phones and
-tablets from the last several years. Some TV devices, such as the Chromecast
-with Google TV and many streaming sticks, run 32-bit Android (`armeabi-v7a`)
-even on 64-bit chips, and can't install it; a build for them will come later.
-To check a device, an app such as *Device Info HW* shows its "supported
-ABIs". Android can't run Blu-ray Java (BD-J) menus, so those Blu-rays play
+**Android** requires Android 8.0 or newer. Choose an APK that matches the
+device's supported ABIs. Use `arm64-v8a` for most recent phones and tablets.
+Use `armeabi-v7a` for TV devices that run 32-bit Android, including Chromecast
+with Google TV. An app such as *Device Info HW* shows the supported ABIs.
+Android can't run Blu-ray Java (BD-J) menus, so those Blu-rays play
 without their menus there.
 
 Install the APK by opening it on the device (allow installs from your
@@ -197,7 +195,7 @@ server/build_in_docker.sh
 
 **Client sources and jars** (once):
 ```
-build/fetch_sources.sh      # exact third-party sources + BeamDisc patches -> build/vendor
+bash build/fetch_sources.sh # exact third-party sources + BeamDisc patches -> build/vendor
 build/build_bdj_jars.sh     # libbluray's BD-J jars -> build/jars (Docker)
 ```
 
@@ -213,10 +211,12 @@ pwsh build/win/build_client.ps1
 build/linux/build_in_docker.sh
 ```
 
-**Android client** (Docker; `ABIS="arm64-v8a"` by default, also `armeabi-v7a`
-and `x86_64`):
+**Android client** (Docker) builds the `arm64-v8a` and `armeabi-v7a` APKs by
+default in `build/android/out/beamdisc-android-<abi>.apk`. Set `ABIS` to build
+for a specific ABI. Supported values also include `x86_64`.
 ```
-build/android/build_in_docker.sh
+bash build/android/build_in_docker.sh
+ABIS=armeabi-v7a bash build/android/build_in_docker.sh
 ```
 
 **App icons** (after changing the logo in `client/assets/brand`):
@@ -226,7 +226,7 @@ python build/make_icons.py
 
 **Release packages** (downloads, source archives and checksums):
 ```
-build/package_release.sh <version>
+bash build/package_release.sh <version>
 ```
 
 A TMDB API key can be built in by putting it in `build/tmdb_key.txt` (never

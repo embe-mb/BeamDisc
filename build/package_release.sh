@@ -4,17 +4,23 @@
 #   build/package_release.sh <version> [msys2 root]
 # Needs: server/dist (server/build_in_docker.sh), the Windows client Release
 # folder (build/win/build_client.ps1), build/linux/out (build/linux/build_in_docker.sh),
-# build/android/out (build/android/build_in_docker.sh), build/vendor
+# both release APKs in build/android/out (build/android/build_in_docker.sh), build/vendor
 # (build/fetch_sources.sh) and the MSYS2 used for the Windows build.
 set -euo pipefail
 V=${1:?version, e.g. 0.1.0}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 MSYS=${2:-$ROOT/tools/msys64}
 OUT=$ROOT/build/release/$V
-STAGE=$(mktemp -d)
-rm -rf "$OUT"; mkdir -p "$OUT"
+android_abis=(arm64-v8a armeabi-v7a)
 cd "$ROOT"
 git rev-parse -q --verify "refs/tags/v$V" >/dev/null || { echo "tag v$V missing"; exit 1; }
+for abi in "${android_abis[@]}"; do
+  apk=build/android/out/beamdisc-android-$abi.apk
+  [ -s "$apk" ] || { echo "$apk missing; run bash build/android/build_in_docker.sh" >&2; exit 1; }
+done
+
+STAGE=$(mktemp -d)
+rm -rf "$OUT"; mkdir -p "$OUT"
 DOCS="LICENSE NOTICE.md"
 
 # Server
@@ -35,9 +41,10 @@ tar -C "$STAGE/cli-lin" -xzf build/linux/out/beamdisc-linux-x64.tar.gz
 mv "$STAGE/cli-lin/beamdisc-linux-x64" "$STAGE/cli-lin/BeamDisc"
 cp $DOCS "$STAGE/cli-lin/BeamDisc/"
 (cd "$STAGE/cli-lin" && python -I "$ROOT/build/tarball.py" "$OUT/BeamDisc-Client-$V-linux-x64.tar.gz" BeamDisc)
-# Android: named by the processor type (ABI) it holds code for, so nobody
-# takes an arm64-v8a build for a universal one.
-cp build/android/out/beamdisc-android.apk "$OUT/BeamDisc-Client-$V-android-arm64-v8a.apk"
+# Android: each release APK is named for its ABI.
+for abi in "${android_abis[@]}"; do
+  cp "build/android/out/beamdisc-android-$abi.apk" "$OUT/BeamDisc-Client-$V-android-$abi.apk"
+done
 
 # Source: BeamDisc itself, at the tag
 git archive --format=tar.gz --prefix="BeamDisc-$V/" -o "$OUT/BeamDisc-$V-source.tar.gz" "v$V"
