@@ -11,6 +11,12 @@ WORK=$OUT/work
 mkdir -p "$PREFIX" "$WORK"
 export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
 JOBS=$(nproc)
+# System headers with assert() put their own full path in the binary, which
+# can hold the name of whoever builds it: cut it down to /ucrt64.
+HDR=$(echo '#include <assert.h>' | gcc -E - | tr '\\' '/' | sed -n 's|^# [0-9]* "\(.*\)/[^/]*/assert.h".*|\1|p' | head -1)
+[ -n "$HDR" ] || { echo "can't tell where the system headers are"; exit 1; }
+HDR=$(sed 's|//*|/|g' <<<"$HDR")
+export CFLAGS="${CFLAGS:-} -fmacro-prefix-map=$HDR=/ucrt64" CXXFLAGS="${CXXFLAGS:-} -fmacro-prefix-map=$HDR=/ucrt64"
 
 build() { # name, srcdir, meson options...
   local name=$1 src=$2; shift 2
