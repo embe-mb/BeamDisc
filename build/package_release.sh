@@ -63,8 +63,8 @@ Third-party source code built into BeamDisc $V, as build/fetch_sources.sh
 fetches it: mpv, libdvdnav and FFmpeg with the patches in patches/ applied,
 and libbluray (with libudfread), libdvdread, libplacebo, SDL, FreeType,
 FriBidi, HarfBuzz and libass unchanged. The original tarballs are included
-as downloaded. The media_kit_video and media_kit_libs_android_video plugins
-are part of BeamDisc's own source (client/third_party). Build
+as downloaded. The media_kit, media_kit_video and media_kit_libs_android_video
+packages are part of BeamDisc's own source (client/third_party). Build
 scripts are in BeamDisc's own source archive (build/).
 TXT
 (cd "$STAGE/tp" && python -I "$ROOT/build/tarball.py" "$OUT/BeamDisc-$V-third-party-source.tar.xz" "BeamDisc-$V-third-party-source")

@@ -6,6 +6,7 @@ import '../api.dart';
 import '../licenses.dart';
 import '../metadata/matcher.dart';
 import '../metadata/tmdb.dart';
+import '../android_video.dart';
 import '../settings.dart';
 import '../widgets/controls_guide.dart';
 import '../window.dart';
@@ -129,6 +130,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool get _admin => widget.api.isAdmin;
   bool get _phone => Platform.isAndroid || Platform.isIOS;
 
+  /// An Android TV device: it can switch its refresh rate (see below).
+  bool _television = false;
+
   @override
   void initState() {
     super.initState();
@@ -136,6 +140,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _init() async {
+    _television = await androidIsTelevision();
     final d = await _Draft.load();
     if (!mounted) return;
     setState(() {
@@ -426,13 +431,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
               'that would otherwise judder when the two rates do not divide evenly (an NTSC DVD on a 75 Hz monitor). '
               'The screen is never switched.'),
         ),
-        if (Platform.isWindows)
+        if (Platform.isWindows || _television)
           SwitchListTile(
             value: d.matchRefresh,
             onChanged: (v) => _edit((d) => d.matchRefresh = v),
             title: const Text("Also switch the screen's refresh rate"),
-            subtitle: const Text('On screens below 100 Hz, changes to a rate that suits the disc while it plays, then '
-                'back. The screen goes black for a moment at each switch.'),
+            subtitle: Text(_television
+                ? 'Changes the TV to a rate that suits the disc while it plays (24 Hz for a film Blu-ray), then '
+                    'back. The picture goes black for a moment at each switch.'
+                : 'On screens below 100 Hz, changes to a rate that suits the disc while it plays, then '
+                    'back. The screen goes black for a moment at each switch.'),
           ),
       ]),
       _Section(icon: Icons.subtitles_outlined, title: 'Subtitles', children: [

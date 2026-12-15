@@ -1,0 +1,190 @@
+From: BeamDisc <noreply@beamdisc>
+Subject: [PATCH] native player: property calls without blocking the app
+
+media_kit 1.2.6. setProperty, getProperty and observed properties called
+libmpv synchronously from the app's main thread. A synchronous call waits
+for mpv's core; the core can be waiting for the video output; and on
+Android the video output waits for the main thread, which takes the frames
+it drew (Flutter's image reader is served there). Once all three wait,
+the app freezes and Android closes it. A disc's jump to its menu after a
+skip (a slow core step, with the picture still being drawn) set it off.
+
+- setProperty and getProperty use mpv's asynchronous calls; getProperty's
+  answer comes with MPV_EVENT_GET_PROPERTY_REPLY ("" when unavailable, as
+  before). Requests still open when the player is disposed answer "".
+- Observed properties are observed as strings, so the value comes with the
+  event instead of being read back. Their listeners run in order but no
+  longer hold up the event loop: a listener waiting for an answer from mpv
+  gets it through the events.
+- mpv_terminate_destroy runs in a short-lived isolate.
+
+---
+diff --git a/lib/src/player/native/player/real.dart b/lib/src/player/native/player/real.dart
+index 21799fe..b71e182 100644
+--- a/lib/src/player/native/player/real.dart
++++ b/lib/src/player/native/player/real.dart
+@@ -7,6 +7,7 @@ import 'dart:async';
+ import 'dart:collection';
+ import 'dart:ffi';
+ import 'dart:io';
++import 'dart:isolate';
+ import 'dart:typed_data';
+ import 'package:image/image.dart';
+ import 'package:meta/meta.dart';
+@@ -64,6 +65,12 @@ void nativeEnsureInitialized({String? libmpv}) {
+   });
+ }
+ 
++/// Destroys an mpv handle, given the library's path and the handle's address.
++void _terminateDestroy((String, int) args) {
++  generated.MPV(DynamicLibrary.open(args.$1))
++      .mpv_terminate_destroy(Pointer.fromAddress(args.$2));
++}
++
+ /// {@template native_player}
+ ///
+ /// NativePlayer
+@@ -98,13 +105,20 @@ class NativePlayer extends PlatformPlayer {
+       await stop(notify: false, synchronized: false);
+ 
+       disposed = true;
++      for (final c in _getPropertyRequests.values) {
++        c.complete("");
++      }
++      _getPropertyRequests.clear();
+ 
+       await super.dispose();
+ 
+       Initializer(mpv).dispose(ctx);
+ 
++      // Away from this thread: it waits for mpv to finish (see [setProperty]).
++      final address = ctx.address;
++      final path = NativeLibrary.path;
+       Future.delayed(const Duration(seconds: 5), () {
+-        mpv.mpv_terminate_destroy(ctx);
++        Isolate.spawn(_terminateDestroy, (path, address));
+       });
+     }
+ 
+@@ -1234,15 +1248,10 @@ class NativePlayer extends PlatformPlayer {
+       await waitForVideoControllerInitializationIfAttached;
+     }
+ 
+-    final name = property.toNativeUtf8();
+-    final data = value.toNativeUtf8();
+-    mpv.mpv_set_property_string(
+-      ctx,
+-      name.cast(),
+-      data.cast(),
+-    );
+-    calloc.free(name);
+-    calloc.free(data);
++    // Asynchronous, as every call from here must be: a synchronous one
++    // waits for mpv's core, which can be waiting for the video output,
++    // which on Android waits for this thread to take the frames it drew.
++    await _setPropertyString(property, value);
+   }
+ 
+   /// Retrieves the value of a property from the internal libmpv instance of this [Player].
+@@ -1265,17 +1274,22 @@ class NativePlayer extends PlatformPlayer {
+       await waitForVideoControllerInitializationIfAttached;
+     }
+ 
++    // Asynchronous: see [setProperty].
++    final requestNumber = _asyncRequestNumber++;
++    final completer = _getPropertyRequests[requestNumber] = Completer<String>();
+     final name = property.toNativeUtf8();
+-    final value = mpv.mpv_get_property_string(ctx, name.cast());
+-    if (value != nullptr) {
+-      final result = value.cast<Utf8>().toDartString();
+-      calloc.free(name);
+-      mpv.mpv_free(value.cast());
+-
+-      return result;
++    final immediate = mpv.mpv_get_property_async(
++      ctx,
++      requestNumber,
++      name.cast(),
++      generated.mpv_format.MPV_FORMAT_STRING,
++    );
++    calloc.free(name);
++    if (immediate < 0) {
++      _getPropertyRequests.remove(requestNumber);
++      return "";
+     }
+-
+-    return "";
++    return completer.future;
+   }
+ 
+   /// Observes property for the internal libmpv instance of this [Player].
+@@ -1313,7 +1327,7 @@ class NativePlayer extends PlatformPlayer {
+       ctx,
+       reply,
+       name.cast(),
+-      generated.mpv_format.MPV_FORMAT_NONE,
++      generated.mpv_format.MPV_FORMAT_STRING,
+     );
+     calloc.free(name);
+   }
+@@ -1445,6 +1459,21 @@ class NativePlayer extends PlatformPlayer {
+         completer.complete(event.ref.error);
+       }
+     }
++    if (event.ref.event_id ==
++        generated.mpv_event_id.MPV_EVENT_GET_PROPERTY_REPLY) {
++      final completer = _getPropertyRequests.remove(event.ref.reply_userdata);
++      if (completer != null) {
++        final prop = event.ref.data.cast<generated.mpv_event_property>();
++        var value = "";
++        if (event.ref.error >= 0 &&
++            prop.ref.format == generated.mpv_format.MPV_FORMAT_STRING) {
++          value = prop.ref.data.cast<Pointer<Utf8>>().value.toDartString();
++        }
++        completer.complete(value);
++      }
++      // An unavailable property is an ordinary answer, not an error to log.
++      return;
++    }
+     if (event.ref.event_id == generated.mpv_event_id.MPV_EVENT_COMMAND_REPLY) {
+       final completer = _commandRequests.remove(event.ref.reply_userdata);
+       if (completer == null) {
+@@ -2049,19 +2078,21 @@ class NativePlayer extends PlatformPlayer {
+         }
+       }
+       if (observed.containsKey(prop.ref.name.cast<Utf8>().toDartString())) {
+-        if (prop.ref.format == generated.mpv_format.MPV_FORMAT_NONE) {
++        if (prop.ref.format == generated.mpv_format.MPV_FORMAT_STRING) {
+           final fn = observed[prop.ref.name.cast<Utf8>().toDartString()];
+           if (fn != null) {
+-            final data = mpv.mpv_get_property_string(ctx, prop.ref.name);
+-            if (data != nullptr) {
++            final value =
++                prop.ref.data.cast<Pointer<Utf8>>().value.toDartString();
++            // In order, but without holding up the events: a listener that
++            // waits for an answer from mpv gets it through them.
++            _observedQueue = _observedQueue.then((_) async {
+               try {
+-                await fn.call(data.cast<Utf8>().toDartString());
++                await fn.call(value);
+               } catch (exception, stacktrace) {
+                 print(exception);
+                 print(stacktrace);
+               }
+-              mpv.mpv_free(data.cast());
+-            }
++            });
+           }
+         }
+       }
+@@ -2535,6 +2566,10 @@ class NativePlayer extends PlatformPlayer {
+   int _asyncRequestNumber = 0;
+   final Map<int, Completer<int>> _setPropertyRequests = {};
+   final Map<int, Completer<int>> _commandRequests = {};
++  final Map<int, Completer<String>> _getPropertyRequests = {};
++
++  /// Observed-property listeners, run one after another.
++  Future<void> _observedQueue = Future.value();
+ 
+   Future<void> _setProperty(String name, int format, Pointer<Void> data) async {
+     final requestNumber = _asyncRequestNumber++;

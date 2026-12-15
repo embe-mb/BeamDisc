@@ -91,6 +91,10 @@ class VideoOutput {
   int64_t GetVideoHeight();
 
   std::optional<int64_t> height_ = std::nullopt;
+  // BeamDisc: the picture size |Render| last asked to be resized to, so
+  // that it asks once per change (see |Render|).
+  int64_t recheck_width_ = 0;
+  int64_t recheck_height_ = 0;
   std::optional<int64_t> width_ = std::nullopt;
   VideoOutputConfiguration configuration_ = VideoOutputConfiguration{};
 

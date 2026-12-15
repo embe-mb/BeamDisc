@@ -3,6 +3,9 @@
 library;
 
 import 'dart:ffi' show Abi;
+import 'dart:io' show Platform;
+
+import 'package:flutter/services.dart';
 
 import 'api.dart' show DiscKind;
 import 'refresh_match.dart' show cadenceCost;
@@ -10,6 +13,23 @@ import 'refresh_match.dart' show cadenceCost;
 /// Whether this is the 32-bit build: the one streaming sticks and older TV
 /// boxes run, with slow processors and graphics.
 bool get isArm32 => Abi.current() == Abi.androidArm;
+
+Future<bool>? _television;
+
+/// Whether this is an Android TV device (Google TV, a TV box or stick).
+/// A TV's screen goes dark for a moment when its refresh rate changes; a
+/// phone's doesn't.
+Future<bool> androidIsTelevision() => _television ??= () async {
+      if (!Platform.isAndroid) return false;
+      try {
+        return await const MethodChannel('app.beamdisc.beamdisc/android_tv').invokeMethod<bool>('isTelevision') ??
+            false;
+      } on PlatformException {
+        return false;
+      } on MissingPluginException {
+        return false;
+      }
+    }();
 
 /// Options to set after the video output exists and before the disc loads.
 Map<String, String> androidVideoOptions({required DiscKind kind, required bool arm32}) => {
@@ -36,7 +56,8 @@ Map<String, String> androidVideoOptions({required DiscKind kind, required bool a
 
 /// The display mode (from [modes], id and refresh rate) that shows [fps]
 /// evenly, or null to leave the screen as it is. Phones switch between
-/// their own rates without the screen going dark, so this needs no setting.
+/// their own rates without the screen going dark, so they need no setting;
+/// a TV switches only with Settings › Video › switch the refresh rate.
 /// [prefer] (a developer aid) picks a rate outright.
 int? pickAndroidMode({required double fps, required List<(int, double)> modes, double? prefer}) {
   if (prefer != null) {

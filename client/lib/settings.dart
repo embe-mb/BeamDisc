@@ -150,8 +150,9 @@ class VideoPrefs {
   static const _kSmooth = 'video.smoothMotion';
 
   /// Switch the screen's refresh rate to suit the disc while it plays
-  /// (refresh_match.dart). Windows only; off unless chosen (the screen goes
-  /// black for a moment at each switch). Developer aid:
+  /// (refresh_match.dart). Windows and Android TV; off unless chosen (the
+  /// screen goes black for a moment at each switch). Phones switch without
+  /// asking (android_video.dart). Developer aid:
   /// BEAMDISC_MATCH_REFRESH=0|1 overrides it.
   static Future<bool> matchRefresh() async {
     final env = devEnv['BEAMDISC_MATCH_REFRESH'];

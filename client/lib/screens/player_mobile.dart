@@ -12,7 +12,10 @@ extension _MobileUi on _PlayerScreenState {
       return Stack(children: [
         Positioned.fill(
           child: _picture(
-            onTap: _tap,
+            onTap: _mobileTap,
+            onLongPressStart: (d) => _steerStart(d.localPosition),
+            onLongPressMoveUpdate: (d) => _steerMove(d.offsetFromOrigin),
+            onLongPressEnd: (_) => _steerEnd(),
             // The position is kept in the state: the player redraws
             // between the two taps, and a local here was lost with it.
             onDoubleTapDown: dbl ? (d) => _doubleTapAt = d.localPosition : null,
@@ -27,6 +30,13 @@ extension _MobileUi on _PlayerScreenState {
             child: Container(color: Colors.black38),
           ),
         ),
+        // Light spreading from a hold that took up a disc menu (Android).
+        for (final r in _ripples)
+          Positioned(
+            left: r.$2.dx - _HoldRipple.reach,
+            top: r.$2.dy - _HoldRipple.reach,
+            child: _HoldRipple(key: ValueKey(r.$1), onDone: () => _set(() => _ripples.remove(r))),
+          ),
         if (_loading) _spinner(),
         if (_seekFlash != null) _mobileSeekFlash(),
         if (_fatal != null) _errorBanner(),
@@ -40,6 +50,81 @@ extension _MobileUi on _PlayerScreenState {
         ),
       ]);
     });
+  }
+
+  // ---- hold and slide on a disc menu ----------------------------------------
+
+  /// How far a finger slides for one step of the menu's highlight.
+  static const double _steerStep = 56;
+
+  void _steerStart(Offset at) {
+    if (!_menu) {
+      // Out of a menu a hold shows the controls (on a Blu-ray film a tap
+      // opens the pop-up menu instead).
+      _showControls();
+      return;
+    }
+    // Android's long-press feedback, and light spreading from the finger:
+    // steering has begun.
+    HapticFeedback.vibrate();
+    _set(() {
+      _steering = true;
+      _steerLeft = Offset.zero;
+      if (Platform.isAndroid) _ripples.add((++_rippleCount, at));
+    });
+    _lastSteer = Offset.zero;
+  }
+
+  void _steerMove(Offset fromStart) {
+    if (!_steering || !_menu) return;
+    _steerLeft += fromStart - _lastSteer;
+    _lastSteer = fromStart;
+    // One axis at a time, the one the finger moved along most.
+    while (_steerLeft.dx.abs() >= _steerStep || _steerLeft.dy.abs() >= _steerStep) {
+      final horizontal = _steerLeft.dx.abs() >= _steerLeft.dy.abs();
+      final String dir;
+      if (horizontal) {
+        dir = _steerLeft.dx > 0 ? 'right' : 'left';
+        _steerLeft = Offset(_steerLeft.dx - _steerStep * _steerLeft.dx.sign, 0);
+      } else {
+        dir = _steerLeft.dy > 0 ? 'down' : 'up';
+        _steerLeft = Offset(0, _steerLeft.dy - _steerStep * _steerLeft.dy.sign);
+      }
+      _nav(dir);
+      // Each step is a press of a virtual arrow button: Android's keyboard
+      // tap, as a keyboard gives for each letter.
+      HapticFeedback.mediumImpact();
+      if (!_steered) _set(() => _steered = true);
+    }
+  }
+
+  void _steerEnd() {
+    if (!_steering) return;
+    _set(() => _steering = false);
+  }
+
+  /// A tap: on a disc menu (Android), it chooses the highlighted button,
+  /// wherever it lands; hold and slide moves the highlight. Blu-ray film:
+  /// the pop-up menu. Otherwise as before: a button under the finger, or
+  /// the controls.
+  void _mobileTap(Offset p, Size box) {
+    if (_menu && (_steered || Platform.isAndroid)) {
+      _set(() => _steered = false);
+      // The virtual OK button.
+      HapticFeedback.mediumImpact();
+      _nav('select');
+      return;
+    }
+    if (_isBluray && !_menu && _programme && !_controls) {
+      _nav('popup');
+      // A disc without a pop-up menu: show the controls after all.
+      _popupWait?.cancel();
+      _popupWait = Timer(const Duration(milliseconds: 700), () {
+        if (mounted && !_menu) _showControls();
+      });
+      return;
+    }
+    _tap(p, box);
   }
 
   void _mobileDoubleTap(Offset? at, double width) {
@@ -106,7 +191,7 @@ extension _MobileUi on _PlayerScreenState {
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                     decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(20)),
-                    child: const Text('Disc menu: tap an option', style: TextStyle(color: Colors.white, fontSize: 13)),
+                    child: Text(Platform.isAndroid ? 'Disc menu: hold and slide to move, tap to choose' : 'Disc menu: tap an option, or hold and slide', style: const TextStyle(color: Colors.white, fontSize: 13)),
                   ),
                 if (_programme) ...[
                   // DVD: Top menu = the disc's title menu, Root menu = the
@@ -192,3 +277,97 @@ extension _MobileUi on _PlayerScreenState {
               },
       );
 }
+
+/// Rings of light spreading from where a hold took up a disc menu, like
+/// ripples on water. It runs once and then removes itself.
+class _HoldRipple extends StatefulWidget {
+  const _HoldRipple({super.key, required this.onDone});
+
+  final VoidCallback onDone;
+
+  /// How far the outermost ring spreads (logical pixels).
+  static const double reach = 120;
+
+  @override
+  State<_HoldRipple> createState() => _HoldRippleState();
+}
+
+class _HoldRippleState extends State<_HoldRipple> with SingleTickerProviderStateMixin {
+  late final AnimationController _t = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1100),
+  )..forward().whenComplete(widget.onDone);
+
+  @override
+  void dispose() {
+    _t.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => IgnorePointer(
+        child: RepaintBoundary(
+          child: CustomPaint(
+            size: const Size.square(_HoldRipple.reach * 2),
+            painter: _RipplePainter(_t),
+          ),
+        ),
+      );
+}
+
+class _RipplePainter extends CustomPainter {
+  _RipplePainter(this.t) : super(repaint: t);
+
+  final Animation<double> t;
+
+  /// Three rings, each starting a little after the one before.
+  static const _rings = 3;
+  static const _stagger = 0.16;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final c = size.center(Offset.zero);
+    final v = t.value;
+    // A soft glow under the finger, fading as the rings leave it.
+    final glow = (1 - v / 0.5).clamp(0.0, 1.0);
+    if (glow > 0) {
+      canvas.drawCircle(
+        c,
+        28 + 14 * v,
+        Paint()
+          ..color = Colors.white.withValues(alpha: 0.22 * glow)
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 18),
+      );
+    }
+    for (var i = 0; i < _rings; i++) {
+      final p = ((v - i * _stagger) / (1 - (_rings - 1) * _stagger)).clamp(0.0, 1.0);
+      if (p <= 0 || p >= 1) continue;
+      final spread = Curves.easeOutCubic.transform(p);
+      final radius = 12 + (_HoldRipple.reach - 16) * spread;
+      final fade = (1 - p) * (1 - p);
+      final width = 4.5 - 3.5 * spread;
+      // A wide blurred halo and a thin bright line: light rather than paint.
+      canvas.drawCircle(
+        c,
+        radius,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = width * 3
+          ..color = const Color(0xFFBFE6FF).withValues(alpha: 0.28 * fade)
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 6),
+      );
+      canvas.drawCircle(
+        c,
+        radius,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = width
+          ..color = Colors.white.withValues(alpha: 0.7 * fade),
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_RipplePainter old) => old.t != t;
+}
+

@@ -4,7 +4,7 @@ import 'dart:io' show Platform;
 import 'dart:math' show max;
 import 'dart:ui' show ImageFilter;
 
-import 'package:flutter/gestures.dart' show PointerScrollEvent;
+import 'package:flutter/gestures.dart' show LongPressGestureRecognizer, PointerScrollEvent;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -210,6 +210,22 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// Where the second tap of a double-tap went down (mobile layout).
   Offset? _doubleTapAt;
 
+  /// Touch: hold on a disc menu, then slide, to move its highlight a button
+  /// at a time (for menus whose buttons are too small to tap); a tap then
+  /// chooses the highlighted one (player_mobile.dart).
+  bool _steering = false; // finger down, steering
+  bool _steered = false; // the highlight was steered: the next tap chooses
+  Offset _steerLeft = Offset.zero; // movement not yet turned into a step
+  Offset _lastSteer = Offset.zero; // the finger's offset at the last update
+
+  /// Blu-ray on touch: a tap during the film opens the pop-up menu; this
+  /// waits to see whether the disc has one, else shows the controls.
+  Timer? _popupWait;
+
+  /// Hold ripples on show (mobile, Android): an id and where the finger was.
+  final List<(int, Offset)> _ripples = [];
+  int _rippleCount = 0;
+
   /// The position the screen was last drawn with.
   Duration _drawnPos = Duration.zero;
   Duration _dur = Duration.zero;
@@ -378,7 +394,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
     await _watch('disc-menu-active', (v) async {
       final menu = v == 'yes';
       if (menu == _menu) return;
-      _set(() => _menu = menu);
+      _set(() {
+        _menu = menu;
+        _steering = _steered = false;
+      });
+      if (menu) _popupWait?.cancel();
       _maybeOfferNext();
       if (_subsOff) _mpv.setProperty('sid', menu ? 'auto' : 'no');
       _applySubLayout(menu: menu);
@@ -523,16 +543,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
   }
 
-  /// Android: while a disc plays, draw on every screen refresh. mpv hands
-  /// each video frame to Flutter, which is otherwise idle between frames;
+  /// Android and Linux: while a disc plays, draw on every screen refresh.
+  /// mpv hands each video frame to Flutter, which is otherwise idle between
+  /// frames;
   /// waking it up takes a varying part of a refresh, so a film frame meant
   /// for 2 refreshes (a DVD's 3:2 cadence: 2, 3, 2, 3) could stay for 1 or
   /// 4, a visible judder. Drawing every refresh picks up each frame at the
   /// next one. Measured on a 60 Hz phone screen: 135 of 144 film frames held
   /// for their 2 or 3 refreshes, against 85 when idle between frames. Stops
-  /// while paused (nothing new to show).
+  /// while paused (nothing new to show). Windows needs none of this: its
+  /// video output is paced to the monitor's own refresh.
   void _keepDrawing() {
-    if (!Platform.isAndroid || _drawing || !_playing || !mounted) return;
+    if (!(Platform.isAndroid || Platform.isLinux) || _drawing || !_playing || !mounted) return;
     _drawing = true;
     SchedulerBinding.instance.scheduleFrameCallback(_drawFrame);
     SchedulerBinding.instance.scheduleFrame();
@@ -540,8 +562,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   bool _drawing = false;
 
-  /// Developer aid: BEAMDISC_ANDROID_IDLE=1 draws only when needed, as before.
-  static final _idleBetweenFrames = devEnv['BEAMDISC_ANDROID_IDLE'] == '1';
+  /// Developer aid: BEAMDISC_IDLE_BETWEEN_FRAMES=1 draws only when needed,
+  /// as before.
+  static final _idleBetweenFrames = devEnv['BEAMDISC_IDLE_BETWEEN_FRAMES'] == '1';
 
   void _drawFrame(Duration _) {
     if (!mounted || !_playing || _idleBetweenFrames) {
@@ -576,6 +599,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _androidModeFps = fps;
     final prefer = double.tryParse(devEnv['BEAMDISC_ANDROID_HZ'] ?? '');
     if (prefer == 0) return;
+    // A TV's picture goes dark for a moment at each switch: only when asked.
+    if (prefer == null && await androidIsTelevision() && !await VideoPrefs.matchRefresh()) return;
     try {
       final list = await _androidWindow.invokeMethod<List<Object?>>('displayModes') ?? const [];
       final modes = [
@@ -1317,6 +1342,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _skipTimer?.cancel();
     _tvHide?.cancel();
     _seekFlashTimer?.cancel();
+    _popupWait?.cancel();
     _statsTimer?.cancel();
     if (devEnv['BEAMDISC_STATS'] == '1') SchedulerBinding.instance.removeTimingsCallback(_countFrames);
     // The next disc's player keeps the window as it is.
@@ -1402,7 +1428,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   /// The picture, with mouse/touch going to disc menus.
-  Widget _picture({required void Function(Offset, Size) onTap, VoidCallback? onDoubleTap, GestureTapDownCallback? onDoubleTapDown}) {
+  Widget _picture(
+      {required void Function(Offset, Size) onTap,
+      VoidCallback? onDoubleTap,
+      GestureTapDownCallback? onDoubleTapDown,
+      GestureLongPressStartCallback? onLongPressStart,
+      GestureLongPressMoveUpdateCallback? onLongPressMoveUpdate,
+      GestureLongPressEndCallback? onLongPressEnd}) {
     return LayoutBuilder(builder: (context, c) {
       final box = Size(c.maxWidth, c.maxHeight);
       if (box != _pictureBox) {
@@ -1420,16 +1452,43 @@ class _PlayerScreenState extends State<PlayerScreen> {
           onTapUp: (e) => onTap(e.localPosition, box),
           onDoubleTapDown: onDoubleTapDown,
           onDoubleTap: onDoubleTap,
-          child: Video(
-            controller: _video,
-            controls: NoVideoControls,
-            fill: Colors.black,
-            // mpv draws subtitles and menu highlights (see _start).
-            subtitleViewConfiguration: const SubtitleViewConfiguration(visible: false),
+          child: _quickHold(
+            onLongPressStart: onLongPressStart,
+            onLongPressMoveUpdate: onLongPressMoveUpdate,
+            onLongPressEnd: onLongPressEnd,
+            child: Video(
+              controller: _video,
+              controls: NoVideoControls,
+              fill: Colors.black,
+              // mpv draws subtitles and menu highlights (see _start).
+              subtitleViewConfiguration: const SubtitleViewConfiguration(visible: false),
+            ),
           ),
         ),
       );
     });
+  }
+
+  /// A hold that registers after a quarter of a second rather than
+  /// Flutter's usual half: steering a disc menu should feel immediate.
+  Widget _quickHold(
+      {required Widget child,
+      GestureLongPressStartCallback? onLongPressStart,
+      GestureLongPressMoveUpdateCallback? onLongPressMoveUpdate,
+      GestureLongPressEndCallback? onLongPressEnd}) {
+    if (onLongPressStart == null) return child;
+    return RawGestureDetector(
+      gestures: {
+        LongPressGestureRecognizer: GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+          () => LongPressGestureRecognizer(duration: const Duration(milliseconds: 250)),
+          (r) => r
+            ..onLongPressStart = onLongPressStart
+            ..onLongPressMoveUpdate = onLongPressMoveUpdate
+            ..onLongPressEnd = onLongPressEnd,
+        ),
+      },
+      child: child,
+    );
   }
 
   Widget _spinner() => const IgnorePointer(child: Center(child: CircularProgressIndicator()));

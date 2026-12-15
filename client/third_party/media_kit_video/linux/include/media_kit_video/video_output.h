@@ -108,4 +108,10 @@ gint64 video_output_get_texture_id(VideoOutput* self);
 
 void video_output_notify_texture_update(VideoOutput* self);
 
+/**
+ * @brief BeamDisc: asks Flutter for another frame of the video's texture
+ * (hardware path), as mpv's own update callback does. Any thread.
+ */
+void video_output_request_frame(VideoOutput* self);
+
 #endif  // VIDEO_OUTPUT_H_

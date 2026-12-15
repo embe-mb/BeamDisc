@@ -88,14 +88,18 @@ class AndroidVideoController extends PlatformVideoController {
   /// landscape, scaling the video itself and adding black bars: sharper
   /// than drawing at the video's own size for Flutter to stretch, and the
   /// output never changes size when a disc's picture changes shape (each
-  /// change made a new output, see [widListener]).
+  /// change made a new output, see [widListener]). At most 1920x1080: a 4K
+  /// TV box would otherwise draw four times the pixels on a weak graphics
+  /// chip, for pictures no larger than 1080p, and the TV upscales anyway.
   static Size outputSize() {
     const fallback = Size(1920, 1080);
     final views = WidgetsBinding.instance.platformDispatcher.views;
     if (views.isEmpty) return fallback;
     final d = views.first.display.size;
     if (d.shortestSide < 16) return fallback;
-    return Size(d.longestSide.roundToDouble(), d.shortestSide.roundToDouble());
+    final long = d.longestSide, short = d.shortestSide;
+    final scale = [1.0, 1920 / long, 1080 / short].reduce((a, b) => a < b ? a : b);
+    return Size((long * scale).roundToDouble(), (short * scale).roundToDouble());
   }
 
   /// [StreamSubscription] for listening to video [Rect].

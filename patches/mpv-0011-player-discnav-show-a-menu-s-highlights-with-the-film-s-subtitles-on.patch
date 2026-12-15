@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 00:00:00 +0000
+Subject: [PATCH] player/discnav: show a menu's highlights with the film's
+ subtitles on
+
+A DVD menu's buttons are drawn in the subpicture stream the disc chose for
+the menu. The menu code switched to that stream only when no dvd_subtitle
+track was active, so with the film's subtitles on (picked in the disc's
+own setup menu, say, stream 0x21) a menu drawn in stream 0x20 kept showing
+0x21: it could still be worked, but its buttons had no highlight.
+
+Switch to the stream libdvdnav names (in a menu, the menu's own) unless it
+is already the active track. The film's track comes back when the menu
+closes, as before.
+---
+ player/discnav.c | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/player/discnav.c b/player/discnav.c
+index 1e7fefd..353440c 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -492,14 +492,18 @@ static void ensure_menu_sub_selection(struct MPContext *mpctx,
+         // reopens) can change the sub under us.
+         if (st->menu_selected_track && cur == st->menu_selected_track)
+             return;
+-        // A dvd_subtitle track is already active; nothing to force.
+-        if (is_dvd_sub_track(cur))
+-            return;
+         if (mpctx->opts->stream_id[0][STREAM_SUB] == -2)
+             return;
+-        // A title's buttons are drawn in the subpicture stream the disc chose.
+-        struct track *pick = !nav->menu_in_title ? NULL :
++        // The buttons are drawn in the subpicture stream the disc chose: in
++        // a menu libdvdnav names the menu's own stream, in a title worked
++        // with buttons the title's. A dvd_subtitle track that is already
++        // active is not enough: with the film's subtitles on (Japanese,
++        // say, stream 0x21), a menu drawn in 0x20 kept showing 0x21 and
++        // its buttons had no highlight.
++        struct track *pick =
+             find_track_by_demuxer_id(mpctx, STREAM_SUB, nav->active_sub_id);
++        if (is_dvd_sub_track(cur) && (!pick || cur == pick))
++            return;
+         for (int n = 0; n < mpctx->num_tracks && !pick; n++) {
+             if (is_dvd_sub_track(mpctx->tracks[n])) {
+                 pick = mpctx->tracks[n];

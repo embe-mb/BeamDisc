@@ -42,9 +42,14 @@ void ANGLESurfaceManager::SetSize(int32_t width, int32_t height) {
   if (width == width_ && height == height_) {
     return;
   }
+  // BeamDisc: under the same lock as |Read|, which Flutter's raster thread
+  // calls to copy the picture out: the textures are rebuilt here, and a copy
+  // from (or into) a texture being released crashed the app.
+  ::WaitForSingleObject(mutex_, INFINITE);
   width_ = width;
   height_ = height;
   Create();
+  ::ReleaseMutex(mutex_);
 }
 
 void ANGLESurfaceManager::Draw(std::function<void()> callback) {

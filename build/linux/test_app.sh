@@ -14,7 +14,7 @@ code=$(tr -d '\n' <"$D/setup-code.txt")
 api=http://127.0.0.1:18090/api/v1
 tok=$(curl -s -X POST --data-urlencode "code=$code" --data-urlencode name=Tester --data-urlencode password=testpass123 $api/auth/setup \
   | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
-curl -s -X POST -H "Authorization: Bearer $tok" --data-urlencode name=Test --data-urlencode path=/media/discs $api/libraries; echo
+curl -s -X POST -H "Authorization: Bearer $tok" --data-urlencode name=Test --data-urlencode kind=movies --data-urlencode path=/media/discs $api/libraries; echo
 sleep 6
 curl -s -H "Authorization: Bearer $tok" $api/discs | python3 -c '
 import sys,json

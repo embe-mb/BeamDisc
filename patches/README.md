@@ -314,6 +314,16 @@ highlight showed and nothing could be pressed.
 The button data read is what libdvdnav already parsed, with the button count
 clamped as for menus.
 
+## mpv-0011: a menu's highlights with the film's subtitles on
+
+A DVD menu's buttons are drawn in the subpicture stream the disc chose for
+the menu. mpv switched to that stream only when no DVD subtitle track was on,
+so with the film's subtitles turned on (in the disc's own setup menu, say),
+the menu kept showing the film's subtitle stream: it could still be worked,
+but its buttons had no highlight. It now switches to the stream libdvdnav
+names for the menu unless that one is already on; the film's track comes
+back when the menu closes.
+
 ## media_kit_video-0001: Linux video drawn with the GPU again
 
 Since Flutter 3.38, no EGL context is current on the thread where
@@ -337,7 +347,8 @@ media_kit_video release includes the fix.
 
 media_kit_video 2.0.1 drew Android video at the video's own size and
 left Flutter to stretch it; mpv now draws at the screen's full size
-(landscape) and scales the video itself, which is sharper and keeps the
+(landscape, at most 1920x1080, which spares a 4K TV box's graphics chip)
+and scales the video itself, which is sharper and keeps the
 output's size fixed when a disc's picture changes shape (each change used
 to make a new output).
 
@@ -347,3 +358,35 @@ follow the position of a disc loaded with `loadfile`, so that was always
 (libdvdnav logged "previous chapter failed" for each). The picture is now
 refreshed only when an output was shown before (coming back from the
 background), with a relative seek of 0.
+
+## media_kit_video-0004: Windows and Linux resize the video texture safely and on time
+
+On Windows the app could crash as a disc's picture changed shape (a 4:3
+menu, then a 16:9 film). A new texture's id was published before its
+entry was stored, and Flutter's raster thread, looking the texture up in
+that moment, hit an exception that ended the program. The Direct3D
+textures were also rebuilt without the lock the raster thread takes to
+copy the picture out. The id now changes under the same lock as the
+entries, the lookups can't throw, and the rebuild takes the copy's lock.
+
+On Windows and Linux the texture's size was checked only before a frame
+was drawn. mpv can report a new size just after, and a still picture (a
+disc's menu) has no next frame, so a 4:3 menu after a 16:9 film stayed in
+the film's texture, shrunk inside black bars. The size is now checked
+again after each frame; if it's wrong, the texture is resized and the
+frame drawn again, once per change.
+
+## media_kit-0001: property calls without blocking the app
+
+media_kit 1.2.6, vendored as `client/third_party/media_kit`. Its
+`setProperty`, `getProperty` and observed properties called libmpv
+synchronously from the app's main thread, and a synchronous call waits for
+mpv's core. On Android that could close a circle: the core waited for the
+video output (a window title or format change), the video output waited
+for a free picture buffer, and Flutter frees those buffers on the main
+thread, which was waiting for the core. The app froze and Android closed
+it; skipping to Cars' menu did it reliably. The calls now use mpv's
+asynchronous API, observed values come with their events, observed
+listeners no longer hold up the event loop, and `mpv_terminate_destroy`
+runs in a short-lived isolate. Every client gets it, and the user
+interface no longer stalls while mpv is busy.

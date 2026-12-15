@@ -97,6 +97,9 @@ struct _TextureGL {
   EGLImageKHR egl_image;     // EGLImage for sharing between contexts
   guint32 current_width;
   guint32 current_height;
+  // BeamDisc: the picture size a redraw was last asked for (see below)
+  gint32 recheck_width;
+  gint32 recheck_height;
   VideoOutput* video_output;
 };
 
@@ -110,6 +113,8 @@ static void texture_gl_init(TextureGL* self) {
   self->egl_image = EGL_NO_IMAGE_KHR;
   self->current_width = 1;
   self->current_height = 1;
+  self->recheck_width = 0;
+  self->recheck_height = 0;
   self->video_output = NULL;
 }
 
@@ -307,6 +312,26 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
     
     // Restore Flutter's context
     eglMakeCurrent(flutter_display, flutter_draw, flutter_read, flutter_context);
+
+    // BeamDisc: mpv can report a new picture size just after this frame was
+    // drawn at the old one. A moving picture put that right with its next
+    // frame; a still one (a disc's menu) has none, so a 4:3 menu after a
+    // 16:9 film stayed in the film's texture, shrunk inside black bars.
+    // Check again, and if the size is now wrong ask for one more frame,
+    // which resizes and redraws: once per change.
+    gint32 now_width = (gint32)video_output_get_width(video_output);
+    gint32 now_height = (gint32)video_output_get_height(video_output);
+    if (now_width > 0 && now_height > 0 &&
+        (now_width != required_width || now_height != required_height)) {
+      if (now_width != self->recheck_width ||
+          now_height != self->recheck_height) {
+        self->recheck_width = now_width;
+        self->recheck_height = now_height;
+        video_output_request_frame(video_output);
+      }
+    } else {
+      self->recheck_width = self->recheck_height = 0;
+    }
   }
   
   *target = GL_TEXTURE_2D;

@@ -214,6 +214,27 @@ void VideoOutput::Render() {
     } catch (...) {
       // Prevent any redundant exceptions if the texture is unregistered etc.
     }
+    // BeamDisc: the size is checked before each draw (|CheckAndResize|), but
+    // mpv can report a new picture size just after a frame was drawn. With
+    // a moving picture the next frame put that right; a still one (a disc's
+    // menu) has no next frame, so a 4:3 menu after a 16:9 film stayed in the
+    // film's texture, shrunk inside black bars, until something moved. Check
+    // again after drawing, and if the size is now wrong, resize and draw the
+    // same frame again: once per change.
+    if (surface_manager_ != nullptr && !destroyed_) {
+      auto w = GetVideoWidth(), h = GetVideoHeight();
+      if (w > 0 && h > 0 &&
+          (w != surface_manager_->width() || h != surface_manager_->height())) {
+        if (w != recheck_width_ || h != recheck_height_) {
+          recheck_width_ = w;
+          recheck_height_ = h;
+          thread_pool_ref_->Post(std::bind(&VideoOutput::CheckAndResize, this));
+          thread_pool_ref_->Post(std::bind(&VideoOutput::Render, this));
+        }
+      } else {
+        recheck_width_ = recheck_height_ = 0;
+      }
+    }
   }
 }
 
@@ -286,6 +307,11 @@ void VideoOutput::CheckAndResize() {
 
 void VideoOutput::Resize(int64_t required_width, int64_t required_height) {
   std::cout << required_width << " " << required_height << std::endl;
+  // BeamDisc: |texture_id_| changes only under |textures_mutex_|, together
+  // with the maps, because Flutter's raster thread looks the current texture
+  // up from the callbacks below. A new id published before its entry was
+  // stored made |textures_.at| throw there, which ended the app (a disc
+  // whose picture changes shape soon after it starts, such as 4:3 to 16:9).
   // Unregister previously registered texture & delete underlying objects.
   if (texture_id_) {
     registrar_->texture_registrar()->UnregisterTexture(
@@ -311,6 +337,7 @@ void VideoOutput::Resize(int64_t required_width, int64_t required_height) {
             }
           }
         });
+    std::lock_guard<std::mutex> lock(textures_mutex_);
     texture_id_ = 0;
   }
   // H/W
@@ -331,19 +358,21 @@ void VideoOutput::Resize(int64_t required_width, int64_t required_height) {
         std::make_unique<flutter::TextureVariant>(flutter::GpuSurfaceTexture(
             kFlutterDesktopGpuSurfaceTypeDxgiSharedHandle, [&](auto, auto) {
               std::lock_guard<std::mutex> lock(textures_mutex_);
-              if (texture_id_) {
+              auto it = textures_.find(texture_id_);
+              if (texture_id_ && it != textures_.end()) {
                 surface_manager_->Read();
-                return textures_.at(texture_id_).get();
+                return it->second.get();
               } else {
                 return (FlutterDesktopGpuSurfaceDescriptor*)nullptr;
               }
             }));
     // Register new texture.
-    texture_id_ =
+    auto id =
         registrar_->texture_registrar()->RegisterTexture(texture_variant.get());
-    std::cout << "media_kit: VideoOutput: Create Texture: " << texture_id_
+    std::cout << "media_kit: VideoOutput: Create Texture: " << id
               << std::endl;
     std::lock_guard<std::mutex> lock(textures_mutex_);
+    texture_id_ = id;
     textures_.emplace(std::make_pair(texture_id_, std::move(texture)));
     texture_variants_.emplace(
         std::make_pair(texture_id_, std::move(texture_variant)));
@@ -361,18 +390,20 @@ void VideoOutput::Resize(int64_t required_width, int64_t required_height) {
     auto texture_variant = std::make_unique<flutter::TextureVariant>(
         flutter::PixelBufferTexture([&](auto, auto) {
           std::lock_guard<std::mutex> lock(textures_mutex_);
-          if (texture_id_) {
-            return pixel_buffer_textures_.at(texture_id_).get();
+          auto it = pixel_buffer_textures_.find(texture_id_);
+          if (texture_id_ && it != pixel_buffer_textures_.end()) {
+            return it->second.get();
           } else {
             return (FlutterDesktopPixelBuffer*)nullptr;
           }
         }));
     // Register new texture.
-    texture_id_ =
+    auto id =
         registrar_->texture_registrar()->RegisterTexture(texture_variant.get());
-    std::cout << "media_kit: VideoOutput: Create Texture: " << texture_id_
+    std::cout << "media_kit: VideoOutput: Create Texture: " << id
               << std::endl;
     std::lock_guard<std::mutex> lock(textures_mutex_);
+    texture_id_ = id;
     pixel_buffer_textures_.emplace(
         std::make_pair(texture_id_, std::move(pixel_buffer_texture)));
     texture_variants_.emplace(

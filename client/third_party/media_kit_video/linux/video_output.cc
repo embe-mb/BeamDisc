@@ -533,6 +533,14 @@ gint64 video_output_get_texture_id(VideoOutput* self) {
   return -1;
 }
 
+void video_output_request_frame(VideoOutput* self) {
+  if (self->destroyed || self->texture_gl == NULL) {
+    return;
+  }
+  fl_texture_registrar_mark_texture_frame_available(
+      self->texture_registrar, FL_TEXTURE(self->texture_gl));
+}
+
 void video_output_notify_texture_update(VideoOutput* self) {
   gint64 id = video_output_get_texture_id(self);
   gint64 width = video_output_get_width(self);
