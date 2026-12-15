@@ -202,6 +202,30 @@ contrast 0 and is faded up by CHG_COLCON in ten steps.
 - No regressions: a Blu-ray (H.264), three DVDs and their audio decode with
   no errors in the client.
 
+## ffmpeg-0002: a NEON deinterlacer for 32-bit ARM
+
+**Symptom.** Interlaced DVDs were choppy on a Chromecast with Google TV (HD),
+which runs the 32-bit Android build.
+
+**Cause (one of several).** BeamDisc deinterlaces with FFmpeg's `bwdif`, one
+picture per field. FFmpeg has fast versions of it for x86 and 64-bit ARM
+only, so 32-bit ARM ran the plain C code.
+
+**Fix.** The filter's main loop in NEON, 8 pixels at a time. The first and
+last lines of a picture still use the C code.
+
+**Tested** in an ARM emulator (`qemu-arm`), built with the Android NDK:
+- Same output as the C code over 21.6 million pixels of generated patterns,
+  and over 60 frames of an interlaced PAL DVD.
+- About 25 instructions per pixel instead of 126 on moving video.
+- On that DVD, per second of video: about 1.5 billion instructions to
+  deinterlace before, 0.24 billion now. Decoding the MPEG-2 itself took
+  0.13 billion.
+- Not timed on a real device.
+
+The other causes were in the client (`client/lib/android_video.dart` and
+`_moveTo` in `client/lib/screens/player.dart`).
+
 ## mpv-0005: a disc jump is not the end of the file
 
 **Symptom.** After picking an item on a Blu-ray menu (e.g. a language menu),
@@ -308,3 +332,18 @@ path; otherwise it falls back to software as before, and the log says why.
 The patched package lives in `client/third_party/media_kit_video`, and
 `client/pubspec.yaml` points `media_kit_video` there. Remove both once a
 media_kit_video release includes the fix.
+
+## media_kit_video-0003: Android output at the screen's size, no seek to the start
+
+media_kit_video 2.0.1 drew Android video at the video's own size and
+left Flutter to stretch it; mpv now draws at the screen's full size
+(landscape) and scales the video itself, which is sharper and keeps the
+output's size fixed when a disc's picture changes shape (each change used
+to make a new output).
+
+Each new output also seeked to `player.state.position`. media_kit doesn't
+follow the position of a disc loaded with `loadfile`, so that was always
+0: every new output was a seek to the start of the disc's current title
+(libdvdnav logged "previous chapter failed" for each). The picture is now
+refreshed only when an output was shown before (coming back from the
+background), with a relative seek of 0.

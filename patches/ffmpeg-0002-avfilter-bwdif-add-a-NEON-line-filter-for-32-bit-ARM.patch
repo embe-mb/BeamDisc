@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 00:00:00 +0000
+Subject: [PATCH] avfilter/bwdif: add a NEON line filter for 32-bit ARM
+
+Only AArch64 and x86 had one: 32-bit ARM ran the C code, about 126
+instructions per pixel where this takes about 25. Same output as the C
+version, bit for bit.
+---
+diff --git a/libavfilter/arm/Makefile b/libavfilter/arm/Makefile
+new file mode 100644
+--- /dev/null
++++ b/libavfilter/arm/Makefile
+@@ -0,0 +1 @@
++OBJS-$(CONFIG_BWDIF_FILTER)                  += arm/vf_bwdif_init_arm.o
+diff --git a/libavfilter/arm/vf_bwdif_init_arm.c b/libavfilter/arm/vf_bwdif_init_arm.c
+new file mode 100644
+--- /dev/null
++++ b/libavfilter/arm/vf_bwdif_init_arm.c
+@@ -0,0 +1,125 @@
++/*
++ * NEON version of the BobWeaver deinterlacer's line filter for 32-bit ARM
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "config.h"
++
++#include "libavutil/arm/cpu.h"
++#include "libavutil/attributes.h"
++#include "libavfilter/bwdifdsp.h"
++
++#if defined(__ARM_NEON)
++#include <arm_neon.h>
++
++static av_always_inline int16x8_t s16(uint16x8_t v) { return vreinterpretq_s16_u16(v); }
++
++/* Same arithmetic as ff_bwdif_filter_line_c, 8 pixels at a time. */
++static void filter_line_neon(void *dst1, const void *prev1, const void *cur1, const void *next1,
++                             int w, int prefs, int mrefs, int prefs2, int mrefs2,
++                             int prefs3, int mrefs3, int prefs4, int mrefs4,
++                             int parity, int clip_max)
++{
++    uint8_t *dst = dst1;
++    const uint8_t *prev = prev1, *cur = cur1, *next = next1;
++    const uint8_t *prev2 = parity ? prev : cur;
++    const uint8_t *next2 = parity ? cur : next;
++    int x;
++
++    for (x = 0; x <= w - 8; x += 8) {
++        const uint8x8_t c  = vld1_u8(cur + x + mrefs), e  = vld1_u8(cur + x + prefs);
++        const uint8x8_t p2 = vld1_u8(prev2 + x),       n2 = vld1_u8(next2 + x);
++        const uint8x8_t d8 = vhadd_u8(p2, n2);
++        const uint8x8_t td0 = vabd_u8(p2, n2);
++        const uint8x8_t td1 = vhadd_u8(vabd_u8(vld1_u8(prev + x + mrefs), c),
++                                       vabd_u8(vld1_u8(prev + x + prefs), e));
++        const uint8x8_t td2 = vhadd_u8(vabd_u8(vld1_u8(next + x + mrefs), c),
++                                       vabd_u8(vld1_u8(next + x + prefs), e));
++        const uint8x8_t diff8 = vmax_u8(vshr_n_u8(td0, 1), vmax_u8(td1, td2));
++        uint16x8_t sum2m, sum2p, sum22, sum4, sum0, ce, s3;
++        int16x8_t d, dc, de, b, f, max, min, diff, res;
++        int32x4_t splo, sphi, hflo, hfhi, lflo, lfhi;
++        uint16x8_t use_hf;
++
++        if (!vget_lane_u64(vreinterpret_u64_u8(diff8), 0)) { /* still picture */
++            vst1_u8(dst + x, d8);
++            continue;
++        }
++
++        /* spatial check */
++        sum2m = vaddl_u8(vld1_u8(prev2 + x + mrefs2), vld1_u8(next2 + x + mrefs2));
++        sum2p = vaddl_u8(vld1_u8(prev2 + x + prefs2), vld1_u8(next2 + x + prefs2));
++        d   = s16(vmovl_u8(d8));
++        dc  = s16(vsubl_u8(d8, c));
++        de  = s16(vsubl_u8(d8, e));
++        b   = s16(vsubw_u8(vshrq_n_u16(sum2m, 1), c));
++        f   = s16(vsubw_u8(vshrq_n_u16(sum2p, 1), e));
++        max = vmaxq_s16(vmaxq_s16(de, dc), vminq_s16(b, f));
++        min = vminq_s16(vminq_s16(de, dc), vmaxq_s16(b, f));
++        diff = vmaxq_s16(vmaxq_s16(s16(vmovl_u8(diff8)), min), vnegq_s16(max));
++
++        /* interpolation: spatial only, and spatial with temporal */
++        ce  = vaddl_u8(c, e);
++        s3  = vaddl_u8(vld1_u8(cur + x + mrefs3), vld1_u8(cur + x + prefs3));
++        splo = vmull_n_s16(vget_low_s16(s16(ce)), 5077);
++        sphi = vmull_n_s16(vget_high_s16(s16(ce)), 5077);
++        splo = vmlsl_n_s16(splo, vget_low_s16(s16(s3)), 981);
++        sphi = vmlsl_n_s16(sphi, vget_high_s16(s16(s3)), 981);
++
++        sum0  = vaddl_u8(p2, n2);
++        sum22 = vaddq_u16(sum2m, sum2p);
++        sum4  = vaddq_u16(vaddl_u8(vld1_u8(prev2 + x + mrefs4), vld1_u8(next2 + x + mrefs4)),
++                          vaddl_u8(vld1_u8(prev2 + x + prefs4), vld1_u8(next2 + x + prefs4)));
++        hflo = vmull_n_s16(vget_low_s16(s16(sum0)), 5570);
++        hfhi = vmull_n_s16(vget_high_s16(s16(sum0)), 5570);
++        hflo = vmlsl_n_s16(hflo, vget_low_s16(s16(sum22)), 3801);
++        hfhi = vmlsl_n_s16(hfhi, vget_high_s16(s16(sum22)), 3801);
++        hflo = vmlal_n_s16(hflo, vget_low_s16(s16(sum4)), 1016);
++        hfhi = vmlal_n_s16(hfhi, vget_high_s16(s16(sum4)), 1016);
++        lflo = vmull_n_s16(vget_low_s16(s16(ce)), 4309);
++        lfhi = vmull_n_s16(vget_high_s16(s16(ce)), 4309);
++        lflo = vmlsl_n_s16(lflo, vget_low_s16(s16(s3)), 213);
++        lfhi = vmlsl_n_s16(lfhi, vget_high_s16(s16(s3)), 213);
++        lflo = vsraq_n_s32(lflo, hflo, 2);
++        lfhi = vsraq_n_s32(lfhi, hfhi, 2);
++
++        use_hf = vmovl_u8(vcgt_u8(vabd_u8(c, e), td0));
++        use_hf = vcgtq_u16(use_hf, vdupq_n_u16(0));
++        res = vbslq_s16(use_hf,
++                        vcombine_s16(vshrn_n_s32(lflo, 13), vshrn_n_s32(lfhi, 13)),
++                        vcombine_s16(vshrn_n_s32(splo, 13), vshrn_n_s32(sphi, 13)));
++
++        res = vminq_s16(res, vaddq_s16(d, diff));
++        res = vmaxq_s16(res, vsubq_s16(d, diff));
++        vst1_u8(dst + x, vbsl_u8(vceq_u8(diff8, vdup_n_u8(0)), d8, vqmovun_s16(res)));
++    }
++
++    if (x < w)
++        ff_bwdif_filter_line_c(dst + x, prev + x, cur + x, next + x, w - x,
++                               prefs, mrefs, prefs2, mrefs2, prefs3, mrefs3, prefs4, mrefs4,
++                               parity, clip_max);
++}
++#endif
++
++av_cold void ff_bwdif_init_arm(BWDIFDSPContext *s, int bit_depth)
++{
++#if defined(__ARM_NEON)
++    if (bit_depth == 8 && have_neon(av_get_cpu_flags()))
++        s->filter_line = filter_line_neon;
++#endif
++}
+diff --git a/libavfilter/bwdifdsp.c b/libavfilter/bwdifdsp.c
+--- a/libavfilter/bwdifdsp.c
++++ b/libavfilter/bwdifdsp.c
+@@ -222,5 +222,7 @@
+     ff_bwdif_init_x86(s, bit_depth);
+ #elif ARCH_AARCH64
+     ff_bwdif_init_aarch64(s, bit_depth);
++#elif ARCH_ARM
++    ff_bwdif_init_arm(s, bit_depth);
+ #endif
+ }
+diff --git a/libavfilter/bwdifdsp.h b/libavfilter/bwdifdsp.h
+--- a/libavfilter/bwdifdsp.h
++++ b/libavfilter/bwdifdsp.h
+@@ -40,6 +40,7 @@
+ void ff_bwdif_init_filter_line(BWDIFDSPContext *bwdif, int bit_depth);
+ void ff_bwdif_init_x86(BWDIFDSPContext *bwdif, int bit_depth);
+ void ff_bwdif_init_aarch64(BWDIFDSPContext *bwdif, int bit_depth);
++void ff_bwdif_init_arm(BWDIFDSPContext *bwdif, int bit_depth);
+ 
+ void ff_bwdif_filter_edge_c(void *dst1, const void *prev1, const void *cur1, const void *next1,
+                             int w, int prefs, int mrefs, int prefs2, int mrefs2,
