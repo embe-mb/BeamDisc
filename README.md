@@ -49,7 +49,8 @@ device's supported ABIs. Use `arm64-v8a` for most recent phones and tablets.
 Use `armeabi-v7a` for TV devices that run 32-bit Android, including Chromecast
 with Google TV. An app such as *Device Info HW* shows the supported ABIs.
 The 32-bit build is new: on a Chromecast with Google TV (HD) it signs in and
-opens discs, but playback was choppy in testing.
+opens discs, but playback was choppy in testing. 0.1.5 makes DVD playback much
+lighter for it; it has not been tested on such a device yet.
 Android can't run Blu-ray Java (BD-J) menus, so those Blu-rays play
 without their menus there.
 
