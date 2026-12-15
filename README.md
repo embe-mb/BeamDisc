@@ -53,6 +53,8 @@ opens discs, but playback was choppy in testing. 0.1.5 makes DVD playback much
 lighter for it; it has not been tested on such a device yet.
 Android can't run Blu-ray Java (BD-J) menus, so those Blu-rays play
 without their menus there.
+On a phone, work a disc's menu by holding a finger on the screen, then
+sliding it to move the highlight; a tap chooses the highlighted button.
 
 Install the APK by opening it on the device (allow installs from your
 browser or file manager when Android asks).
