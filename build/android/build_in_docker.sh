@@ -10,7 +10,7 @@ w() { (cd "$1" && (pwd -W 2>/dev/null || pwd)); }
 # replaces: keep this folder, back it up, and never publish it.
 mkdir -p "$HERE/out" "$HERE/keystore"
 docker build -t beamdisc-android-build "$(w "$HERE")"
-MSYS_NO_PATHCONV=1 docker run --rm -e ABIS \
+MSYS_NO_PATHCONV=1 docker run --rm -e ABIS -e DEV \
   -v "$(w "$ROOT/build/vendor"):/src:ro" -v "$(w "$ROOT/client"):/client:ro" \
   -v "$(w "$HERE/out"):/out" -v "$(w "$HERE"):/scripts:ro" -v "$(w "$HERE/keystore"):/keystore" -v beamdisc-android-work:/work \
   beamdisc-android-build bash /scripts/build.sh

@@ -2,6 +2,7 @@ import 'dart:io' show Platform;
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'dev_env.dart';
 import 'ui_scale.dart';
 
 /// The server this client talks to, remembered between launches.
@@ -91,7 +92,7 @@ class InterfacePrefs {
   /// percentage (see ui_scale.dart). Developer aid: BEAMDISC_UI_SIZE (a
   /// percentage) overrides it.
   static Future<int> size() async {
-    final env = int.tryParse(Platform.environment['BEAMDISC_UI_SIZE'] ?? '');
+    final env = int.tryParse(devEnv['BEAMDISC_UI_SIZE'] ?? '');
     if (env != null && env >= 50 && env <= 300) return env;
     return (await SharedPreferences.getInstance()).getInt(_kSize) ?? 0;
   }
@@ -106,7 +107,7 @@ class InterfacePrefs {
   /// (Mobile on phones and tablets, Desktop on computers). Developer aid:
   /// BEAMDISC_UI=tv|desktop|mobile overrides it.
   static Future<UiMode> effective() async {
-    final env = UiMode.values.where((m) => m.name == Platform.environment['BEAMDISC_UI']).firstOrNull;
+    final env = UiMode.values.where((m) => m.name == devEnv['BEAMDISC_UI']).firstOrNull;
     final m = env ?? await mode();
     final phone = Platform.isAndroid || Platform.isIOS;
     // Phones, tablets and TV boxes have no Desktop layout.
@@ -153,7 +154,7 @@ class VideoPrefs {
   /// black for a moment at each switch). Developer aid:
   /// BEAMDISC_MATCH_REFRESH=0|1 overrides it.
   static Future<bool> matchRefresh() async {
-    final env = Platform.environment['BEAMDISC_MATCH_REFRESH'];
+    final env = devEnv['BEAMDISC_MATCH_REFRESH'];
     if (env == '0' || env == '1') return env == '1';
     return (await SharedPreferences.getInstance()).getBool(_kMatchRefresh) ?? false;
   }
@@ -163,7 +164,7 @@ class VideoPrefs {
   /// number of refreshes (a 29.97 fps DVD on a 75 Hz screen). Developer aid:
   /// BEAMDISC_SMOOTH=0|1 overrides it.
   static Future<bool> smoothMotion() async {
-    final env = Platform.environment['BEAMDISC_SMOOTH'];
+    final env = devEnv['BEAMDISC_SMOOTH'];
     if (env == '0' || env == '1') return env == '1';
     return (await SharedPreferences.getInstance()).getBool(_kSmooth) ?? true;
   }
@@ -260,7 +261,7 @@ class PlayerPrefs {
   /// Offer the Skip button during warnings, trailers and logos. Developer
   /// aid: BEAMDISC_SKIP_BUTTON=0|1 overrides it.
   static Future<bool> skipButton() async {
-    final env = Platform.environment['BEAMDISC_SKIP_BUTTON'];
+    final env = devEnv['BEAMDISC_SKIP_BUTTON'];
     if (env == '0' || env == '1') return env == '1';
     return (await SharedPreferences.getInstance()).getBool(_kSkip) ?? true;
   }
@@ -316,7 +317,7 @@ class WindowPrefs {
 
   /// Developer aid: BEAMDISC_FULLSCREEN=0|1 overrides it.
   static Future<bool> fullScreen() async {
-    final env = Platform.environment['BEAMDISC_FULLSCREEN'];
+    final env = devEnv['BEAMDISC_FULLSCREEN'];
     if (env == '0' || env == '1') return env == '1';
     return (await SharedPreferences.getInstance()).getBool(_kFull) ?? false;
   }

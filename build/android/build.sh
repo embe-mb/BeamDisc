@@ -182,10 +182,14 @@ fi
 install -d -o builder /home/builder/.android
 install -o builder -m 600 /keystore/debug.keystore /home/builder/.android/debug.keystore
 target_platforms=$(IFS=,; echo "${platforms[*]}")
+# DEV=1: a developer build, which reads test settings from dev.env on the
+# phone (client/lib/dev_env.dart). Never for a release.
+defines=""
+[ "${DEV:-}" = 1 ] && defines="--dart-define=BEAMDISC_DEV=true"
 # Preserve the app's version code across architectures for sideloaded updates.
 su builder -c "export PATH=/opt/flutter/bin:\$PATH ANDROID_HOME=$ANDROID_HOME JAVA_HOME=$JAVA_HOME BEAMDISC_ANDROID_LIBMPV=/out/jars GRADLE_USER_HOME=/work/gradle; \
   cd /home/builder/app && flutter pub get >/dev/null && \
-  flutter build apk --release --split-per-abi --target-platform $target_platforms -P force-version-code-ignoring-abi=true" 2>&1 | grep -vE "^\s*$" | tail -25
+  flutter build apk --release --split-per-abi --target-platform $target_platforms -P force-version-code-ignoring-abi=true $defines" 2>&1 | grep -vE "^\s*$" | tail -25
 
 apk_dir=/home/builder/app/build/app/outputs/flutter-apk
 for ABI in "${abis[@]}"; do
@@ -198,6 +202,7 @@ for ABI in "${abis[@]}"; do
   done
 done
 for ABI in "${abis[@]}"; do
-  cp "$apk_dir/app-$ABI-release.apk" "/out/beamdisc-android-$ABI.apk"
-  ls -l "/out/beamdisc-android-$ABI.apk"
+  name=beamdisc-android-$ABI${defines:+-DEV-not-for-release}.apk
+  cp "$apk_dir/app-$ABI-release.apk" "/out/$name"
+  ls -l "/out/$name"
 done

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 
 import 'api.dart';
+import 'dev_env.dart';
 import 'input/gamepad.dart';
 import 'licenses.dart';
 import 'screens/connect.dart';
@@ -21,7 +22,7 @@ Future<void> main() async {
   MediaKit.ensureInitialized(libmpv: libmpvOverride.isEmpty ? _bundledLibmpv() : libmpvOverride);
   // Developer aid: BEAMDISC_SERVER (and BEAMDISC_TOKEN, a session token)
   // pick the server for this run, ahead of the saved one (left as it is).
-  final env = Platform.environment;
+  final env = devEnv;
   final dev = env['BEAMDISC_SERVER'];
   final saved = dev != null && dev.isNotEmpty ? SavedServer(dev, env['BEAMDISC_TOKEN']) : await SavedServer.load();
   // Developer aid: BEAMDISC_ERROR_LOG=<file> appends every error drawing
