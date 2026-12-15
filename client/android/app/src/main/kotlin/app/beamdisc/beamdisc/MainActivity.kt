@@ -17,15 +17,42 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        // The app's folder on shared storage, created by the app itself so
+        // it owns it (developer builds read test settings there).
+        getExternalFilesDir(null)
         val television = packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "app.beamdisc.beamdisc/android_tv")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "isTelevision" -> result.success(television)
+                    "displayModes" -> result.success(displayModes())
+                    "setDisplayMode" -> {
+                        val id = call.arguments as? Int
+                        if (id == null) result.error("bad_args", "expected a mode id (0 for the default)", null)
+                        else { setDisplayMode(id); result.success(null) }
+                    }
                     "enterPassword" -> if (television) enterPassword(result) else result.notImplemented()
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    // The screen's modes at its current size: [id, refresh rate] pairs.
+    private fun displayModes(): List<List<Any>> {
+        val d = display ?: return emptyList()
+        val now = d.mode
+        return d.supportedModes
+            .filter { it.physicalWidth == now.physicalWidth && it.physicalHeight == now.physicalHeight }
+            .map { listOf(it.modeId, it.refreshRate.toDouble()) }
+    }
+
+    // Ask for a display mode while this window shows (0: the system's choice).
+    private fun setDisplayMode(id: Int) {
+        val w = window ?: return
+        val a = w.attributes
+        if (a.preferredDisplayModeId == id) return
+        a.preferredDisplayModeId = id
+        w.attributes = a
     }
 
     private fun enterPassword(result: MethodChannel.Result) {

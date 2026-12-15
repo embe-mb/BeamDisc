@@ -60,7 +60,7 @@ extension _DesktopUi on _PlayerScreenState {
           ),
           child: Row(children: [
             if (!hasBar) ...[
-              _dBtn(Icons.eject, 'Eject (back to the shelf)', () => Navigator.of(context).maybePop()),
+              _dBtn(Icons.eject, 'Eject (back to the shelf)', _leave),
               const SizedBox(width: 6),
             ] else
               const SizedBox(width: 12),
@@ -119,7 +119,7 @@ extension _DesktopUi on _PlayerScreenState {
                 _dBtn(_playing ? Icons.pause : Icons.play_arrow, _playing ? 'Pause (Space)' : 'Play (Space)',
                     _togglePause,
                     size: 26),
-                _dBtn(Icons.eject, 'Eject (back to the shelf)', () => Navigator.of(context).maybePop()),
+                _dBtn(Icons.eject, 'Eject (back to the shelf)', _leave),
                 _sep(),
                 _dBtn(Icons.skip_previous, 'Previous chapter (Page Up)', _chapters > 0 ? () => _chapterStep(-1) : null),
                 _dBtn(Icons.fast_rewind, 'Back 10 s (Left)', () => _seek(-10)),

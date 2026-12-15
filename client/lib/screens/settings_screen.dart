@@ -177,7 +177,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (_saving) return;
     setState(() => _saving = true);
     await _d!.save();
-    await AppWindow.setFullScreen(_d!.fullScreen);
+    await AppWindow.applySetting();
     if (!mounted) return;
     Navigator.pop(context, _librariesChanged);
   }

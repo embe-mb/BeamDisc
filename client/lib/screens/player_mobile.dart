@@ -9,13 +9,14 @@ extension _MobileUi on _PlayerScreenState {
       final width = c.maxWidth;
       // Double-tap: ±10 s in the film; on the right, a skip before the menu.
       final dbl = (_programme || _skippable) && !_menu;
-      Offset? tapAt;
       return Stack(children: [
         Positioned.fill(
           child: _picture(
             onTap: _tap,
-            onDoubleTapDown: dbl ? (d) => tapAt = d.localPosition : null,
-            onDoubleTap: dbl ? () => _mobileDoubleTap(tapAt, width) : null,
+            // The position is kept in the state: the player redraws
+            // between the two taps, and a local here was lost with it.
+            onDoubleTapDown: dbl ? (d) => _doubleTapAt = d.localPosition : null,
+            onDoubleTap: dbl ? () => _mobileDoubleTap(_doubleTapAt, width) : null,
           ),
         ),
         // Dim the picture under the controls.
@@ -89,7 +90,7 @@ extension _MobileUi on _PlayerScreenState {
                   iconSize: 30,
                   padding: const EdgeInsets.all(12),
                   icon: const Icon(Icons.arrow_back, color: Colors.white),
-                  onPressed: () => Navigator.of(context).maybePop(),
+                  onPressed: _leave,
                 ),
                 const SizedBox(width: 4),
                 Expanded(

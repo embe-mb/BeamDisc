@@ -1,10 +1,10 @@
 import 'dart:async';
-import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 
 import '../activity.dart';
 import '../api.dart';
+import '../dev_env.dart';
 import '../metadata/matcher.dart';
 import '../settings.dart';
 import '../shelf_view.dart';
@@ -17,6 +17,7 @@ import 'disc_page.dart';
 import 'libraries.dart';
 import 'settings_screen.dart';
 import '../widgets/logo.dart';
+import '../window.dart';
 import 'sign_in.dart';
 
 /// The shelf: every film and show on the server, one case each however many
@@ -158,6 +159,8 @@ class _ShelfScreenState extends State<ShelfScreen> {
         await _switchUser();
       case 'server':
         await _changeServer();
+      case 'exit':
+        await exitBeamDisc();
     }
   }
 
@@ -188,6 +191,9 @@ class _ShelfScreenState extends State<ShelfScreen> {
             leading: Icon(Icons.switch_account_outlined), title: Text('Switch user'))),
         const PopupMenuItem(value: 'server', child: ListTile(
             leading: Icon(Icons.dns_outlined), title: Text('Change server'))),
+        const PopupMenuDivider(),
+        const PopupMenuItem(value: 'exit', child: ListTile(
+            leading: Icon(Icons.power_settings_new), title: Text('Exit BeamDisc'))),
       ],
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -224,26 +230,26 @@ class _ShelfScreenState extends State<ShelfScreen> {
   // BEAMDISC_OPEN=1 opens the disc's page instead of playing.
   // BEAMDISC_DASHBOARD=1 (or log, server) opens the Dashboard (on that tab).
   void _autoplay() {
-    final dash = Platform.environment['BEAMDISC_DASHBOARD'];
+    final dash = devEnv['BEAMDISC_DASHBOARD'];
     if (!_autoplayed && dash != null && dash.isNotEmpty && widget.api.isAdmin) {
       _autoplayed = true;
       Navigator.of(context).push(MaterialPageRoute(builder: (_) => DashboardScreen(
           api: widget.api, initialTab: const {'log': 1, 'server': 2}[dash] ?? 0)));
       return;
     }
-    final want = Platform.environment['BEAMDISC_AUTOPLAY'];
+    final want = devEnv['BEAMDISC_AUTOPLAY'];
     if (_autoplayed || want == null || want.isEmpty) return;
     _autoplayed = true;
     final d = _discs.where((d) => d.id == want || d.path == want).firstOrNull;
     if (d == null) return;
-    if (Platform.environment['BEAMDISC_OPEN'] == '1') {
+    if (devEnv['BEAMDISC_OPEN'] == '1') {
       final g = _titles.where((g) => g.contains(d.id)).firstOrNull;
       if (g != null) _open(g, disc: d.id);
       return;
     }
-    final s = Platform.environment['BEAMDISC_DVD_START'];
+    final s = devEnv['BEAMDISC_DVD_START'];
     _play(d,
-        fast: Platform.environment['BEAMDISC_FAST'] == '1',
+        fast: devEnv['BEAMDISC_FAST'] == '1',
         start: s == 'menu' ? DvdStart.menu : s == 'wholeDisc' ? DvdStart.wholeDisc : null);
   }
 

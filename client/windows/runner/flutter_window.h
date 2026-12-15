@@ -32,6 +32,13 @@ class FlutterWindow : public Win32Window {
   // Borderless fullscreen for the player ("beamdisc/window" channel).
   void SetFullScreen(bool on);
 
+  // The window fitted to the video while a disc plays ("beamdisc/window":
+  // fitVideo, restoreSize).
+  void FitVideo(int video_w, int video_h, int extra_w, int extra_h);
+  void RestoreSize();
+  bool size_saved_ = false;
+  WINDOWPLACEMENT size_placement_ = {sizeof(WINDOWPLACEMENT)};
+
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> window_channel_;
   bool fullscreen_ = false;

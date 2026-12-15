@@ -1,5 +1,6 @@
 #include "flutter_window.h"
 
+#include <algorithm>
 #include <optional>
 #include <set>
 #include <string>
@@ -43,6 +44,22 @@ bool FlutterWindow::OnCreate() {
           const auto* on = std::get_if<bool>(call.arguments());
           if (!on) return result->Error("bad_args", "expected a bool");
           SetFullScreen(*on);
+          return result->Success();
+        }
+        if (name == "fitVideo") {
+          const auto* list = std::get_if<flutter::EncodableList>(call.arguments());
+          if (!list || list->size() != 4) return result->Error("bad_args", "expected [w, h, extraW, extraH]");
+          int v[4];
+          for (int i = 0; i < 4; ++i) {
+            const auto* n = std::get_if<int32_t>(&(*list)[i]);
+            if (!n || *n < 0 || *n > 20000) return result->Error("bad_args", "expected sizes in pixels");
+            v[i] = *n;
+          }
+          FitVideo(v[0], v[1], v[2], v[3]);
+          return result->Success();
+        }
+        if (name == "restoreSize") {
+          RestoreSize();
           return result->Success();
         }
         if (name == "refreshRates") return result->Success(RefreshRates());
@@ -95,6 +112,55 @@ void FlutterWindow::SetFullScreen(bool on) {
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
   }
   fullscreen_ = on;
+}
+
+// Size the window so the picture shows at the video's own size (scaled for
+// the monitor's DPI, as everything else is), plus the window's own controls
+// around it, never larger than 90% of the monitor's work area. The window
+// keeps its centre. Left alone while fullscreen or maximised.
+void FlutterWindow::FitVideo(int video_w, int video_h, int extra_w, int extra_h) {
+  HWND hwnd = GetHandle();
+  if (!hwnd || fullscreen_ || IsZoomed(hwnd) || IsIconic(hwnd) || video_w <= 0 || video_h <= 0) return;
+  if (!size_saved_) {
+    size_saved_ = GetWindowPlacement(hwnd, &size_placement_) != 0;
+  }
+  MONITORINFO mi = {sizeof(mi)};
+  if (!GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return;
+  const double scale = GetDpiForWindow(hwnd) / 96.0;
+  const RECT& work = mi.rcWork;
+  const LONG max_w = (work.right - work.left) * 9 / 10, max_h = (work.bottom - work.top) * 9 / 10;
+  // The frame around the client area.
+  RECT frame = {0, 0, 100, 100};
+  AdjustWindowRectExForDpi(&frame, static_cast<DWORD>(GetWindowLongPtr(hwnd, GWL_STYLE)), FALSE,
+                           static_cast<DWORD>(GetWindowLongPtr(hwnd, GWL_EXSTYLE)), GetDpiForWindow(hwnd));
+  const LONG frame_w = frame.right - frame.left - 100, frame_h = frame.bottom - frame.top - 100;
+  // Shrink the picture, keeping its shape, until the window fits.
+  double pic_w = video_w * scale, pic_h = video_h * scale;
+  const double room_w = max_w - frame_w - extra_w, room_h = max_h - frame_h - extra_h;
+  if (room_w <= 0 || room_h <= 0) return;
+  const double shrink = std::min(1.0, std::min(room_w / pic_w, room_h / pic_h));
+  pic_w *= shrink;
+  pic_h *= shrink;
+  const LONG w = static_cast<LONG>(pic_w + 0.5) + extra_w + frame_w;
+  const LONG h = static_cast<LONG>(pic_h + 0.5) + extra_h + frame_h;
+  RECT now;
+  if (!GetWindowRect(hwnd, &now)) return;
+  LONG x = (now.left + now.right) / 2 - w / 2, y = (now.top + now.bottom) / 2 - h / 2;
+  x = std::max(work.left, std::min(x, work.right - w));
+  y = std::max(work.top, std::min(y, work.bottom - h));
+  SetWindowPos(hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+}
+
+// Back to the size the window had before the first FitVideo.
+void FlutterWindow::RestoreSize() {
+  HWND hwnd = GetHandle();
+  if (!hwnd || !size_saved_) return;
+  size_saved_ = false;
+  if (fullscreen_) {
+    saved_placement_ = size_placement_;  // leaving fullscreen goes back to it
+    return;
+  }
+  SetWindowPlacement(hwnd, &size_placement_);
 }
 
 // The monitor the window is on ("\\.\DISPLAY2").

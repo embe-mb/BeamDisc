@@ -7,6 +7,7 @@ import 'dart:io';
 import 'dart:async';
 import 'dart:collection';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter/foundation.dart';
 import 'package:synchronized/synchronized.dart';
 
@@ -68,11 +69,33 @@ class AndroidVideoController extends PlatformVideoController {
           if (configuration.vo == 'mediacodec_embed') 'vid': vidValue,
         },
       );
-      // Instead of seeking to the start (Duration.zero), seek to the current playback position
-      // without jumping the user to the start of the media.
-      final currentPosition = player.state.position;
-      await player.seek(currentPosition);
+      // BeamDisc: a new output needs a fresh picture, but only when one was
+      // shown before (back from the background). The original seeked to
+      // player.state.position, which media_kit doesn't follow for a disc
+      // loaded with "loadfile": it was always 0, a seek to the start of the
+      // disc's current title. A relative seek of 0 stays where it is.
+      if (widValue != '0' && _hadOutput) {
+        await platform.command(['seek', '0', 'relative', 'exact']);
+      }
+      if (widValue != '0') _hadOutput = true;
     });
+  }
+
+  /// Whether a video output was set up before (see [widListener]).
+  bool _hadOutput = false;
+
+  /// BeamDisc: the output's size. mpv draws at the screen's full size,
+  /// landscape, scaling the video itself and adding black bars: sharper
+  /// than drawing at the video's own size for Flutter to stretch, and the
+  /// output never changes size when a disc's picture changes shape (each
+  /// change made a new output, see [widListener]).
+  static Size outputSize() {
+    const fallback = Size(1920, 1080);
+    final views = WidgetsBinding.instance.platformDispatcher.views;
+    if (views.isEmpty) return fallback;
+    final d = views.first.display.size;
+    if (d.shortestSide < 16) return fallback;
+    return Size(d.longestSide.roundToDouble(), d.shortestSide.roundToDouble());
   }
 
   /// [StreamSubscription] for listening to video [Rect].
@@ -86,16 +109,10 @@ class AndroidVideoController extends PlatformVideoController {
     wid.addListener(widListener);
     videoParamsSubscription = player.stream.videoParams.listen(
       (event) => lock.synchronized(() async {
-        final int width;
-        final int height;
-        if (event.rotate == 0 || event.rotate == 180) {
-          width = event.dw ?? 0;
-          height = event.dh ?? 0;
-        } else {
-          // width & height are swapped for 90 or 270 degrees rotation.
-          width = event.dh ?? 0;
-          height = event.dw ?? 0;
-        }
+        final bool hasVideo = (event.dw ?? 0) > 0 && (event.dh ?? 0) > 0;
+        final size = hasVideo ? outputSize() : Size.zero;
+        final int width = size.width.toInt();
+        final int height = size.height.toInt();
 
         final isZero = width == 0 || height == 0;
         final isSame = width == rect.value?.width.toInt() &&

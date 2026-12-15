@@ -1,4 +1,6 @@
-import 'dart:io' show Platform;
+import 'dart:io' show Platform, exit;
+
+import 'dart:ui' show AppExitType;
 
 import 'package:flutter/services.dart';
 
@@ -78,6 +80,55 @@ class AppWindow {
     }
   }
 
-  /// Back to what Settings asks for (after the player's own F / F11).
-  static Future<void> applySetting() async => setFullScreen(await WindowPrefs.fullScreen());
+  /// Back to what Settings asks for (after the player's own F / F11). The
+  /// Mobile and TV layouts are made to fill the screen: on a computer they
+  /// are always fullscreen.
+  static Future<void> applySetting() async {
+    if (!supported) return;
+    final mode = await InterfacePrefs.effective(); // the layout shown
+    await setFullScreen(mode == UiMode.mobile || mode == UiMode.tv || await WindowPrefs.fullScreen());
+  }
+
+  /// Size the window to show the picture at the video's own size
+  /// ([videoW] x [videoH], scaled for the screen like everything else),
+  /// plus [extraW] x [extraH] device pixels of the app around the picture.
+  /// The runner keeps the window on screen and leaves it alone when
+  /// fullscreen or maximised; [restoreSize] puts the old size back.
+  static Future<void> fitVideo(int videoW, int videoH, int extraW, int extraH) async {
+    if (!supported) return;
+    try {
+      await _channel.invokeMethod<void>('fitVideo', [videoW, videoH, extraW, extraH]);
+    } on PlatformException {
+      // left as it is
+    } on MissingPluginException {
+      // left as it is
+    }
+  }
+
+  static Future<void> restoreSize() async {
+    if (!supported) return;
+    try {
+      await _channel.invokeMethod<void>('restoreSize');
+    } on PlatformException {
+      // left as it is
+    } on MissingPluginException {
+      // left as it is
+    }
+  }
+}
+
+/// Close BeamDisc: on Android like leaving with Back, elsewhere the whole
+/// program (useful when it fills the screen with no window to close).
+Future<void> exitBeamDisc() async {
+  await AppWindow.restoreRefresh();
+  if (Platform.isAndroid) {
+    await SystemNavigator.pop();
+    return;
+  }
+  try {
+    await ServicesBinding.instance.exitApplication(AppExitType.required);
+  } catch (_) {
+    // fall through
+  }
+  exit(0);
 }

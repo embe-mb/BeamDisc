@@ -1,15 +1,19 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Platform;
+import 'dart:math' show max;
 import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/gestures.dart' show PointerScrollEvent;
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import '../android_video.dart';
 import '../api.dart';
+import '../dev_env.dart';
 import '../disc_loader.dart';
 import '../refresh_match.dart';
 import '../settings.dart';
@@ -146,6 +150,68 @@ class _PlayerScreenState extends State<PlayerScreen> {
   int _title = -1;
   List<_Title> _titles = [];
   Duration _pos = Duration.zero;
+
+  Timer? _statsTimer;
+
+  final _frameTimes = <FrameTiming>[];
+  void _countFrames(List<FrameTiming> t) => _frameTimes.addAll(t);
+
+  Future<void> _printStats() async {
+    const props = [
+      'time-pos', 'current-edition', 'disc-menu-active', 'hwdec-current', 'video-params/w', 'video-params/h',
+      'deinterlace-active', 'estimated-vf-fps', 'estimated-display-fps', 'display-fps', 'video-sync', 'avsync',
+      'frame-drop-count', 'decoder-frame-drop-count', 'vo-delayed-frame-count', 'mistimed-frame-count',
+      'vo-passes/fresh/count', 'demuxer-cache-duration', 'paused-for-cache', 'cache-speed', 'volume', 'sid', 'aid',
+    ];
+    final out = <String, String>{};
+    for (final p in props) {
+      try {
+        out[p] = await _mpv.getProperty(p);
+      } catch (_) {}
+    }
+    // The app's own frames over the last 2 s: how many, and the slowest
+    // build and draw (ms).
+    final f = List.of(_frameTimes);
+    _frameTimes.clear();
+    double ms(Duration d) => d.inMicroseconds / 1000;
+    out['ui-frames'] = '${f.length}';
+    out['ui-build-max'] = f.isEmpty ? '0' : f.map((t) => ms(t.buildDuration)).reduce(max).toStringAsFixed(1);
+    out['ui-raster-max'] = f.isEmpty ? '0' : f.map((t) => ms(t.rasterDuration)).reduce(max).toStringAsFixed(1);
+    final slow = f.where((t) => t.buildDuration.inMicroseconds > 6000).length;
+    out['ui-slow-builds'] = '$slow';
+    out['events'] = jsonEncode(_events);
+    _events.clear();
+    // ignore: avoid_print
+    print('BDSTAT ${jsonEncode(out)}');
+  }
+
+  /// Developer aid (BEAMDISC_STATS): how often each watched mpv value
+  /// changed since the last statistics line, and the time its handler took.
+  final Map<String, String> _events = {};
+
+  /// The last value each watched mpv value had.
+  final Map<String, String> _seen = {};
+
+  /// Watch an mpv value: [onChange] runs when it changes. mpv reports some
+  /// values whenever they might have changed (video-params with every video
+  /// frame), and handling each report rebuilt the player screen 24 to 60
+  /// times a second and delayed the frames on the screen.
+  Future<void> _watch(String name, Future<void> Function(String) onChange) =>
+      _mpv.observeProperty(name, (v) async {
+        if (_seen[name] == v) return;
+        _seen[name] = v;
+        final w = Stopwatch()..start();
+        await onChange(v);
+        if (_statsTimer == null) return;
+        final old = (_events[name] ?? '0/0').split('/');
+        _events[name] = '${int.parse(old[0]) + 1}/${int.parse(old[1]) + w.elapsedMicroseconds}';
+      });
+
+  /// Where the second tap of a double-tap went down (mobile layout).
+  Offset? _doubleTapAt;
+
+  /// The position the screen was last drawn with.
+  Duration _drawnPos = Duration.zero;
   Duration _dur = Duration.zero;
   String? _fatal; // playback stopped: why
   // The tracks playing, from mpv: media_kit's own track state doesn't
@@ -230,6 +296,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // The controls start shown: start their hide timer too, or the first
     // tap would hide controls the user can't see over a dark opening.
     WidgetsBinding.instance.addPostFrameCallback((_) => _showControls());
+    _enterAndroidPlayer();
     _start();
   }
 
@@ -249,11 +316,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   Future<void> _start() async {
     // Developer aid: BEAMDISC_MPV_LOGFILE=<path> writes mpv's log there.
-    final logFile = Platform.environment['BEAMDISC_MPV_LOGFILE'];
+    final logFile = devEnv['BEAMDISC_MPV_LOGFILE'];
     if (logFile != null && logFile.isNotEmpty) await _mpv.setProperty('log-file', logFile);
     // Developer aid: BEAMDISC_MPV_IPC=<pipe name> opens mpv's JSON IPC there.
-    final ipc = Platform.environment['BEAMDISC_MPV_IPC'];
+    final ipc = devEnv['BEAMDISC_MPV_IPC'];
     if (ipc != null && ipc.isNotEmpty) await _mpv.setProperty('input-ipc-server', ipc);
+    // Developer aid: BEAMDISC_STATS=1 prints playback statistics every 2 s
+    // (on Android to the system log, tag "flutter").
+    if (devEnv['BEAMDISC_STATS'] == '1') {
+      SchedulerBinding.instance.addTimingsCallback(_countFrames);
+      _statsTimer = Timer.periodic(const Duration(seconds: 2), (_) => _printStats());
+    }
     // Play the disc with its menus, like putting it in a player.
     await _mpv.setProperty('disc-menu', 'yes');
     // media_kit draws text subtitles itself and turns mpv's off. A DVD's
@@ -277,6 +350,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // value stays as the fallback for a stream without one.
     await _mpv.setProperty('video-aspect-method', 'bitstream');
     await _paceToDisplay();
+    if (Platform.isAndroid) await _setUpAndroidVideo();
     // Subtitle look from Settings. The colour is never applied to menus
     // (mpv leaves them alone); size and height are reset while one is up.
     final subColor = (await SubtitlePrefs.color()).mpv;
@@ -301,7 +375,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // Tell the server what's playing, for its activity list.
     _reportPlaying();
     _reportTimer = Timer.periodic(const Duration(seconds: 10), (_) => _reportPlaying());
-    await _mpv.observeProperty('disc-menu-active', (v) async {
+    await _watch('disc-menu-active', (v) async {
       final menu = v == 'yes';
       if (menu == _menu) return;
       _set(() => _menu = menu);
@@ -314,7 +388,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
         if (at != null) _nav('mouse-move', at);
       }
     });
-    await _mpv.observeProperty('disc-menu-buttons', (v) async {
+    await _watch('disc-menu-buttons', (v) async {
       final b = v == 'yes';
       if (b == _menuButtons) return;
       _set(() {
@@ -326,69 +400,90 @@ class _PlayerScreenState extends State<PlayerScreen> {
         }
       });
     });
-    await _mpv.observeProperty('disc-menu-pointer', (v) async => _set(() => _overButton = v == 'button'));
-    await _mpv.observeProperty('disc-menu-call-allowed', (v) async => _set(() => _menuCallAllowed = v != 'no'));
-    await _mpv.observeProperty('video-params/h', (v) async {
+    await _watch('disc-menu-pointer', (v) async => _set(() => _overButton = v == 'button'));
+    await _watch('disc-menu-call-allowed', (v) async => _set(() => _menuCallAllowed = v != 'no'));
+    await _watch('video-params/h', (v) async {
       _videoHeight = int.tryParse(v) ?? 0;
       await _maybeMatchRefresh();
       // The window may be on another screen by now, or the rate changed.
       await _paceToDisplay();
     });
-    await _mpv.observeProperty('container-fps', (v) async {
+    await _watch('container-fps', (v) async {
       final f = double.tryParse(v) ?? 0;
       if (f == _containerFps) return;
       _containerFps = f;
       _maybeMatchRefresh();
     });
-    await _mpv.observeProperty('video-params/aspect', (v) async {
+    await _watch('video-params/dw', (v) async {
+      _videoSize = Size(double.tryParse(v) ?? 0, _videoSize.height);
+      _fitWindow();
+    });
+    await _watch('video-params/dh', (v) async {
+      _videoSize = Size(_videoSize.width, double.tryParse(v) ?? 0);
+      _fitWindow();
+    });
+    await _watch('video-params/aspect', (v) async {
       final a = double.tryParse(v);
       if (a != null && a > 0) _set(() => _aspect = a);
     });
-    await _mpv.observeProperty('chapter', (v) async => _set(() => _chapter = int.tryParse(v) ?? -1));
-    await _mpv.observeProperty('chapters', (v) async => _set(() => _chapters = int.tryParse(v) ?? 0));
-    await _mpv.observeProperty('chapter-list', (v) async => _set(() => _chapterStarts = _parseChapters(v)));
-    await _mpv.observeProperty('current-edition', (v) async {
+    await _watch('chapter', (v) async => _set(() => _chapter = int.tryParse(v) ?? -1));
+    await _watch('chapters', (v) async => _set(() => _chapters = int.tryParse(v) ?? 0));
+    await _watch('chapter-list', (v) async => _set(() => _chapterStarts = _parseChapters(v)));
+    await _watch('current-edition', (v) async {
       _maybeOfferNext(); // before the title changes: was the film at its end?
       _set(() => _title = int.tryParse(v) ?? -1);
     });
-    await _mpv.observeProperty('editions', (v) async => _loadTitles());
+    await _watch('editions', (v) async => _loadTitles());
     _showClosedCaptions = await PlaybackPrefs.closedCaptions();
-    await _mpv.observeProperty('track-list', (v) async {
+    await _watch('track-list', (v) async {
       try {
         final list = jsonDecode(v);
-        if (list is List) _set(() => _mpvTracks = [for (final t in list) if (t is Map) t.cast<String, dynamic>()]);
+        if (list is! List) return;
+        final tracks = [for (final t in list) if (t is Map) t.cast<String, dynamic>()];
+        // The selected tracks, from the list too: a DVD can switch its
+        // subtitles off (or on) without mpv reporting a change of "sid".
+        String chosen(String type) =>
+            '${tracks.where((t) => t['type'] == type && t['selected'] == true).firstOrNull?['id'] ?? 'no'}';
+        _set(() {
+          _mpvTracks = tracks;
+          _sid = chosen('sub');
+          _aid = chosen('audio');
+        });
       } catch (_) {}
     });
-    await _mpv.observeProperty('aid', (v) async => _set(() => _aid = v));
-    await _mpv.observeProperty('sid', (v) async => _set(() => _sid = v));
-    await _mpv.observeProperty('volume', (v) async => _set(() => _volume = double.tryParse(v) ?? _volume));
-    await _mpv.observeProperty('mute', (v) async => _set(() => _muted = v == 'yes'));
+    await _watch('aid', (v) async => _set(() => _aid = v));
+    await _watch('sid', (v) async => _set(() => _sid = v));
+    await _watch('volume', (v) async => _set(() => _volume = double.tryParse(v) ?? _volume));
+    await _watch('mute', (v) async => _set(() => _muted = v == 'yes'));
     _subs.addAll([
       _player.stream.error.listen((e) => _lastError = e),
       _player.stream.tracks.listen((_) => _set(() {})),
     ]);
     // The disc is loaded with "loadfile" (see disc_loader.dart), which
     // media_kit's own playback state doesn't follow: read mpv's state.
-    await _mpv.observeProperty('pause', (v) async => _set(() => _playing = v == 'no'));
-    await _mpv.observeProperty('time-pos', (v) async {
+    await _watch('pause', (v) async {
+      _set(() => _playing = v == 'no');
+      _keepDrawing();
+    });
+    await _watch('time-pos', (v) async {
       final t = double.tryParse(v);
-      if (t != null) _set(() => _pos = Duration(milliseconds: (t * 1000).round()));
+      if (t != null) _moveTo(Duration(milliseconds: (t * 1000).round()));
       _maybeMarkWatched();
       _maybeOfferNext();
     });
-    await _mpv.observeProperty('duration', (v) async {
+    await _watch('duration', (v) async {
       final t = double.tryParse(v);
       _set(() => _dur = t == null ? Duration.zero : Duration(milliseconds: (t * 1000).round()));
     });
-    await _mpv.observeProperty('vo-configured', (v) async {
+    await _watch('vo-configured', (v) async {
       _voConfigured = v == 'yes';
       _updateSpinner();
     });
-    await _mpv.observeProperty('paused-for-cache', (v) async {
+    await _watch('paused-for-cache', (v) async {
       _waitingForData = v == 'yes';
       _updateSpinner();
     });
-    await _mpv.observeProperty('idle-active', (v) async {
+    await _watch('idle-active', (v) async {
       if (v == 'no') {
         _sawActive = true;
       } else if (v == 'yes' && _sawActive) {
@@ -415,6 +510,130 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _lastSaved = null;
     // The server also forgets the resume point.
     widget.api.setWatched(widget.disc, true).catchError((_) => widget.disc.meta);
+  }
+
+  /// On Android the film takes the whole screen: the status and navigation
+  /// bars hide (a swipe from the edge brings them back for a moment), and a
+  /// phone turns to landscape either way round.
+  void _enterAndroidPlayer() {
+    if (!Platform.isAndroid) return;
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    if (_ui == UiMode.mobile) {
+      SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
+    }
+  }
+
+  /// Android: while a disc plays, draw on every screen refresh. mpv hands
+  /// each video frame to Flutter, which is otherwise idle between frames;
+  /// waking it up takes a varying part of a refresh, so a film frame meant
+  /// for 2 refreshes (a DVD's 3:2 cadence: 2, 3, 2, 3) could stay for 1 or
+  /// 4, a visible judder. Drawing every refresh picks up each frame at the
+  /// next one. Measured on a 60 Hz phone screen: 135 of 144 film frames held
+  /// for their 2 or 3 refreshes, against 85 when idle between frames. Stops
+  /// while paused (nothing new to show).
+  void _keepDrawing() {
+    if (!Platform.isAndroid || _drawing || !_playing || !mounted) return;
+    _drawing = true;
+    SchedulerBinding.instance.scheduleFrameCallback(_drawFrame);
+    SchedulerBinding.instance.scheduleFrame();
+  }
+
+  bool _drawing = false;
+
+  /// Developer aid: BEAMDISC_ANDROID_IDLE=1 draws only when needed, as before.
+  static final _idleBetweenFrames = devEnv['BEAMDISC_ANDROID_IDLE'] == '1';
+
+  void _drawFrame(Duration _) {
+    if (!mounted || !_playing || _idleBetweenFrames) {
+      _drawing = false;
+      return;
+    }
+    SchedulerBinding.instance.scheduleFrameCallback(_drawFrame);
+    SchedulerBinding.instance.scheduleFrame();
+  }
+
+  /// Back on the shelf the bars return, and the screen turns the way the
+  /// phone's own setting says: portrait with auto-rotate off (Android
+  /// offers its rotate button when the phone is turned), or with the phone.
+  void _leaveAndroidPlayer() {
+    if (!Platform.isAndroid) return;
+    if (_androidModeSet) _androidWindow.invokeMethod<void>('setDisplayMode', 0).catchError((_) {});
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    SystemChrome.setPreferredOrientations([]);
+  }
+
+  static const _androidWindow = MethodChannel('app.beamdisc.beamdisc/android_tv');
+  bool _androidModeSet = false;
+  double _androidModeFps = 0;
+
+  /// Show the disc at a refresh rate that is a whole multiple of its frame
+  /// rate (60 Hz for an NTSC DVD on a 120 Hz phone). Developer aid:
+  /// BEAMDISC_ANDROID_HZ=(a rate) picks the rate, 0 leaves the screen alone.
+  Future<void> _matchAndroidDisplay() async {
+    if (_videoHeight <= 0 || (_isBluray && _containerFps <= 0)) return;
+    final fps = discFps(bluray: _isBluray, height: _videoHeight, containerFps: _containerFps);
+    if (fps == _androidModeFps) return;
+    _androidModeFps = fps;
+    final prefer = double.tryParse(devEnv['BEAMDISC_ANDROID_HZ'] ?? '');
+    if (prefer == 0) return;
+    try {
+      final list = await _androidWindow.invokeMethod<List<Object?>>('displayModes') ?? const [];
+      final modes = [
+        for (final m in list)
+          if (m is List && m.length == 2 && m[0] is int && m[1] is num) (m[0] as int, (m[1] as num).toDouble())
+      ];
+      final id = pickAndroidMode(fps: fps, modes: modes, prefer: prefer);
+      if (id == null || !mounted) return;
+      await _androidWindow.invokeMethod<void>('setDisplayMode', id);
+      _androidModeSet = true;
+    } on PlatformException {
+      // left as it is
+    } on MissingPluginException {
+      // left as it is
+    }
+  }
+
+  Future<void> _setUpAndroidVideo() async {
+    // The video plugin sets its own decoder options when it creates its
+    // output: these must come after that.
+    try {
+      await _video.platform.future.timeout(const Duration(seconds: 10));
+    } on TimeoutException {
+      return;
+    }
+    for (final o in androidVideoOptions(kind: widget.disc.kind, arm32: isArm32).entries) {
+      await _mpv.setProperty(o.key, o.value);
+    }
+    final hw = devEnv['BEAMDISC_ANDROID_HWDEC'];
+    if (hw != null && hw.isNotEmpty) await _mpv.setProperty('hwdec', hw);
+  }
+
+  /// The video's own display size (a 4:3 DVD 640x480, 16:9 853x480).
+  Size _videoSize = Size.zero;
+
+  /// The picture's area on screen, from the last layout.
+  Size _pictureBox = Size.zero;
+
+  /// What the window was last fitted to: video size and the app around it.
+  String _fittedFor = '';
+
+  /// Windowed in the Desktop layout, the window takes the shape of the
+  /// video: its own size when the disc starts, and again whenever the
+  /// picture changes shape (a 4:3 menu leading to a 16:9 film).
+  void _fitWindow() {
+    if (!AppWindow.supported || _ui != UiMode.desktop || _fullscreen) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _fullscreen || _videoSize.width < 16 || _videoSize.height < 16) return;
+      if (_pictureBox.isEmpty) return;
+      final view = View.of(context);
+      final dpr = MediaQuery.of(context).devicePixelRatio; // includes the interface size
+      final extraW = (view.physicalSize.width - _pictureBox.width * dpr).round().clamp(0, 20000);
+      final extraH = (view.physicalSize.height - _pictureBox.height * dpr).round().clamp(0, 20000);
+      final key = '${_videoSize.width.round()}x${_videoSize.height.round()}+${extraW}x$extraH';
+      if (key == _fittedFor) return;
+      _fittedFor = key;
+      AppWindow.fitVideo(_videoSize.width.round(), _videoSize.height.round(), extraW, extraH);
+    });
   }
 
   double _pacedHz = 0;
@@ -450,6 +669,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// evenly, if it isn't at one (Settings › Picture › Smooth motion, when
   /// the user also chose to switch the screen).
   Future<void> _maybeMatchRefresh() async {
+    if (Platform.isAndroid) return _matchAndroidDisplay();
     if (_refreshTried || !Platform.isWindows || _videoHeight <= 0) return;
     if (_isBluray && _containerFps <= 0) return;
     _refreshTried = true;
@@ -581,7 +801,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       final main = s?.mainTitle;
       final resume = widget.resume;
       if (main == null && resume == null) return;
-      if (!await waitForProperty(_mpv, 'editions', (v) => (int.tryParse(v) ?? 0) > 0, const Duration(seconds: 20),
+      if (!await waitForProperty(_mpv, 'editions', (v) => (int.tryParse(v) ?? 0) > 0, const Duration(seconds: 60),
           cancelled: gone)) {
         return;
       }
@@ -644,6 +864,25 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (ok || !mounted) return;
     _toast("This disc doesn't allow skipping to its menu, so it plays from the start.");
   }
+
+  /// Follow the playback position. mpv reports it for every picture, up to
+  /// 60 times a second, and redrawing the whole player each time took time
+  /// a slow TV stick needs for the video: redraw when the clock or the
+  /// timeline would visibly move.
+  void _moveTo(Duration pos) {
+    _pos = pos;
+    // Nothing shows the position while the controls are hidden; showing
+    // them redraws with the latest. (A redraw took up to 14 ms on a phone,
+    // longer than a 120 Hz refresh: the video frame on screen then stayed
+    // a refresh too long.)
+    if (!_clockShown) return;
+    if ((pos - _drawnPos).abs() < const Duration(milliseconds: 250) && pos.inSeconds == _drawnPos.inSeconds) return;
+    _set(() => _drawnPos = pos);
+  }
+
+  /// Whether the position is on screen: the controls, the TV side panel,
+  /// or the desktop bar of a window (always shown).
+  bool get _clockShown => _controls || _tvPanel != _TvPanel.none || (_ui == UiMode.desktop && !_fullscreen);
 
   void _set(VoidCallback f) {
     if (mounted) setState(f);
@@ -1078,9 +1317,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _skipTimer?.cancel();
     _tvHide?.cancel();
     _seekFlashTimer?.cancel();
+    _statsTimer?.cancel();
+    if (devEnv['BEAMDISC_STATS'] == '1') SchedulerBinding.instance.removeTimingsCallback(_countFrames);
     // The next disc's player keeps the window as it is.
     if (!_handingOff) {
       AppWindow.applySetting();
+      AppWindow.restoreSize();
+      _leaveAndroidPlayer();
       AppWindow.restoreRefresh();
     }
     for (final s in _subs) {
@@ -1134,8 +1377,21 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
-  /// Android back: first show the controls (or close a TV panel), then leave.
-  bool get _canPop => _ui == UiMode.tv ? _tvPanel == _TvPanel.none && _controls : _controls;
+  /// Back: on a phone it leaves the player at once (to the shelf, upright
+  /// again); with a remote it first shows the controls (or closes a TV
+  /// panel), then leaves.
+  bool get _canPop => switch (_ui) {
+        UiMode.tv => _tvPanel == _TvPanel.none && _controls,
+        UiMode.mobile => true,
+        _ => _controls,
+      };
+
+  /// A button that leaves the player (Eject, the back arrow, "Back to the
+  /// shelf"): it leaves at once. Back keys go through [_canPop] instead;
+  /// a button on screen is already visible, and in a window the bar never
+  /// hides, so asking it to "show the controls first" made Eject do
+  /// nothing when clicked more than 3 s after the mouse last moved.
+  void _leave() => Navigator.of(context).pop();
 
   void _onBlockedPop() {
     if (_ui == UiMode.tv) {
@@ -1149,6 +1405,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Widget _picture({required void Function(Offset, Size) onTap, VoidCallback? onDoubleTap, GestureTapDownCallback? onDoubleTapDown}) {
     return LayoutBuilder(builder: (context, c) {
       final box = Size(c.maxWidth, c.maxHeight);
+      if (box != _pictureBox) {
+        _pictureBox = box;
+        // The player bar came or went: the window fits around it.
+        _fitWindow();
+      }
       return MouseRegion(
         cursor: _menu
             ? (_overButton ? SystemMouseCursors.click : MouseCursor.defer)
@@ -1261,7 +1522,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
             Text("This disc couldn't be played.\n$_fatal",
                 textAlign: TextAlign.center, style: const TextStyle(color: Colors.white)),
             const SizedBox(height: 16),
-            OutlinedButton(onPressed: () => Navigator.of(context).maybePop(), child: const Text('Back to the shelf')),
+            OutlinedButton(onPressed: _leave, child: const Text('Back to the shelf')),
           ]),
         ),
       );
