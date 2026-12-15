@@ -385,7 +385,7 @@ mpv's core. On Android that could close a circle: the core waited for the
 video output (a window title or format change), the video output waited
 for a free picture buffer, and Flutter frees those buffers on the main
 thread, which was waiting for the core. The app froze and Android closed
-it; skipping to Cars' menu did it reliably. The calls now use mpv's
+it; a skip to a disc's menu could do it. The calls now use mpv's
 asynchronous API, observed values come with their events, observed
 listeners no longer hold up the event loop, and `mpv_terminate_destroy`
 runs in a short-lived isolate. Every client gets it, and the user
