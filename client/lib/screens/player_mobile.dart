@@ -40,7 +40,9 @@ extension _MobileUi on _PlayerScreenState {
         if (_loading) _spinner(),
         if (_seekFlash != null) _mobileSeekFlash(),
         if (_fatal != null) _errorBanner(),
-        _mobileTopBar(),
+        // The top bar (title, disc menus, tracks) only with the programme:
+        // never over a disc's menus or what plays before them.
+        if (_programme) _mobileTopBar(),
         if (_programme) _fade(align: Alignment.center, child: _mobileTransport()),
         if (_programme) _mobileBottomBar(),
         Positioned(
@@ -183,28 +185,20 @@ extension _MobileUi on _PlayerScreenState {
                     Text(widget.disc.title,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(color: Colors.white, fontSize: 19, fontWeight: FontWeight.w600)),
-                    if (_programme && _chapterText.isNotEmpty)
+                    if (_chapterText.isNotEmpty)
                       Text(_chapterText, style: const TextStyle(color: Colors.white70, fontSize: 13)),
                   ]),
                 ),
-                if (_onMenu)
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(20)),
-                    child: Text(Platform.isAndroid ? 'Disc menu: hold and slide to move, tap to choose' : 'Disc menu: tap an option, or hold and slide', style: const TextStyle(color: Colors.white, fontSize: 13)),
-                  ),
-                if (_programme) ...[
-                  // DVD: Top menu = the disc's title menu, Root menu = the
-                  // menu of what's playing. Blu-ray: Top and Pop-up menus.
-                  _mBtn(Icons.home_outlined, 'Top menu', () => _menuCall(_isBluray ? 'menu' : 'title-menu'), size: 28),
-                  if (_isBluray)
-                    _mBtn(Icons.picture_in_picture_alt, 'Pop-up menu', () => _nav('popup'), size: 28)
-                  else
-                    _mBtn(Icons.menu_book, 'Root menu', () => _menuCall('menu'), size: 28),
-                  _titlePicker(iconSize: 28),
-                  _audioPicker(iconSize: 28),
-                  _subPicker(iconSize: 28),
-                ],
+                // DVD: Top menu = the disc's title menu, Root menu = the
+                // menu of what's playing. Blu-ray: Top and Pop-up menus.
+                _mBtn(Icons.home_outlined, 'Top menu', () => _menuCall(_isBluray ? 'menu' : 'title-menu'), size: 28),
+                if (_isBluray)
+                  _mBtn(Icons.picture_in_picture_alt, 'Pop-up menu', () => _nav('popup'), size: 28)
+                else
+                  _mBtn(Icons.menu_book, 'Root menu', () => _menuCall('menu'), size: 28),
+                _titlePicker(iconSize: 28),
+                _audioPicker(iconSize: 28),
+                _subPicker(iconSize: 28),
               ]),
             ),
           ),

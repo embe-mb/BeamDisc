@@ -13,7 +13,7 @@ import 'tracks.dart';
 enum TitleClass { main, extra, clip, loop, interactive }
 
 class DiscTitle {
-  DiscTitle(this.n, this.seconds, this.cls, {this.audio = const [], this.subs = const []});
+  DiscTitle(this.n, this.seconds, this.cls, {this.audio = const [], this.subs = const [], this.aspect});
 
   /// DVD: title number (1-based). Blu-ray: playlist number (00800.mpls = 800).
   final int n;
@@ -23,6 +23,11 @@ class DiscTitle {
   /// The audio and subtitle streams the title declares, in the disc's order.
   final List<DiscTrack> audio;
   final List<DiscTrack> subs;
+
+  /// DVD: the picture shape the title declares, "4:3" or "16:9" (null when
+  /// unknown, or on a Blu-ray). It wins over the video stream's own flag,
+  /// which some discs get wrong for a whole film.
+  final String? aspect;
 
   static List<DiscTrack> _tracks(Object? v) => [
         for (final t in (v as List? ?? const []))
@@ -41,6 +46,7 @@ class DiscTitle {
         },
         audio: _tracks(j['audio']),
         subs: _tracks(j['subs']),
+        aspect: switch (j['aspect']) { '4:3' => '4:3', '16:9' => '16:9', _ => null },
       );
 }
 

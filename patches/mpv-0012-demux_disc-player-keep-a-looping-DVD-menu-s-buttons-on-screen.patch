@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH] demux_disc, player: keep a looping DVD menu's buttons on
+ screen
+
+Some DVD menus are a still picture that the disc plays again and again by
+jumping back to its start, with the buttons' subpicture sent once per pass.
+The picture's frame plays, the video reaches its end and holds that frame,
+and the jump's resync then flushes the subtitle decoder: the subpicture read
+just after the jump was gone, so from the second pass on the menu could be
+worked but showed no highlight.
+
+- demux_disc: on a DVD jump resync in a menu, re-deliver the subpictures
+  that were read after that jump (as was already done for held stills).
+- player: subtitles are drawn with each video frame, at its time. While the
+  video holds its last frame there is no next frame, so a subpicture that
+  arrives after it, or starts a moment later than it, was never drawn.
+  Draw at the playback time whenever what it shows changes. The next video
+  frame goes back to its own time.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ demux/demux_disc.c | 30 +++++++++++++++++++++++-------
+ player/core.h      |  4 ++++
+ player/sub.c       | 24 ++++++++++++++++++++++++
+ 3 files changed, 51 insertions(+), 7 deletions(-)
+
+diff --git a/demux/demux_disc.c b/demux/demux_disc.c
+index 1edebe0..d8ae732 100644
+--- a/demux/demux_disc.c
++++ b/demux/demux_disc.c
+@@ -81,6 +81,7 @@ struct priv {
+         struct demux_packet *pkt;   // clone, with playback-rebased timestamps
+         struct sh_stream *sh;       // outer stream it belongs to
+         bool pending;               // re-deliver on next read
++        uint32_t disc_id;           // discontinuity id when it was read
+     } dvd_sub_hold[MAX_DVD_SPU_STREAMS];
+ 
+     bool seek_reinit;   // refresh the metadata after a seek
+@@ -106,14 +107,22 @@ static void clear_dvd_sub_holds(struct priv *p)
+     }
+ }
+ 
+-// Mark retained subpictures of selected streams for re-delivery.
+-static void arm_dvd_sub_holds(struct priv *p)
++// Mark retained subpictures of selected streams for re-delivery. With
++// only_disc_id, only those read after that jump (the new position's own).
++// Returns whether any was armed.
++static bool arm_dvd_sub_holds(struct priv *p, bool only_disc_id, uint32_t disc_id)
+ {
++    bool any = false;
+     for (int i = 0; i < MAX_DVD_SPU_STREAMS; i++) {
+         struct dvd_sub_hold *h = &p->dvd_sub_hold[i];
+-        if (h->pkt && h->sh && demux_stream_is_selected(h->sh))
++        if (h->pkt && h->sh && demux_stream_is_selected(h->sh) &&
++            (!only_disc_id || h->disc_id == disc_id))
++        {
+             h->pending = true;
++            any = true;
++        }
+     }
++    return any;
+ }
+ 
+ static struct outer_state *get_ostate(struct priv *p, struct sh_stream *sh)
+@@ -164,13 +173,13 @@ static void reselect_streams(demuxer_t *demuxer)
+ {
+     struct priv *p = demuxer->priv;
+     push_active_track(demuxer);
+-    arm_dvd_sub_holds(p);
++    arm_dvd_sub_holds(p, false, 0);
+ }
+ 
+ static void d_nav_refresh(demuxer_t *demuxer)
+ {
+     struct priv *p = demuxer->priv;
+-    arm_dvd_sub_holds(p);
++    arm_dvd_sub_holds(p, false, 0);
+ }
+ 
+ static void get_disc_track_info(struct stream *stream, struct sh_stream *sh, bool dvd)
+@@ -751,9 +760,13 @@ static void d_seek(demuxer_t *demuxer, double seek_pts, int flags)
+     // the same menu on screen with no data left to redraw it, so keep what we
+     // retained and re-deliver it. A genuinely new subpicture replaces the hold
+     // when it arrives.
++    // A menu that loops its background by jumping back (a cell or program
++    // played again) has its button picture read just after the jump, before
++    // this resync, which then flushes it from the decoder: keep that one too.
+     if (p->is_dvd && resync && nav.still_active) {
+-        arm_dvd_sub_holds(p);
+-    } else {
++        arm_dvd_sub_holds(p, false, 0);
++    } else if (!(p->is_dvd && resync && nav.menu_active &&
++                 arm_dvd_sub_holds(p, true, nav.discontinuity_id))) {
+         clear_dvd_sub_holds(p);
+     }
+ 
+@@ -884,6 +897,9 @@ static bool deliver_dvd_sub(struct demuxer *demuxer, struct sh_stream *sh,
+         h->pkt = demux_copy_packet(demuxer->packet_pool, pkt);
+         h->sh = sh;
+         h->pending = false;
++        struct stream_nav_state nav = {0};
++        if (stream_control(demuxer->stream, STREAM_CTRL_GET_NAV_STATE, &nav) >= 1)
++            h->disc_id = nav.discontinuity_id;
+     }
+     MP_DBG(demuxer, "dvd sub 0x%x packet: pts=%f selected=%d (held)\n",
+            sh->demuxer_id, pkt->pts, demux_stream_is_selected(sh));
+diff --git a/player/core.h b/player/core.h
+index 54171ec..5579bcc 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -146,6 +146,10 @@ struct track {
+ 
+     /* Heuristic for potentially redrawing subs. */
+     bool redraw_subs;
++    // While the video holds its last frame: the subtitle shown at the
++    // playback time, as last drawn (see update_subtitle()).
++    bool held_sub_valid;
++    double held_sub_start, held_sub_end;
+ 
+     // Current decoding state (NULL if selected==false)
+     struct mp_decoder_wrapper *dec;
+diff --git a/player/sub.c b/player/sub.c
+index 294922a..ebb08f0 100644
+--- a/player/sub.c
++++ b/player/sub.c
+@@ -156,6 +156,30 @@ static bool update_subtitle(struct MPContext *mpctx, double video_pts,
+         }
+     }
+ 
++    // Subtitles are drawn with each video frame, at its time. While the
++    // video holds its last frame (a DVD menu made of one still picture, or
++    // a menu that loops by jumping back) there is no next frame: a button
++    // picture timed a moment after the still, or delivered again after the
++    // jump, was never drawn. Draw at the playback time whenever what it
++    // shows changes. The next video frame goes back to its own time.
++    if (!still_image && mpctx->video_out && mpctx->video_status == STATUS_EOF &&
++        video_pts != MP_NOPTS_VALUE)
++    {
++        struct sd_times t = sub_get_times(dec_sub, video_pts);
++        if (!track->held_sub_valid || t.start != track->held_sub_start ||
++            t.end != track->held_sub_end)
++        {
++            track->held_sub_valid = true;
++            track->held_sub_start = t.start;
++            track->held_sub_end = t.end;
++            osd_set_force_video_pts(mpctx->osd, video_pts);
++            osd_query_and_reset_want_redraw(mpctx->osd);
++            vo_redraw(mpctx->video_out);
++        }
++    } else {
++        track->held_sub_valid = false;
++    }
++
+     track->redraw_subs = false;
+     return packets_read;
+ }
+-- 
+2.54.0.windows.1
+

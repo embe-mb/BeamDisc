@@ -21,7 +21,9 @@ extension _DesktopUi on _PlayerScreenState {
       ),
       if (_loading) _spinner(),
       if (_fatal != null) _errorBanner(),
-      if (!hasBar || _fullscreen) _desktopTopOverlay(hasBar: hasBar),
+      // The title only over the programme in fullscreen: never over a
+      // disc's menus or what plays before them.
+      if (_fullscreen && hasBar) _desktopTopOverlay(),
       Positioned(right: 24, bottom: _fullscreen && hasBar && _controls ? 110 : 24, child: _skipButton()),
       if (_fullscreen && hasBar) _fade(align: Alignment.bottomCenter, child: _desktopBar()),
     ]);
@@ -48,9 +50,9 @@ extension _DesktopUi on _PlayerScreenState {
     return KeyEventResult.ignored;
   }
 
-  /// The title and the menu hint over the picture (menus, fullscreen). Eject
-  /// and exit-fullscreen only when the bar (which has both) isn't shown.
-  Widget _desktopTopOverlay({required bool hasBar}) => _fade(
+  /// The title over the programme in fullscreen (the bar has Eject and
+  /// exit-fullscreen).
+  Widget _desktopTopOverlay() => _fade(
         align: Alignment.topCenter,
         child: Container(
           padding: const EdgeInsets.fromLTRB(8, 6, 16, 20),
@@ -59,24 +61,12 @@ extension _DesktopUi on _PlayerScreenState {
                 begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [Colors.black87, Colors.transparent]),
           ),
           child: Row(children: [
-            if (!hasBar) ...[
-              _dBtn(Icons.eject, 'Eject (back to the shelf)', _leave),
-              const SizedBox(width: 6),
-            ] else
-              const SizedBox(width: 12),
+            const SizedBox(width: 12),
             Expanded(
               child: Text(widget.disc.title,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.w700)),
             ),
-            if (_onMenu)
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(20)),
-                child: const Text('Disc menu: arrows + Enter, or click',
-                    style: TextStyle(color: Colors.white, fontSize: 12)),
-              ),
-            if (_fullscreen && !hasBar) _dBtn(Icons.fullscreen_exit, 'Exit fullscreen (Esc)', _toggleFullscreen),
           ]),
         ),
       );

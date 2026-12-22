@@ -80,4 +80,21 @@ void main() {
     expect(s.titles.length, 2);
     expect(DiscStructure.fromJson({}).titles, isEmpty);
   });
+
+  test('a DVD title keeps the picture shape its title set declares', () {
+    final s = DiscStructure.fromJson({
+      'kind': 'dvd',
+      'titles': [
+        {'n': 1, 'seconds': 7000.0, 'class': 'main', 'aspect': '4:3'},
+        {'n': 2, 'seconds': 30.0, 'class': 'clip', 'aspect': '16:9'},
+        {'n': 3, 'seconds': 30.0, 'class': 'clip', 'aspect': '2.35:1'},
+        {'n': 4, 'seconds': 30.0, 'class': 'clip'},
+      ],
+    });
+    expect(s.dvdTitle(0)?.aspect, '4:3');
+    expect(s.dvdTitle(1)?.aspect, '16:9');
+    expect(s.dvdTitle(2)?.aspect, isNull); // only the two DVD shapes
+    expect(s.dvdTitle(3)?.aspect, isNull); // an older server
+    expect(s.dvdTitle(-1), isNull); // a menu
+  });
 }

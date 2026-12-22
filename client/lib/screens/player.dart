@@ -279,6 +279,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
   bool _osdShown = false;
   Timer? _osdTimer;
 
+  // Android: the volume level, shown for a moment when it changes.
+  bool _volumeShown = false;
+  Timer? _volumeTimer;
+
   // Desktop.
   /// Starts as the app's window is (Settings › Window), then F / F11.
   bool _fullscreen = AppWindow.isFullScreen;
@@ -380,6 +384,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final structure = widget.api.structure(widget.disc);
     structure.then((s) {
       _set(() => _structure = s);
+      _applyDeclaredAspect();
       // Games and galleries kept in titles: their buttons work like a menu's.
       final buttons = s?.buttonTitles ?? '';
       if (mounted && buttons.isNotEmpty) _mpv.setProperty('dvd-button-titles', buttons);
@@ -400,6 +405,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       });
       if (menu) _popupWait?.cancel();
       _maybeOfferNext();
+      _applyDeclaredAspect();
       if (_subsOff) _mpv.setProperty('sid', menu ? 'auto' : 'no');
       _applySubLayout(menu: menu);
       // A menu that appeared under a still mouse: is it on a button?
@@ -452,6 +458,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     await _watch('current-edition', (v) async {
       _maybeOfferNext(); // before the title changes: was the film at its end?
       _set(() => _title = int.tryParse(v) ?? -1);
+      _applyDeclaredAspect();
     });
     await _watch('editions', (v) async => _loadTitles());
     _showClosedCaptions = await PlaybackPrefs.closedCaptions();
@@ -955,8 +962,82 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void _seekTo(Duration t) => _mpv.command(['seek', (t.inMilliseconds / 1000).toStringAsFixed(3), 'absolute']);
   void _goToChapter(int i) => _mpv.setProperty('chapter', '$i');
   void _playTitle(int id) => _mpv.setProperty('edition', '$id');
-  void _setVolume(double v) => _mpv.setProperty('volume', v.clamp(0, 130).toStringAsFixed(0));
-  void _toggleMute() => _mpv.command(['cycle', 'mute']);
+  void _setVolume(double v) {
+    _mpv.setProperty('volume', v.clamp(0, 130).toStringAsFixed(0));
+    _flashVolume();
+  }
+
+  void _toggleMute() {
+    _mpv.command(['cycle', 'mute']);
+    _flashVolume();
+  }
+
+  /// Android: show the volume level for a moment, also over a disc menu.
+  void _flashVolume() {
+    if (!Platform.isAndroid) return;
+    _volumeTimer?.cancel();
+    _set(() => _volumeShown = true);
+    _volumeTimer = Timer(const Duration(milliseconds: 1500), () => _set(() => _volumeShown = false));
+  }
+
+  /// The level from [_flashVolume]: a slim bar at the right edge of the
+  /// screen, whichever way up the phone is held.
+  Widget _volumeIndicator() {
+    final level = _muted ? 0.0 : (_volume / 100).clamp(0.0, 1.0);
+    return Positioned(
+      right: 0,
+      top: 0,
+      bottom: 0,
+      child: IgnorePointer(
+        child: SafeArea(
+          left: false,
+          child: Center(
+            child: AnimatedOpacity(
+              opacity: _volumeShown ? 1 : 0,
+              duration: Duration(milliseconds: _volumeShown ? 120 : 400),
+              child: Container(
+                margin: const EdgeInsets.only(right: 20),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 14),
+                decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(24)),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Icon(
+                      _muted || _volume == 0
+                          ? Icons.volume_off
+                          : _volume < 50
+                              ? Icons.volume_down
+                              : Icons.volume_up,
+                      color: Colors.white,
+                      size: 24),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: 6,
+                    height: 150,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(3),
+                      child: Stack(children: [
+                        const Positioned.fill(child: ColoredBox(color: Colors.white24)),
+                        Align(
+                          alignment: Alignment.bottomCenter,
+                          child: FractionallySizedBox(
+                            heightFactor: level,
+                            widthFactor: 1,
+                            child: const ColoredBox(color: Colors.white),
+                          ),
+                        ),
+                      ]),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(_muted ? 'Muted' : '${_volume.round()}%',
+                      style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600)),
+                ]),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 
   /// Subtitle size and height from Settings, during the film only: a menu's
   /// buttons are subtitle pictures too and must stay where the disc put them.
@@ -977,6 +1058,22 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// What the playing DVD title declares (null on a Blu-ray or a menu: then
   /// mpv's own list is named instead).
   DiscTitle? get _declared => _structure?.dvdTitle(_title);
+
+  String _aspectOverride = 'no';
+
+  /// A DVD title is shown in the shape its title set declares, as a disc
+  /// player does. Some discs flag a 4:3 film as 16:9 in the video stream
+  /// itself, after the first few seconds, and the picture came out
+  /// stretched. Menus and Blu-rays keep the stream's own flag (see
+  /// video-aspect-method in _start).
+  void _applyDeclaredAspect() {
+    final t = _declared;
+    final inMenu = _menu && t?.cls != TitleClass.interactive;
+    final want = (inMenu ? null : t?.aspect) ?? 'no';
+    if (want == _aspectOverride || !mounted) return;
+    _aspectOverride = want;
+    _mpv.setProperty('video-aspect-override', want);
+  }
 
   List<TrackChoice> get _audioTracks =>
       buildTrackChoices(type: 'audio', mpvTracks: _mpvTracks, declared: _declared?.audio);
@@ -1335,6 +1432,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _reportTimer?.cancel();
     widget.api.stopPlaying(widget.disc).catchError((_) {});
     _osdTimer?.cancel();
+    _volumeTimer?.cancel();
     if (_rememberVolume) PlayerPrefs.setVolume(_volume);
     FocusManager.instance.removeListener(_keepFocus);
     _hide?.cancel();
@@ -1392,6 +1490,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
               _ => _buildMobile(),
             },
             _osdSign(),
+            if (Platform.isAndroid) _volumeIndicator(),
             if (_fastPending)
               const ColoredBox(
                 color: Colors.black,

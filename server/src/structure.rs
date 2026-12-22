@@ -25,7 +25,7 @@ use crate::discfs::{DiscFs, Entry};
 use crate::json::string;
 
 /// Bump when the parser's output changes, so cached entries are redone.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 const MAX_IFO: u64 = 4 << 20;
 const MAX_INDEX: u64 = 1 << 20;
@@ -149,6 +149,10 @@ pub struct Title {
     pub vts: u8,
     /// Blu-ray: other playlist numbers with exactly the same content.
     pub same_as: Vec<u32>,
+    /// DVD: the picture shape the title set declares (true = 16:9, false =
+    /// 4:3). A player sets the screen from this; the video stream's own flag
+    /// can disagree with it, and then the disc's declaration is the right one.
+    pub wide: Option<bool>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -241,8 +245,9 @@ fn read_dvd(fs: &dyn DiscFs) -> io::Result<Option<Structure>> {
     let mut interactive = Vec::new();
     for (n, angles, ptts, vts, ttn, button_flag) in raw {
         let mut t = Title { n, seconds: 0.0, chapters: ptts, angles, audio: Vec::new(), subs: Vec::new(),
-                            class: Class::Clip, vts, same_as: Vec::new() };
+                            class: Class::Clip, vts, same_as: Vec::new(), wide: None };
         if let Some(Some(ifo)) = sets.get(&vts) {
+            t.wide = u8at(ifo, 0x200).map(|b| (b >> 2) & 3 == 3);
             let mut shape = Shape { button_flag, ..Default::default() };
             dvd_title(ifo, ttn, &mut t, &mut shape);
             if shape.maybe_interactive(t.seconds) {
@@ -571,7 +576,7 @@ fn mpls(b: &[u8], num: u32) -> Option<(Title, Vec<(String, u32, u32)>)> {
     let mut ticks: u64 = 0;
     let mut items = Vec::new();
     let mut t = Title { n: num, seconds: 0.0, chapters: 0, angles: 1, audio: Vec::new(), subs: Vec::new(),
-                        class: Class::Clip, vts: 0, same_as: Vec::new() };
+                        class: Class::Clip, vts: 0, same_as: Vec::new(), wide: None };
     for i in 0..n_items {
         let len = be16(b, p)? as usize;
         let it = p + 2;
@@ -676,6 +681,9 @@ impl Structure {
                 t.n, t.seconds, t.chapters, t.angles, t.class.name(), tracks_json(&t.audio), tracks_json(&t.subs));
             if t.vts > 0 {
                 s += &format!(",\"vts\":{}", t.vts);
+            }
+            if let Some(wide) = t.wide {
+                s += if wide { ",\"aspect\":\"16:9\"" } else { ",\"aspect\":\"4:3\"" };
             }
             if !t.same_as.is_empty() {
                 s += &format!(",\"same_as\":[{}]", t.same_as.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","));
@@ -788,7 +796,7 @@ mod tests {
             j.extend_from_slice(&junk);
             let _ = mpls(&j, 1);
             let mut t = Title { n: 0, seconds: 0.0, chapters: 0, angles: 1, audio: vec![], subs: vec![],
-                                class: Class::Clip, vts: 0, same_as: vec![] };
+                                class: Class::Clip, vts: 0, same_as: vec![], wide: None };
             dvd_title(&junk, 1, &mut t, &mut Shape::default());
             let _ = nav_buttons(&junk);
             let _ = menu_count(&junk, 0);
@@ -798,7 +806,7 @@ mod tests {
     #[test]
     fn file_roles() {
         let t = vec![Title { n: 1, seconds: 6000.0, chapters: 20, angles: 1, audio: vec![], subs: vec![],
-                             class: Class::Main, vts: 1, same_as: vec![] }];
+                             class: Class::Main, vts: 1, same_as: vec![], wide: None }];
         assert_eq!(dvd_file_role("VTS_01_0.VOB", &t), "title set 1 menus");
         assert_eq!(dvd_file_role("vts_01_2.vob", &t), "title set 1 programme, part 2 (title 1)");
         assert_eq!(dvd_file_role("VIDEO_TS.VOB", &t), "title menu video");

@@ -324,6 +324,23 @@ but its buttons had no highlight. It now switches to the stream libdvdnav
 names for the menu unless that one is already on; the film's track comes
 back when the menu closes.
 
+## mpv-0012: a looping menu keeps its buttons on screen
+
+Some DVD menus are a still picture that the disc plays again and again by
+jumping back to its start, with the buttons' subpicture sent once per pass.
+The video reaches the end of that one frame and holds it, then the jump's
+resync flushed the subtitle decoder, taking the subpicture read just after
+the jump with it: from the second pass on, the menu could be worked but
+showed no highlight.
+
+- After a DVD jump in a menu, the subpictures read since that jump are
+  delivered again, as was already done for held stills.
+- Subtitles are drawn with each video frame, at its time. While the video
+  holds its last frame there is no next frame, so a subpicture that arrived
+  after it, or starts a moment later than it, was never drawn. It is now
+  drawn at the playback time whenever what should show changes; the next
+  video frame goes back to its own time.
+
 ## media_kit_video-0001: Linux video drawn with the GPU again
 
 Since Flutter 3.38, no EGL context is current on the thread where
