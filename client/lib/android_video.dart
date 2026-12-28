@@ -57,9 +57,15 @@ Map<String, String> androidVideoOptions({required DiscKind kind, required bool a
 /// The display mode (from [modes], id and refresh rate) that shows [fps]
 /// evenly, or null to leave the screen as it is. Phones switch between
 /// their own rates without the screen going dark, so they need no setting;
-/// a TV switches only with Settings › Video › switch the refresh rate.
+/// a TV switches only with Settings › Picture › switch the refresh rate.
+///
+/// When no rate shows every frame equally long, the least uneven one: a
+/// steady 3:2 for film at 60 Hz, or the fastest rate for a PAL disc on a 60
+/// and 120 Hz phone, where the leftover unevenness is half as long. A
+/// [television] isn't made to go dark for the last of these.
 /// [prefer] (a developer aid) picks a rate outright.
-int? pickAndroidMode({required double fps, required List<(int, double)> modes, double? prefer}) {
+int? pickAndroidMode(
+    {required double fps, required List<(int, double)> modes, double? prefer, bool television = false}) {
   if (prefer != null) {
     for (final m in modes) {
       if ((m.$2 - prefer).abs() < 0.5) return m.$1;
@@ -68,7 +74,7 @@ int? pickAndroidMode({required double fps, required List<(int, double)> modes, d
   }
   if (fps <= 0) return null;
   (int, double)? best;
-  var bestCost = 1.0; // only modes that show every frame equally long
+  var bestCost = television ? 2.0 : 100.0; // 100: slower than the disc
   for (final m in modes) {
     final c = cadenceCost(m.$2, fps);
     // Equal: the lower rate, which gives each frame more time to arrive.

@@ -24,7 +24,8 @@ pub struct Request {
     pub path: String,
     pub query: String,
     headers: Vec<(String, String)>,
-    /// PUT and POST only, at most crate::meta::MAX_BODY bytes.
+    /// PUT and POST only, at most crate::meta::MAX_BODY bytes unless the
+    /// server's BodyLimit allows this request more.
     pub body: Vec<u8>,
     /// The address the request came from.
     pub peer: IpAddr,
@@ -55,6 +56,8 @@ pub trait RangeSource: Send + Sync {
 pub enum Body {
     Bytes(Vec<u8>),
     Range { src: Arc<dyn RangeSource>, start: u64, len: u64 },
+    /// Something whose length isn't known yet, sent in chunks as it comes.
+    Stream(Box<dyn Read + Send>),
 }
 
 pub struct Response {
@@ -128,9 +131,13 @@ pub fn parse_range(r: &str, size: u64) -> Option<(u64, u64)> {
 
 pub type Handler = Arc<dyn Fn(&Request) -> Response + Send + Sync>;
 
+/// How long a body this request may have, asked (with only the headers read)
+/// when it announces more than crate::meta::MAX_BODY.
+pub type BodyLimit = Arc<dyn Fn(&Request) -> usize + Send + Sync>;
+
 /// Accept connections forever. At most max_conns are served at once, and at
 /// most MAX_CONNS_PER_IP from one address; more are closed right away.
-pub fn serve(addr: SocketAddr, max_conns: usize, handler: Handler) -> io::Result<()> {
+pub fn serve(addr: SocketAddr, max_conns: usize, handler: Handler, limit: BodyLimit) -> io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     let active: Arc<Mutex<(usize, HashMap<IpAddr, usize>)>> = Arc::default();
     for conn in listener.incoming() {
@@ -147,12 +154,12 @@ pub fn serve(addr: SocketAddr, max_conns: usize, handler: Handler) -> io::Result
             a.0 += 1;
             a.1.insert(ip, per + 1);
         }
-        let (active, handler) = (active.clone(), handler.clone());
+        let (active, handler, limit) = (active.clone(), handler.clone(), limit.clone());
         std::thread::spawn(move || {
             let _ = conn.set_read_timeout(Some(READ_TIMEOUT));
             let _ = conn.set_write_timeout(Some(WRITE_TIMEOUT));
             let _ = conn.set_nodelay(true);
-            let _ = handle_conn(conn, ip, &handler);
+            let _ = handle_conn(conn, ip, &handler, &limit);
             let mut a = active.lock().unwrap();
             a.0 -= 1;
             if let Some(n) = a.1.get_mut(&ip) {
@@ -166,7 +173,7 @@ pub fn serve(addr: SocketAddr, max_conns: usize, handler: Handler) -> io::Result
     Ok(())
 }
 
-fn handle_conn(conn: TcpStream, peer: IpAddr, handler: &Handler) -> io::Result<()> {
+fn handle_conn(conn: TcpStream, peer: IpAddr, handler: &Handler, limit: &BodyLimit) -> io::Result<()> {
     let mut reader = BufReader::new(conn.try_clone()?);
     let mut out = conn;
     loop {
@@ -185,13 +192,13 @@ fn handle_conn(conn: TcpStream, peer: IpAddr, handler: &Handler) -> io::Result<(
         req.peer = peer;
         let len = match req.header("Content-Length").map(str::trim) {
             None | Some("0") => Some(0),
-            Some(v) if !v.is_empty() && v.len() <= 6 && v.bytes().all(|b| b.is_ascii_digit()) => v.parse::<usize>().ok(),
+            Some(v) if !v.is_empty() && v.len() <= 8 && v.bytes().all(|b| b.is_ascii_digit()) => v.parse::<usize>().ok(),
             Some(_) => None,
         };
         let may_have_body = req.method == "PUT" || req.method == "POST";
         let ok = match len {
             Some(0) => true,
-            Some(n) => may_have_body && n <= crate::meta::MAX_BODY,
+            Some(n) => may_have_body && (n <= crate::meta::MAX_BODY || n <= limit(&req)),
             None => false,
         };
         if !ok || req.header("Transfer-Encoding").is_some() {
@@ -309,12 +316,18 @@ fn write_response(out: &mut TcpStream, head_only: bool, resp: Response, close: b
     let len = match &resp.body {
         Body::Bytes(b) => b.len() as u64,
         Body::Range { len, .. } => *len,
+        Body::Stream(_) => 0,
     };
+    let stream = matches!(resp.body, Body::Stream(_));
     let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status, reason(resp.status));
     for (k, v) in &resp.headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
-    head.push_str(&format!("Content-Length: {len}\r\n"));
+    if stream {
+        head.push_str("Transfer-Encoding: chunked\r\n");
+    } else {
+        head.push_str(&format!("Content-Length: {len}\r\n"));
+    }
     head.push_str("X-Content-Type-Options: nosniff\r\n");
     if close {
         head.push_str("Connection: close\r\n");
@@ -337,6 +350,20 @@ fn write_response(out: &mut TcpStream, head_only: bool, resp: Response, close: b
                 }
                 out.write_all(&buf[..n])?;
                 done += n as u64;
+            }
+        }
+        Body::Stream(mut src) => {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                // Cut off without the last, empty chunk if it fails, so what
+                // was sent can't be taken for all of it.
+                let Ok(n) = src.read(&mut buf) else { return Ok(false) };
+                out.write_all(format!("{n:x}\r\n").as_bytes())?;
+                out.write_all(&buf[..n])?;
+                out.write_all(b"\r\n")?;
+                if n == 0 {
+                    break;
+                }
             }
         }
     }

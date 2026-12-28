@@ -7,8 +7,9 @@
 #
 # libmpv is built as one libmpv.so, with the patched mpv, FFmpeg (with
 # MediaCodec), libdvdnav, libdvdread, libbluray and the subtitle libraries
-# linked into it, as media_kit expects on Android. Blu-ray Java menus (BD-J)
-# can't run on Android, so libbluray is built without them.
+# linked into it, as media_kit expects on Android. The Java for Blu-ray Java
+# menus (BD-J) comes from build/android/java and goes into the same jar.
+# Without it an APK plays those discs without their menus.
 set -euo pipefail
 read -r -a abis <<< "${ABIS:-arm64-v8a armeabi-v7a}"
 [ "${#abis[@]}" -gt 0 ] || { echo "ABIS must contain at least one ABI" >&2; exit 1; }
@@ -41,7 +42,7 @@ for ABI in "${abis[@]}"; do
   case $ABI in
     arm64-v8a)   CCT=aarch64-linux-android;    ARCH=aarch64; FAMILY=aarch64; CPU=armv8-a; platforms+=(android-arm64);;
     armeabi-v7a) CCT=armv7a-linux-androideabi; ARCH=arm;     FAMILY=arm;     CPU=armv7-a; platforms+=(android-arm);;
-    x86_64)      CCT=x86_64-linux-android;     ARCH=x86_64;  FAMILY=x86_64;  CPU=x86_64;  platforms+=(android-x64);;
+    x86_64)      CCT=x86_64-linux-android;     ARCH=x86_64;  FAMILY=x86_64;  CPU=x86-64;  platforms+=(android-x64);;
     *) echo "unknown ABI $ABI"; exit 1;;
   esac
   WORK=/work/$ABI
@@ -154,6 +155,11 @@ EOF
     echo "$hsum  /work/$hjar" | sha256sum -c - >/dev/null
   fi
   (cd "$J" && unzip -q -o "/work/$hjar" "lib/$ABI/libmediakitandroidhelper.so")
+  if [ -d "/out/java/$ABI/lib" ]; then
+    cp /out/java/$ABI/lib/*.so "$J/lib/$ABI/"
+  elif [ "$ABI" = arm64-v8a ]; then
+    echo "no Java for $ABI: run bash build/android/java/build_in_docker.sh" >&2; exit 1
+  fi
   # Nothing outside the NDK's own system libraries may be needed.
   "$TC/bin/llvm-readelf" -d "$J/lib/$ABI/libmpv.so" | grep NEEDED
   syms=$("$TC/bin/llvm-readelf" --dyn-syms -W "$J/lib/$ABI/libmpv.so")
@@ -181,18 +187,28 @@ if [ ! -s /keystore/debug.keystore ]; then
 fi
 install -d -o builder /home/builder/.android
 install -o builder -m 600 /keystore/debug.keystore /home/builder/.android/debug.keystore
-target_platforms=$(IFS=,; echo "${platforms[*]}")
 # DEV=1: a developer build, which reads test settings from dev.env on the
 # phone (client/lib/dev_env.dart). Never for a release.
 defines=""
 [ "${DEV:-}" = 1 ] && defines="--dart-define=BEAMDISC_DEV=true"
-# Preserve the app's version code across architectures for sideloaded updates.
-su builder -c "export PATH=/opt/flutter/bin:\$PATH ANDROID_HOME=$ANDROID_HOME JAVA_HOME=$JAVA_HOME BEAMDISC_ANDROID_LIBMPV=/out/jars GRADLE_USER_HOME=/work/gradle; \
-  cd /home/builder/app && flutter pub get >/dev/null && \
-  flutter build apk --release --split-per-abi --target-platform $target_platforms -P force-version-code-ignoring-abi=true $defines" 2>&1 | grep -vE "^\s*$" | tail -25
-
 apk_dir=/home/builder/app/build/app/outputs/flutter-apk
+assets=/home/builder/app/android/app/src/main/assets
+i=0
 for ABI in "${abis[@]}"; do
+  # Java's own files differ between processors, so each APK is built with its own.
+  rm -rf "$assets" /tmp/java
+  if [ -d "/out/java/$ABI/home" ]; then
+    mkdir -p "$assets" /tmp/java/jars
+    cp -rL "/out/java/$ABI/home" /tmp/java/java
+    cp /jars/libbluray*.jar /tmp/java/jars/
+    (cd /tmp/java && zip -q -r -X "$assets/java.zip" .)
+    chown -R builder "$assets"
+  fi
+  # Preserve the app's version code across architectures for sideloaded updates.
+  su builder -c "export PATH=/opt/flutter/bin:\$PATH ANDROID_HOME=$ANDROID_HOME JAVA_HOME=$JAVA_HOME BEAMDISC_ANDROID_LIBMPV=/out/jars GRADLE_USER_HOME=/work/gradle; \
+    cd /home/builder/app && flutter pub get >/dev/null && \
+    flutter build apk --release --split-per-abi --target-platform ${platforms[$i]} -P force-version-code-ignoring-abi=true $defines" 2>&1 | grep -vE "^\s*$" | tail -25
+  i=$((i + 1))
   apk=$apk_dir/app-$ABI-release.apk
   entries=$(unzip -Z1 "$apk")
   native_abis=$(awk -F/ '$1 == "lib" && $3 ~ /\.so$/ { print $2 }' <<< "$entries" | sort -u)
@@ -200,8 +216,11 @@ for ABI in "${abis[@]}"; do
   for library in libapp.so libflutter.so libmpv.so libmediakitandroidhelper.so; do
     grep -Fxq "lib/$ABI/$library" <<< "$entries" || { echo "$apk: missing $library for $ABI" >&2; exit 1; }
   done
-done
-for ABI in "${abis[@]}"; do
+  if [ -d "/out/java/$ABI/home" ]; then
+    for f in "lib/$ABI/libjvm.so" assets/java.zip; do
+      grep -Fxq "$f" <<< "$entries" || { echo "$apk: missing $f" >&2; exit 1; }
+    done
+  fi
   name=beamdisc-android-$ABI${defines:+-DEV-not-for-release}.apk
   cp "$apk_dir/app-$ABI-release.apk" "/out/$name"
   ls -l "/out/$name"

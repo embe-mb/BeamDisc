@@ -1,0 +1,64 @@
+diff --git a/src/libbluray/bdj/bdj.c b/src/libbluray/bdj/bdj.c
+index 28b95f6..97b9536 100644
+--- a/src/libbluray/bdj/bdj.c
++++ b/src/libbluray/bdj/bdj.c
+@@ -936,6 +936,36 @@ static const char * const java_base_exports[] = {
+ };
+ static const size_t num_java_base_exports = sizeof(java_base_exports) / sizeof(java_base_exports[0]);
+ 
++#if defined(__ANDROID__) && !defined(__LP64__)
++# include <sys/mman.h>
++/* A 32-bit process may have no room left for Java: its heap has to be in one
++ * piece. Java would end the process then, so find out before starting it.
++ * Returns the size for the heap in MB, or 0. */
++static int _java_heap_size(void)
++{
++    static const int heap[] = { 256, 128 };
++    for (int i = 0; i < 2; i++) {
++        /* the heap, the compiled code, and stacks and files */
++        const size_t size[] = { (size_t)heap[i] << 20, 34 << 20, 40 << 20, 40 << 20 };
++        void *p[4];
++        int ok = 1;
++        for (int k = 0; k < 4; k++) {
++            p[k] = mmap(NULL, size[k], PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++            ok &= p[k] != MAP_FAILED;
++        }
++        for (int k = 0; k < 4; k++) {
++            if (p[k] != MAP_FAILED)
++                munmap(p[k], size[k]);
++        }
++        if (ok)
++            return heap[i];
++    }
++    return 0;
++}
++#else
++static int _java_heap_size(void) { return 256; }
++#endif
++
+ static int _create_jvm(void *jvm_lib, const char *java_home, BDJ_CONFIG *cfg,
+                        JNIEnv **env, JavaVM **jvm)
+ {
+@@ -946,6 +976,13 @@ static int _create_jvm(void *jvm_lib, const char *java_home, BDJ_CONFIG *cfg,
+     int n = 0, result, java_9;
+     JavaVMInitArgs args;
+ 
++    const int heap = _java_heap_size();
++    if (!heap) {
++        BD_DEBUG(DBG_BDJ | DBG_CRIT, "No room for Java in this process.\n");
++        return 0;
++    }
++    BD_DEBUG(DBG_BDJ, "Java heap: at most %d MB\n", heap);
++
+     *(void **)(&JNI_CreateJavaVM_fp) = dl_dlsym(jvm_lib, "JNI_CreateJavaVM");
+     if (JNI_CreateJavaVM_fp == NULL) {
+         BD_DEBUG(DBG_BDJ | DBG_CRIT, "Couldn't find symbol JNI_CreateJavaVM.\n");
+@@ -975,7 +1012,7 @@ static int _create_jvm(void *jvm_lib, const char *java_home, BDJ_CONFIG *cfg,
+     option[n++].optionString = str_dup   ("-Xms16M");
+     option[n++].optionString = str_dup   ("-XX:+UseSerialGC");
+ #endif
+-    option[n++].optionString = str_dup   ("-Xmx256M");
++    option[n++].optionString = str_printf("-Xmx%dM", heap);
+     option[n++].optionString = str_dup   ("-Xss2048k");
+ #ifndef HAVE_BDJ_J2ME
+     /* Leave SIGINT, SIGTERM and SIGHUP to the application. Without -Xrs HotSpot installs its

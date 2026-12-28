@@ -1,0 +1,14 @@
+BeamDisc: _Copy_conjoint_bytes is declared but written nowhere, and nothing
+calls it. With lld the library then lists it as missing.
+
+--- a/src/hotspot/os_cpu/linux_arm/linux_arm_32.S
++++ b/src/hotspot/os_cpu/linux_arm/linux_arm_32.S
+@@ -28,8 +28,6 @@
+ 	# point or use it in the same manner as does the server
+ 	# compiler.
+ 
+-        .globl _Copy_conjoint_bytes
+-	.type _Copy_conjoint_bytes, %function
+         .globl _Copy_arrayof_conjoint_bytes
+ 	.type _Copy_arrayof_conjoint_bytes, %function
+ 	.globl _Copy_disjoint_words

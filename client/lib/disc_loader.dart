@@ -1,4 +1,25 @@
+import 'dart:io';
+
+import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
+
+/// The Java that comes with BeamDisc (build/build_jre.sh, and build/android/java
+/// for Android), or null: a build of one's own may not have it.
+Future<String?> bundledJava() async {
+  if (Platform.isAndroid) {
+    try {
+      return await const MethodChannel('app.beamdisc.beamdisc/android_tv').invokeMethod<String>('discJava');
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+  if (!Platform.isWindows && !Platform.isLinux) return null;
+  final app = File(Platform.resolvedExecutable).parent.path;
+  final dir = Directory(Platform.isWindows ? '$app\\jre' : '$app/lib/jre');
+  return dir.existsSync() ? dir.path : null;
+}
 
 /// Load a disc image into mpv.
 ///
@@ -7,7 +28,10 @@ import 'package:media_kit/media_kit.dart';
 /// disc playback from a playlist entry: a playlist is untrusted input and
 /// must not be able to open discs by itself. So the image is loaded with
 /// "loadfile", which mpv treats as the user's own request.
-Future<void> loadDisc(NativePlayer mpv, String url, Map<String, String> headers) async {
+///
+/// [start]: play from there. (Not with mpv's own "start" setting: media_kit
+/// resets that one while the disc loads.)
+Future<void> loadDisc(NativePlayer mpv, String url, Map<String, String> headers, {Duration? start}) async {
   // Each header is added as a single list item, so a value containing a
   // comma can't be split into a second header.
   await mpv.command(['change-list', 'http-header-fields', 'clr', '']);
@@ -18,7 +42,10 @@ Future<void> loadDisc(NativePlayer mpv, String url, Map<String, String> headers)
     }
     await mpv.command(['change-list', 'http-header-fields', 'append', line]);
   }
-  await mpv.command(['loadfile', url, 'replace']);
+  await mpv.command([
+    'loadfile', url, 'replace', //
+    if (start != null) ...['-1', 'start=${(start.inMilliseconds / 1000).toStringAsFixed(3)}'],
+  ]);
   await mpv.setProperty('pause', 'no');
 }
 
@@ -30,13 +57,14 @@ Future<String?> _prop(NativePlayer mpv, String name) async {
   }
 }
 
-/// Poll an mpv property until [ok] accepts it or [timeout] passes.
+/// Poll an mpv property until [ok] accepts it or [timeout] passes. With
+/// [orMissing], one that isn't available counts too.
 Future<bool> waitForProperty(NativePlayer mpv, String name, bool Function(String) ok, Duration timeout,
-    {bool Function()? cancelled}) async {
+    {bool Function()? cancelled, bool orMissing = false}) async {
   final end = DateTime.now().add(timeout);
   while (DateTime.now().isBefore(end) && !(cancelled?.call() ?? false)) {
     final v = await _prop(mpv, name);
-    if (v != null && ok(v)) return true;
+    if (v == null ? orMissing : ok(v)) return true;
     await Future<void>.delayed(const Duration(milliseconds: 150));
   }
   return false;
@@ -47,14 +75,23 @@ Future<bool> waitForProperty(NativePlayer mpv, String name, bool Function(String
 /// warnings from a menu section: so success is buttons showing, or the
 /// disc moving into a menu section from outside one, or (already in one)
 /// moving to another. Never sent twice: a second jump restarts the intro.
+///
+/// A disc can take the jump at once and still need a few seconds for it, going
+/// through another title on the way. Its title changes right after the command
+/// then: it's given time, and another jump would send it back to its start.
 Future<bool> _menuJump(NativePlayer mpv, String cmd, Duration wait, bool Function()? cancelled) async {
   final wasMenu = await _prop(mpv, 'disc-menu-active') == 'yes';
   final edition = await _prop(mpv, 'current-edition');
   final start = await _prop(mpv, 'time-pos');
   await mpv.command(['discnav', cmd]);
-  final end = DateTime.now().add(wait);
+  var end = DateTime.now().add(wait);
+  bool? moving;
   while (DateTime.now().isBefore(end) && !(cancelled?.call() ?? false)) {
     await Future<void>.delayed(const Duration(milliseconds: 150));
+    if (moving == null) {
+      moving = await _prop(mpv, 'current-edition') != edition;
+      if (moving) end = DateTime.now().add(const Duration(seconds: 6));
+    }
     if (await _prop(mpv, 'disc-menu-buttons') == 'yes') return true;
     final menu = await _prop(mpv, 'disc-menu-active') == 'yes';
     if (menu && !wasMenu) return true;
@@ -66,7 +103,7 @@ Future<bool> _menuJump(NativePlayer mpv, String cmd, Duration wait, bool Functio
       if (t != null && t0 != null && t + 0.5 < t0) return true;
     }
   }
-  return false;
+  return moving ?? false;
 }
 
 /// Skip whatever a DVD plays first (warnings, trailers, intros) and go to
@@ -75,8 +112,9 @@ Future<bool> _menuJump(NativePlayer mpv, String cmd, Duration wait, bool Functio
 Future<bool> skipToDvdMenu(NativePlayer mpv, {bool Function()? cancelled}) async {
   // Wait until the disc is really playing: a menu jump sent before the
   // DVD's virtual machine has started is dropped. (The demuxer's track list
-  // exists from then on, whether or not video is being decoded.)
-  if (!await waitForProperty(mpv, 'current-edition', (v) => v.isNotEmpty, const Duration(seconds: 30),
+  // exists from then on, whether or not video is being decoded.) Opening a
+  // disc over a slow connection can take most of a minute.
+  if (!await waitForProperty(mpv, 'current-edition', (v) => v.isNotEmpty, const Duration(minutes: 4),
       cancelled: cancelled)) {
     return false;
   }

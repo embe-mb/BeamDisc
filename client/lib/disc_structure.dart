@@ -13,7 +13,7 @@ import 'tracks.dart';
 enum TitleClass { main, extra, clip, loop, interactive }
 
 class DiscTitle {
-  DiscTitle(this.n, this.seconds, this.cls, {this.audio = const [], this.subs = const [], this.aspect});
+  DiscTitle(this.n, this.seconds, this.cls, {this.audio = const [], this.subs = const [], this.aspect, this.standard = '', this.captions = false, this.letterbox = false, this.chapterNames = const []});
 
   /// DVD: title number (1-based). Blu-ray: playlist number (00800.mpls = 800).
   final int n;
@@ -28,6 +28,19 @@ class DiscTitle {
   /// unknown, or on a Blu-ray). It wins over the video stream's own flag,
   /// which some discs get wrong for a whole film.
   final String? aspect;
+
+  /// DVD: "NTSC" or "PAL" (empty: not known).
+  final String standard;
+
+  /// DVD: closed captions are declared inside the video.
+  final bool captions;
+
+  /// DVD: a widescreen film inside a 4:3 picture, as the disc declares.
+  final bool letterbox;
+
+  /// DVD: the chapters' names, first chapter first, on the few discs whose
+  /// own text gives them. Empty strings, and chapters past the end, have none.
+  final List<String> chapterNames;
 
   static List<DiscTrack> _tracks(Object? v) => [
         for (final t in (v as List? ?? const []))
@@ -46,15 +59,59 @@ class DiscTitle {
         },
         audio: _tracks(j['audio']),
         subs: _tracks(j['subs']),
+        standard: (j['standard'] as String?) ?? '',
+        captions: j['captions'] == true,
+        letterbox: j['letterbox'] == true,
+        chapterNames: [for (final n in (j['chapter_names'] as List? ?? const [])) n is String ? n : ''],
         aspect: switch (j['aspect']) { '4:3' => '4:3', '16:9' => '16:9', _ => null },
       );
 }
 
 class DiscStructure {
-  DiscStructure(this.isBluray, this.titles);
+  DiscStructure(this.isBluray, this.titles, {this.hasMenu = true, this.film, this.skippable, this.regions = const [],
+      this.disc = '', this.lines = '', this.hdr = '', this.bytes = 0, this.report = const [], this.javaMenus = false});
 
   final bool isBluray;
   final List<DiscTitle> titles;
+
+  /// Whether the disc has a menu to pick from. Some only play their film.
+  /// An older server doesn't say: then it's taken to have one.
+  final bool hasMenu;
+
+  /// The number of the title the disc's own "play" leads to, as the server
+  /// worked out from the disc's commands (null: an older server, or none).
+  final int? film;
+
+  /// Whether anything the disc plays before its menu can be skipped. False:
+  /// nothing plays there, or the disc forbids skipping all of it. Null: not
+  /// known (a Blu-ray, or an older server).
+  final bool? skippable;
+
+  /// Blu-ray: any of its titles or menus is a Java program (BD-J).
+  final bool javaMenus;
+
+  /// DVD: the regions it plays in. Empty: all, or not known.
+  final List<int> regions;
+
+  /// The disc its files would need, "DVD-9" or "BD-50" (empty: an older
+  /// server), and how many bytes they are.
+  final String disc;
+  final int bytes;
+
+  /// The film's picture: "480i", "1080p", "2160p"; and "HDR10",
+  /// "Dolby Vision" or empty.
+  final String lines;
+  final String hdr;
+
+  /// A technical report on the film: parts ("Video", "Audio #1"), each a
+  /// list of names and values.
+  final List<(String, List<(String, String)>)> report;
+
+  static List<(String, List<(String, String)>)> _report(Object? v) => [
+        for (final p in (v is List ? v : const []))
+          if (p is List && p.length == 2 && p[1] is List)
+            ('${p[0]}', [for (final l in p[1] as List) if (l is List && l.length == 2) ('${l[0]}', '${l[1]}')]),
+      ];
 
   factory DiscStructure.fromJson(Map<String, dynamic> j) => DiscStructure(
         j['kind'] == 'bluray',
@@ -62,6 +119,16 @@ class DiscStructure {
           for (final t in (j['titles'] as List? ?? const []))
             if (t is Map) DiscTitle.fromJson(t.cast<String, dynamic>()),
         ],
+        hasMenu: j['menu'] != false,
+        film: (j['main_title'] as num?)?.toInt(),
+        skippable: j['skippable'] as bool?,
+        regions: [for (final r in (j['regions'] as List? ?? const [])) if (r is num) r.toInt()],
+        disc: (j['disc'] as String?) ?? '',
+        lines: (j['lines'] as String?) ?? '',
+        hdr: (j['hdr'] as String?) ?? '',
+        bytes: [for (final f in (j['files'] as List? ?? const [])) if (f is Map && f['size'] is num) (f['size'] as num).toInt()].fold(0, (a, b) => a + b),
+        report: _report(j['report']),
+        javaMenus: [j['first_play'], j['top_menu'], ...(j['bd_titles'] as List? ?? const [])].contains('bdj'),
       );
 
   /// The class of what's playing.
@@ -86,9 +153,11 @@ class DiscStructure {
     return byLength(seconds);
   }
 
-  /// The film: the longest title classed as the main programme (or the
-  /// longest title at all, if none is).
+  /// The film: the title the disc itself plays as its film, else the longest
+  /// title classed as the main programme (or the longest at all, if none is).
   DiscTitle? get mainTitle {
+    final led = film == null ? null : titles.where((t) => t.n == film).firstOrNull;
+    if (led != null) return led;
     final mains = titles.where((t) => t.cls == TitleClass.main).toList();
     final pool = mains.isNotEmpty ? mains : titles.where((t) => t.cls != TitleClass.loop && t.cls != TitleClass.interactive).toList();
     if (pool.isEmpty) return null;
@@ -121,17 +190,25 @@ class DiscStructure {
 /// Only for the programme: the main feature at any time (also on a disc that
 /// starts it with no menu), and extras once the disc has shown its menu, so
 /// the user picked them (trailers a disc plays before its menu are extras
-/// too, and stay bare). Never on a menu, a short clip, a menu loop, or a game:
-/// seeking in one would break it.
+/// too, and stay bare). A disc with no menu ([hasMenu] false) never shows
+/// one, so there its extras count at once. Never on a menu, a short clip, a
+/// menu loop, or a game: seeking in one would break it.
 bool isProgramme({
   required bool menuActive,
   required bool menuSeen,
   required TitleClass? playing,
+  bool hasMenu = true,
 }) {
   if (menuActive || playing == null) return false;
   return switch (playing) {
     TitleClass.main => true,
-    TitleClass.extra => menuSeen,
+    TitleClass.extra => menuSeen || !hasMenu,
     TitleClass.clip || TitleClass.loop || TitleClass.interactive => false,
   };
+}
+
+/// mpv's video-crop for the 16:9 middle of a 4:3 picture stored as [w]x[h].
+String zoomCrop(int w, int h) {
+  final rows = (h * 3 ~/ 4) & ~1;
+  return '${w}x$rows+0+${((h - rows) ~/ 2) & ~1}';
 }

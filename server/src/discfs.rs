@@ -18,7 +18,9 @@ const MAX_DIR_BYTES: u64 = 1 << 20;
 /// Most entries returned for one directory.
 const MAX_DIR_ENTRIES: usize = 8192;
 /// Most extents followed for one file or directory.
-const MAX_EXTENTS: usize = 1024;
+const MAX_EXTENTS: usize = 8192;
+/// Most blocks a file's list of extents goes on for.
+const MAX_CONTINUATIONS: usize = 128;
 
 /// A file in a disc directory.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,12 +49,25 @@ pub fn open(path: &Path, is_iso: bool) -> io::Result<Box<dyn DiscFs>> {
     }
     let f = File::open(path)?;
     let size = f.metadata()?.len();
-    let r = Reader { f, size };
-    if let Some(u) = Udf::open(&r)? {
-        return Ok(Box::new(ImageFs { r, fs: ImageKind::Udf(u) }));
+    let mut img = ImageFs { r: Reader { f, size }, fs: ImageKind::Iso9660((0, 0)) };
+    // Most discs have both file systems. UDF comes first, as in a player,
+    // unless only the other one shows the disc's folders: some programs that
+    // make images write one of the two wrong.
+    let udf = Udf::open(&img.r)?;
+    let iso = iso9660_root(&img.r)?;
+    let found = udf.is_some() || iso.is_some();
+    let both = udf.is_some() && iso.is_some();
+    let mut spare = None;
+    for kind in [udf.map(ImageKind::Udf), iso.map(ImageKind::Iso9660)].into_iter().flatten() {
+        img.fs = kind;
+        if !both || img.has_disc_folder() {
+            return Ok(Box::new(img));
+        }
+        spare.get_or_insert(std::mem::replace(&mut img.fs, ImageKind::Iso9660((0, 0))));
     }
-    if let Some(root) = iso9660_root(&r)? {
-        return Ok(Box::new(ImageFs { r, fs: ImageKind::Iso9660(root) }));
+    if let (true, Some(kind)) = (found, spare) {
+        img.fs = kind;
+        return Ok(Box::new(img));
     }
     Err(io::Error::new(io::ErrorKind::InvalidData, "no UDF or ISO 9660 file system"))
 }
@@ -188,6 +203,12 @@ struct ImageFs {
 }
 
 impl ImageFs {
+    /// Whether a video disc's folder is there with something in it.
+    fn has_disc_folder(&self) -> bool {
+        ["VIDEO_TS", "BDMV", "AUDIO_TS"].iter()
+            .any(|d| matches!(self.list(&[d]), Ok(Some(l)) if !l.is_empty()))
+    }
+
     fn walk(&self, path: &[&str]) -> io::Result<Option<Node>> {
         let mut cur = match &self.fs {
             ImageKind::Udf(u) => Node::Udf(u.root),
@@ -287,6 +308,19 @@ fn le64(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
+/// The anchor that leads to a UDF volume: at block 256, or one of the other
+/// places the standard allows. An image cut at the start or the end, or one
+/// from a program that wrote only the last, still has one of them.
+fn anchor(r: &Reader) -> io::Result<Option<[u8; SECTOR]>> {
+    let blocks = r.size / SECTOR as u64;
+    for at in [Some(256), blocks.checked_sub(1), blocks.checked_sub(257), Some(512)].into_iter().flatten() {
+        if let Some(b) = r.sector(at)?.filter(|b| tag_ok(b, 2)) {
+            return Ok(Some(b));
+        }
+    }
+    Ok(None)
+}
+
 /// A descriptor tag with a valid checksum and the expected identifier.
 fn tag_ok(b: &[u8], id: u16) -> bool {
     if b.len() < 16 {
@@ -324,12 +358,17 @@ struct Udf {
 
 impl Udf {
     fn open(r: &Reader) -> io::Result<Option<Udf>> {
-        let Some(avdp) = r.sector(256)? else { return Ok(None) };
-        if !tag_ok(&avdp, 2) {
-            return Ok(None);
+        let Some(avdp) = anchor(r)? else { return Ok(None) };
+        // The main volume descriptors, then their reserve copy.
+        for at in [16, 24] {
+            if let Some(u) = Udf::from_descriptors(r, le32(&avdp, at + 4) as u64, le32(&avdp, at) as u64)? {
+                return Ok(Some(u));
+            }
         }
-        let vds_len = le32(&avdp, 16) as u64;
-        let vds_loc = le32(&avdp, 20) as u64;
+        Ok(None)
+    }
+
+    fn from_descriptors(r: &Reader, vds_loc: u64, vds_len: u64) -> io::Result<Option<Udf>> {
         let mut part: Option<(u64, u64)> = None;
         let mut lvd: Option<[u8; SECTOR]> = None;
         for i in 0..(vds_len / SECTOR as u64).min(64) {
@@ -452,34 +491,41 @@ impl Udf {
     /// The recorded extents of a file: (partition ref, lbn, bytes). None for
     /// embedded data.
     fn extents(&self, r: &Reader, icb: LongAd) -> io::Result<Option<Vec<(u16, u32, u64)>>> {
-        let Some((_, _, alloc, ads)) = self.entry(r, icb)? else { return Ok(Some(Vec::new())) };
+        let Some((_, _, alloc, mut ads)) = self.entry(r, icb)? else { return Ok(Some(Vec::new())) };
+        let size = match alloc {
+            0 => 8,
+            1 => 16,
+            3 => return Ok(None),
+            _ => return Ok(Some(Vec::new())),
+        };
         let mut out = Vec::new();
-        match alloc {
-            0 => {
-                for c in ads.chunks_exact(8).take(MAX_EXTENTS) {
-                    let (raw, pos) = (le32(c, 0), le32(c, 4));
-                    if raw >> 30 == 3 || raw & 0x3fff_ffff == 0 {
-                        break; // continuation of the descriptor list: not followed
-                    }
-                    if raw >> 30 == 0 {
-                        out.push((icb.part, pos, (raw & 0x3fff_ffff) as u64));
-                    }
+        // A file in many pieces continues its list in further blocks.
+        for _ in 0..MAX_CONTINUATIONS {
+            let mut more = None;
+            for c in ads.chunks_exact(size) {
+                let raw = le32(c, 0);
+                let part = if size == 16 { le16(c, 8) } else { icb.part };
+                let (len, lbn) = (raw & 0x3fff_ffff, le32(c, 4));
+                if len == 0 || out.len() >= MAX_EXTENTS {
+                    break;
                 }
-            }
-            1 => {
-                for c in ads.chunks_exact(16).take(MAX_EXTENTS) {
-                    let raw = le32(c, 0);
-                    if raw >> 30 == 3 || raw & 0x3fff_ffff == 0 {
+                match raw >> 30 {
+                    0 => out.push((part, lbn, len as u64)),
+                    3 => {
+                        more = Some((part, lbn));
                         break;
                     }
-                    if raw >> 30 == 0 {
-                        let a = LongAd::at(c, 0);
-                        out.push((a.part, a.lbn, a.len as u64));
-                    }
+                    _ => {} // not recorded
                 }
             }
-            3 => return Ok(None),
-            _ => {}
+            let Some((part, lbn)) = more else { break };
+            // An allocation extent descriptor: tag, previous one, length, list.
+            let Some(b) = self.block(r, part, lbn)? else { break };
+            if !tag_ok(&b, 258) {
+                break;
+            }
+            let end = (24 + le32(&b, 20) as usize).min(SECTOR);
+            ads = b[24..end].to_vec();
         }
         Ok(Some(out))
     }
@@ -666,6 +712,40 @@ mod tests {
         assert!(!crate::vdisc::is_flat_dvd(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_file(&iso).unwrap();
+    }
+
+    /// An image made by the server itself (from a folder), then damaged the
+    /// ways real ones are: every other copy of the same information is used.
+    #[test]
+    fn damaged_images_still_open() {
+        let dir = std::env::temp_dir().join(format!("beamdisc-dmg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("VIDEO_TS")).unwrap();
+        for n in ["VIDEO_TS.IFO", "VTS_01_0.IFO", "VTS_01_1.VOB"] {
+            std::fs::write(dir.join("VIDEO_TS").join(n), vec![7u8; 6144]).unwrap();
+        }
+        let img = crate::vdisc::VirtualImage::from_folder(&dir).unwrap();
+        let mut good = vec![0u8; img.size() as usize];
+        img.read_at(0, &mut good).unwrap();
+        let iso = dir.join("x.iso");
+        let opens = |bytes: &[u8]| {
+            std::fs::write(&iso, bytes).unwrap();
+            let fs = open(&iso, true)?;
+            Ok::<_, io::Error>(fs.read(&["VIDEO_TS", "VTS_01_1.VOB"], 1 << 20)?.map(|b| b.len()))
+        };
+        assert_eq!(opens(&good).unwrap(), Some(6144));
+        // The anchor moved to the end of the image.
+        let mut b = good.clone();
+        let a = b[256 * SECTOR..257 * SECTOR].to_vec();
+        b[256 * SECTOR..257 * SECTOR].fill(0);
+        b.extend(&a);
+        assert_eq!(opens(&b).unwrap(), Some(6144));
+        // The main volume descriptors gone: the reserve ones.
+        let mut b = good.clone();
+        let (len, loc) = (le32(&a, 16) as usize, le32(&a, 20) as usize);
+        b[loc * SECTOR..][..len].fill(0);
+        assert_eq!(opens(&b).unwrap(), Some(6144));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

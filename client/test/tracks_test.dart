@@ -74,7 +74,7 @@ void main() {
       DiscTrack(lang: 'ja', ids: [0x82]),
     ];
     expect(labels(buildTrackChoices(type: 'audio', mpvTracks: mpv, declared: audio)),
-        ['English 1', 'English 2 (Commentary)']);
+        ['English', 'English (Commentary)']);
   });
 
   test('no IFO data (Blu-ray, menus): mpv languages, still named and numbered, no CC', () {
@@ -85,7 +85,38 @@ void main() {
       t('sub', 4, 0x1203, '', 'hdmv_pgs_subtitle'),
       t('sub', 5, 0, '', 'eia_608'),
     ];
-    expect(labels(buildTrackChoices(type: 'sub', mpvTracks: mpv)), ['English 1', 'English 2', 'Japanese', 'Unknown']);
+    expect(labels(buildTrackChoices(type: 'sub', mpvTracks: mpv)), ['English 1', 'English 2', 'Japanese', 'Subtitles']);
+  });
+
+  test('a film that declares no subtitles has none, whatever the menu left behind', () {
+    final mpv = [t('audio', 1, 0x80, 'en', 'ac3'), t('sub', 1, 0x20, '', 'dvd_subtitle'), t('sub', 2, 0, '', 'eia_608')];
+    expect(buildTrackChoices(type: 'sub', mpvTracks: mpv, declared: const []), isEmpty);
+    expect(labels(buildTrackChoices(type: 'sub', mpvTracks: mpv, declared: const [], showClosedCaptions: true)),
+        ['Closed captions']);
+    // Declared, but which stream it is couldn't be read: mpv's list then.
+    expect(labels(buildTrackChoices(type: 'sub', mpvTracks: mpv, declared: const [DiscTrack(lang: 'en')])), ['Subtitles']);
+  });
+
+  test('what each audio track is, and its speakers', () {
+    final mpv = [for (var i = 0; i < 5; i++) t('audio', i + 1, 0x80 + i, '', 'ac3')];
+    final audio = [
+      for (final (i, j) in [
+        {'lang': 'en', 'codec': 'ac3', 'layout': '5.1'},
+        {'lang': 'en', 'codec': 'ac3', 'layout': '2.0', 'surround': true},
+        {'lang': 'en', 'codec': 'ac3', 'layout': '1.0', 'note': 'commentary'},
+        {'lang': 'en', 'codec': 'ac3', 'layout': '2.0', 'note': 'alternate commentary'},
+        {'lang': '', 'codec': 'ac3'},
+      ].indexed)
+        DiscTrack.fromJson({...j, 'ids': [0x80 + i]}),
+    ];
+    final c = buildTrackChoices(type: 'audio', mpvTracks: mpv, declared: audio);
+    expect([for (final x in c) '${x.label} | ${x.detail}'], [
+      'English 1 | Dolby Digital 5.1',
+      'English 2 | Dolby Digital 2.0 Surround',
+      'English (Commentary) | Dolby Digital 1.0 Mono',
+      'English (Alternate commentary) | Dolby Digital 2.0 Stereo',
+      'Audio | Dolby Digital',
+    ]);
   });
 
   test('language names', () {

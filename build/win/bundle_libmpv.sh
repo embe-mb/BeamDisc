@@ -14,6 +14,9 @@ for dll in $(ldd "$PREFIX/bin/libmpv-2.dll" | awk '{print $3}' | grep -iE "^($PR
   cp -f "$dll" "$DEST/"; n=$((n+1))
 done
 cp -f "$ROOT"/build/jars/libbluray-*j2se-*.jar "$DEST/"   # from build/build_bdj_jars.sh
+# The cut-down Java for Blu-ray Java menus, from build/build_jre.sh.
+[ -d "$ROOT/build/jre/windows" ] || { echo "no build/jre/windows: run build/build_jre.sh"; exit 1; }
+rm -rf "$DEST/jre"; cp -r "$ROOT/build/jre/windows" "$DEST/jre"
 # BeamDisc plays unencrypted backups and doesn't ship libdvdcss. Remove any
 # copy an older bundle left here, so libdvdread can't load it from this folder.
 rm -f "$DEST"/libdvdcss*.dll

@@ -7,6 +7,8 @@
 //!
 //!  - Blu-ray discs use UDF 2.50 or newer; DVDs use UDF 1.02. The UDF
 //!    revision is in the Logical Volume Descriptor's domain identifier.
+//!    Those, and any image the checks below don't settle, are looked at
+//!    through their folders (BDMV, VIDEO_TS) instead.
 //!  - DVDs also carry an ISO 9660 file system, whose root directory says
 //!    whether there is a VIDEO_TS and an AUDIO_TS (with AUDIO_TS.IFO).
 //!  - For DVD-Video, a sample of the title VOB sectors says whether the
@@ -34,15 +36,46 @@ pub fn probe(path: &Path) -> io::Result<Probe> {
     let size = f.metadata()?.len();
     let r = Reader { f, size };
 
-    let udf_rev = udf_revision(&r)?;
-    if let Some(rev) = udf_rev {
-        if rev >= 0x0250 {
-            return Ok(Probe { kind: Some(DiscKind::Bluray), encrypted: None });
+    if udf_revision(&r)?.unwrap_or(0) < 0x0250 {
+        if let Some((kind, video_ts)) = iso9660_dvd_kind(&r)? {
+            let encrypted = if kind == DiscKind::DvdVideo { css_check(&r, &video_ts)? } else { None };
+            return Ok(Probe { kind: Some(kind), encrypted });
         }
     }
-    let Some((kind, video_ts)) = iso9660_dvd_kind(&r)? else { return Ok(Probe::default()) };
-    let encrypted = if kind == DiscKind::DvdVideo { css_check(&r, &video_ts)? } else { None };
-    Ok(Probe { kind: Some(kind), encrypted })
+    // A Blu-ray, or a disc made in an unusual way (a DVD with only UDF, a
+    // Blu-ray folder burnt with an older UDF): its folders say what it is.
+    drop(r);
+    Ok(probe_folders(path))
+}
+
+/// What a disc image is by the folders in it, and whether it is encrypted.
+fn probe_folders(path: &Path) -> Probe {
+    let Ok(fs) = crate::discfs::open(path, true) else { return Probe::default() };
+    let list = |d: &str| fs.list(&[d]).ok().flatten().unwrap_or_default();
+    if !list("BDMV").is_empty() {
+        return Probe { kind: Some(DiscKind::Bluray), encrypted: crate::aacs::check(fs.as_ref()) };
+    }
+    if list("AUDIO_TS").iter().any(|e| e.name.eq_ignore_ascii_case("AUDIO_TS.IFO")) {
+        return Probe { kind: Some(DiscKind::DvdAudio), encrypted: None };
+    }
+    let video_ts = list("VIDEO_TS");
+    if video_ts.is_empty() {
+        return Probe::default();
+    }
+    let mut vobs: Vec<_> = video_ts.iter().filter(|e| !e.is_dir && crate::css::is_title_vob(&e.name)).collect();
+    vobs.sort_by(|a, b| a.name.cmp(&b.name));
+    let (mut av, mut scr) = (0, 0);
+    let each = crate::css::SAMPLES.div_ceil(vobs.len().max(1));
+    for e in vobs.iter().take(crate::css::SAMPLES) {
+        let points = crate::css::sample_points(&[(0, e.size / SECTOR as u64)], each);
+        for b in fs.blocks(&["VIDEO_TS", &e.name], &points).unwrap_or_default().iter().flatten() {
+            if let Some(x) = crate::css::sector_scrambled(b) {
+                av += 1;
+                scr += x as usize;
+            }
+        }
+    }
+    Probe { kind: Some(DiscKind::DvdVideo), encrypted: crate::css::verdict(av, scr) }
 }
 
 /// Sample the title VOBs listed in VIDEO_TS for CSS scrambling.

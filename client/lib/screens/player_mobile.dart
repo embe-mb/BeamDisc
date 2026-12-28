@@ -9,7 +9,12 @@ extension _MobileUi on _PlayerScreenState {
       final width = c.maxWidth;
       // Double-tap: ±10 s in the film; on the right, a skip before the menu.
       final dbl = (_programme || _skippable) && !_menu;
-      return Stack(children: [
+      // The swipes are for the whole screen: a thumb often starts on the
+      // controls' bottom bar, which the picture is behind.
+      return GestureDetector(
+        onVerticalDragStart: _isBluray ? (d) => _swipeStart(d.globalPosition) : null,
+        onVerticalDragUpdate: _isBluray ? (d) => _swipeMove(d.delta.dy) : null,
+        child: Stack(children: [
         Positioned.fill(
           child: _picture(
             onTap: _mobileTap,
@@ -37,7 +42,6 @@ extension _MobileUi on _PlayerScreenState {
             top: r.$2.dy - _HoldRipple.reach,
             child: _HoldRipple(key: ValueKey(r.$1), onDone: () => _set(() => _ripples.remove(r))),
           ),
-        if (_loading) _spinner(),
         if (_seekFlash != null) _mobileSeekFlash(),
         if (_fatal != null) _errorBanner(),
         // The top bar (title, disc menus, tracks) only with the programme:
@@ -50,8 +54,40 @@ extension _MobileUi on _PlayerScreenState {
           bottom: _controls && _programme ? 150 : 36,
           child: SafeArea(child: _skipButton(scale: 1.15)),
         ),
-      ]);
+        ]),
+      );
     });
+  }
+
+  // ---- a Blu-ray's pop-up menu: swipe up to open it, down to close it -------
+
+  /// How far a finger swipes for it.
+  static const double _swipeReach = 60;
+
+  void _swipeStart(Offset at) {
+    // Android's own swipes begin at the very top and bottom of the screen.
+    final mq = MediaQuery.of(context);
+    final edge = max(24.0, mq.systemGestureInsets.bottom);
+    _swiped = at.dy < edge || at.dy > mq.size.height - edge ? null : 0;
+  }
+
+  void _swipeMove(double dy) {
+    final so = _swiped;
+    if (so == null) return;
+    final now = _swiped = so + dy;
+    if (now.abs() < _swipeReach) return;
+    _swiped = null; // once per swipe
+    if (now > 0) {
+      final asked = _closeAsked;
+      // It may still be fading out: asked again, it would open.
+      if (!_overFilm || !_popupOpen || (asked != null && DateTime.now().difference(asked) < const Duration(seconds: 1))) return;
+      _set(() => _closeAsked = DateTime.now());
+    } else {
+      if (_filmAlone || (_menu ? !_overFilm || _popupOpen : !_programme)) return;
+      _hideControls();
+    }
+    HapticFeedback.mediumImpact();
+    _nav('popup');
   }
 
   // ---- hold and slide on a disc menu ----------------------------------------
@@ -61,8 +97,7 @@ extension _MobileUi on _PlayerScreenState {
 
   void _steerStart(Offset at) {
     if (!_menu) {
-      // Out of a menu a hold shows the controls (on a Blu-ray film a tap
-      // opens the pop-up menu instead).
+      // Out of a menu a hold shows the controls, as a tap does.
       _showControls();
       return;
     }
@@ -106,24 +141,14 @@ extension _MobileUi on _PlayerScreenState {
   }
 
   /// A tap: on a disc menu (Android), it chooses the highlighted button,
-  /// wherever it lands; hold and slide moves the highlight. Blu-ray film:
-  /// the pop-up menu. Otherwise as before: a button under the finger, or
-  /// the controls.
+  /// wherever it lands; hold and slide moves the highlight. Otherwise a
+  /// button under the finger, or the controls.
   void _mobileTap(Offset p, Size box) {
     if (_menu && (_steered || Platform.isAndroid)) {
       _set(() => _steered = false);
       // The virtual OK button.
       HapticFeedback.mediumImpact();
       _nav('select');
-      return;
-    }
-    if (_isBluray && !_menu && _programme && !_controls) {
-      _nav('popup');
-      // A disc without a pop-up menu: show the controls after all.
-      _popupWait?.cancel();
-      _popupWait = Timer(const Duration(milliseconds: 700), () {
-        if (mounted && !_menu) _showControls();
-      });
       return;
     }
     _tap(p, box);
@@ -186,19 +211,22 @@ extension _MobileUi on _PlayerScreenState {
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(color: Colors.white, fontSize: 19, fontWeight: FontWeight.w600)),
                     if (_chapterText.isNotEmpty)
-                      Text(_chapterText, style: const TextStyle(color: Colors.white70, fontSize: 13)),
+                      Text(_chapterText,
+                          maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white70, fontSize: 13)),
                   ]),
                 ),
                 // DVD: Top menu = the disc's title menu, Root menu = the
                 // menu of what's playing. Blu-ray: Top and Pop-up menus.
-                _mBtn(Icons.home_outlined, 'Top menu', () => _menuCall(_isBluray ? 'menu' : 'title-menu'), size: 28),
-                if (_isBluray)
-                  _mBtn(Icons.picture_in_picture_alt, 'Pop-up menu', () => _nav('popup'), size: 28)
-                else
+                if (!_filmAlone)
+                  _mBtn(Icons.home_outlined, 'Top menu', () => _menuCall(_isBluray ? 'menu' : 'title-menu'), size: 28),
+                if (_isBluray && !_filmAlone)
+                  _mBtn(Icons.picture_in_picture_alt, 'Pop-up menu', () => _nav('popup'), size: 28),
+                if (!_isBluray)
                   _mBtn(Icons.menu_book, 'Root menu', () => _menuCall('menu'), size: 28),
-                _titlePicker(iconSize: 28),
                 _audioPicker(iconSize: 28),
                 _subPicker(iconSize: 28),
+                if (_hasAngles) _anglePicker(iconSize: 28),
+                if (_canConvert) _qualityPicker(iconSize: 28),
               ]),
             ),
           ),

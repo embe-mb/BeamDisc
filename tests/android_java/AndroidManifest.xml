@@ -1,0 +1,18 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.beamdisc.javatest"
+    android:versionCode="1" android:versionName="1">
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36"/>
+  <uses-permission android:name="android.permission.INTERNET"/>
+  <application android:label="BeamDisc Java test" android:usesCleartextTraffic="true" android:allowBackup="false"
+      android:extractNativeLibs="true" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+    <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
+        android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+    <service android:name=".Jvm$Normal" android:process=":normal"/>
+    <service android:name=".Jvm$Interpreted" android:process=":interpreted"/>
+    <service android:name=".Jvm$Disc" android:process=":disc"/>
+    <activity android:name=".Play$A" android:process=":play_a" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode"/>
+    <activity android:name=".Play$B" android:process=":play_b" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode"/>
+    <activity android:name=".Play$C" android:process=":play_c" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode"/>
+  </application>
+</manifest>

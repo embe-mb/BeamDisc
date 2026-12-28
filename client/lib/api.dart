@@ -3,7 +3,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
 
+import 'converted.dart';
 import 'disc_structure.dart';
 
 export 'disc_structure.dart';
@@ -12,31 +15,54 @@ enum DiscKind {
   dvdVideo('DVD'),
   dvdAudio('DVD-AUDIO'),
   bluray('BLU-RAY'),
+
+  /// A Blu-ray with 4K video. The server lists it as a Blu-ray, with a mark.
+  uhd('4K UHD'),
   unknown('DISC');
 
   const DiscKind(this.label);
   final String label;
 
-  static DiscKind parse(Object? s) => switch (s) {
+  /// As written in a sentence or on a small tag.
+  String get plainName => switch (this) {
+        dvdVideo => 'DVD',
+        dvdAudio => 'DVD-Audio',
+        bluray => 'Blu-ray',
+        uhd => '4K UHD',
+        unknown => 'Disc',
+      };
+
+  /// Any Blu-ray, 4K or not: they play and navigate alike.
+  bool get isBluray => this == bluray || this == uhd;
+
+  static DiscKind parse(Object? s, {bool uhd = false}) => switch (s) {
         'dvd-video' => dvdVideo,
         'dvd-audio' => dvdAudio,
-        'bluray' => bluray,
+        'bluray' => uhd ? DiscKind.uhd : bluray,
         _ => unknown,
       };
 }
 
-/// Where a user stopped in a disc: a title (mpv edition) and a position in it.
+/// Where a user stopped in a disc: a title (mpv edition) and a position in it,
+/// and the tracks they had on.
 class ResumePoint {
-  const ResumePoint(this.title, this.position, this.length);
+  const ResumePoint(this.title, this.position, this.length, {this.audio, this.sub});
   final int title;
   final Duration position;
   final Duration length;
+
+  /// The streams of the sound and the subtitles (mpv's "src-id"), or null when
+  /// not known. Subtitles 0: off.
+  final int? audio;
+  final int? sub;
 
   double get fraction => length.inSeconds == 0 ? 0 : (position.inSeconds / length.inSeconds).clamp(0.0, 1.0);
 
   static ResumePoint? fromJson(Object? j) {
     if (j is! Map || j['title'] is! int || j['pos'] is! int || j['dur'] is! int) return null;
-    return ResumePoint(j['title'] as int, Duration(seconds: j['pos'] as int), Duration(seconds: j['dur'] as int));
+    int? id(String k) => j[k] is int ? j[k] as int : null;
+    return ResumePoint(j['title'] as int, Duration(seconds: j['pos'] as int), Duration(seconds: j['dur'] as int),
+        audio: id('audio'), sub: id('sub'));
   }
 }
 
@@ -71,6 +97,9 @@ class DiscMeta {
   String? get seasonName => _s('season_name');
   String? get imdb => _s('imdb');
   String? get poster => _s('poster');
+  /// The user's own poster (a picture the server keeps), shown instead.
+  String? get cover => _s('cover');
+  bool get hasPoster => cover != null || poster != null;
   String? get backdrop => _s('backdrop');
   String? get source => _s('source');
 
@@ -89,7 +118,7 @@ class DiscMeta {
   /// The fields as the server takes them back (PUT .../meta).
   Map<String, String> toForm() => {
         for (final e in fields.entries)
-          if (e.key != 'watched' && e.key != 'watched_at' && e.key != 'resume' && e.value != null)
+          if (e.key != 'watched' && e.key != 'watched_at' && e.key != 'resume' && e.key != 'cover' && e.value != null)
             e.key: e.value is bool ? (e.value == true ? '1' : '0') : '${e.value}',
       };
 
@@ -122,8 +151,8 @@ class Disc {
   final DateTime added;
   final String image;
 
-  /// A DVD whose audio and video are still CSS-encrypted: its menus may show,
-  /// but its titles can't be played.
+  /// A disc whose audio and video are still encrypted (CSS on a DVD, AACS on
+  /// a Blu-ray): its menus may show, but its titles can't be played.
   final bool encrypted;
 
   /// Updated in place when the metadata changes, so every screen showing
@@ -162,7 +191,7 @@ class Disc {
         library: j['library'] as int,
         path: j['path'] as String,
         isFolder: j['source'] == 'folder',
-        kind: DiscKind.parse(j['kind']),
+        kind: DiscKind.parse(j['kind'], uhd: j['uhd'] == true),
         size: j['size'] as int?,
         added: DateTime.fromMillisecondsSinceEpoch((j['added'] as int) * 1000),
         image: j['image'] as String,
@@ -328,6 +357,12 @@ class BeamDiscApi {
   bool get isAdmin => account?.admin ?? false;
   final HttpClient _http = HttpClient()..connectionTimeout = const Duration(seconds: 5);
 
+  /// Tells this running app from another device with the same account, which
+  /// then gets its own conversion.
+  static final String _player = [
+    for (var i = 0; i < 16; i++) Random.secure().nextInt(256).toRadixString(16).padLeft(2, '0')
+  ].join();
+
   Map<String, String> get authHeaders =>
       token == null || token!.isEmpty ? const {} : {'Authorization': 'Bearer $token'};
 
@@ -335,17 +370,22 @@ class BeamDiscApi {
   /// can't name anything outside the libraries.
   String imageUrl(Disc d) => base.resolve(d.image).toString();
 
-  Future<Object?> _request(String method, String path, {Map<String, String>? form}) async {
+  Future<Object?> _request(String method, String path, {Map<String, String>? form, Uint8List? data}) async {
     try {
       final req = await _http.openUrl(method, base.resolve(path));
       authHeaders.forEach(req.headers.set);
+      req.headers.set('X-BeamDisc-Player', _player);
       if (form != null) {
         final body = utf8.encode(Uri(queryParameters: form).query);
         req.headers.contentType = ContentType('application', 'x-www-form-urlencoded', charset: 'utf-8');
         req.contentLength = body.length;
         req.add(body);
+      } else if (data != null) {
+        req.headers.contentType = ContentType('application', 'octet-stream');
+        req.contentLength = data.length;
+        req.add(data);
       }
-      final res = await req.close().timeout(const Duration(seconds: 15));
+      final res = await req.close().timeout(Duration(seconds: data == null ? 15 : 120));
       final body = await res.transform(utf8.decoder).join();
       if (res.statusCode >= 400) {
         String msg = 'Server error ${res.statusCode}';
@@ -482,6 +522,41 @@ class BeamDiscApi {
     }
   }
 
+  /// Whether the server can convert Blu-rays for slow connections (null: it
+  /// can't, or is an older one).
+  Future<ConvertAbility?> convertAbility() async {
+    try {
+      final j = await _request('GET', 'api/v1/convert');
+      return j is Map<String, dynamic> ? ConvertAbility.fromJson(j) : null;
+    } on ApiException {
+      return null;
+    }
+  }
+
+  /// Have the server convert playlist [title] of a Blu-ray to [rate] Mbit/s.
+  Future<Conversion> convert(Disc d, {required int title, required int rate, int? audio, int? sub}) async {
+    final j = await _request('POST', 'api/v1/discs/${Uri.encodeComponent(d.id)}/convert', form: {
+      'title': '$title',
+      'rate': '$rate',
+      if (audio != null) 'audio': '$audio',
+      if (sub != null) 'sub': '$sub',
+    });
+    return Conversion.fromJson(j as Map<String, dynamic>);
+  }
+
+  /// Whether the server still has the conversion.
+  Future<bool> conversionLives(String id) async {
+    try {
+      await _request('GET', 'api/v1/convert/$id');
+      return true;
+    } on ApiException catch (e) {
+      if (e.status == 404) return false;
+      rethrow;
+    }
+  }
+
+  Future<void> endConversion(String id) => _request('DELETE', 'api/v1/convert/$id');
+
   String _metaPath(Disc d) => 'api/v1/discs/${Uri.encodeComponent(d.id)}/meta';
 
   Future<DiscMeta> meta(Disc d) async {
@@ -499,6 +574,35 @@ class BeamDiscApi {
     return m;
   }
 
+  String artUrl(String name) => base.resolve('api/v1/art/${Uri.encodeComponent(name)}').toString();
+
+  /// Make [picture] the poster of these discs. It's sent once.
+  Future<void> savePoster(List<Disc> discs, Uint8List picture) async {
+    String? name;
+    for (final d in discs) {
+      final path = 'api/v1/discs/${Uri.encodeComponent(d.id)}/poster';
+      try {
+        d.meta = DiscMeta.fromJson(name == null
+            ? await _request('PUT', path, data: picture)
+            : await _request('PUT', '$path?art=${Uri.encodeComponent(name)}'));
+      } on ApiException catch (e) {
+        throw _oldServer(e);
+      }
+      name ??= d.meta.cover;
+      _metaEvents.add(d);
+    }
+  }
+
+  /// Back to the film database's poster.
+  Future<void> clearPoster(Disc d) async {
+    d.meta = DiscMeta.fromJson(await _request('DELETE', 'api/v1/discs/${Uri.encodeComponent(d.id)}/poster'));
+    _metaEvents.add(d);
+  }
+
+  static ApiException _oldServer(ApiException e) => e.status == 404 && e.message == 'not found'
+      ? ApiException('Your BeamDisc server is too old for this. Update it to change posters.', 404)
+      : e;
+
   Future<DiscMeta> clearMeta(Disc d) async {
     final m = DiscMeta.fromJson(await _request('DELETE', _metaPath(d)));
     d.meta = m;
@@ -512,7 +616,8 @@ class BeamDiscApi {
     final m = DiscMeta.fromJson(r == null
         ? await _request('DELETE', 'api/v1/discs/$id/resume')
         : await _request('PUT',
-            'api/v1/discs/$id/resume?title=${r.title}&pos=${r.position.inSeconds}&dur=${r.length.inSeconds}'));
+            'api/v1/discs/$id/resume?title=${r.title}&pos=${r.position.inSeconds}&dur=${r.length.inSeconds}'
+                '${r.audio == null ? '' : '&audio=${r.audio}'}${r.sub == null ? '' : '&sub=${r.sub}'}'));
     d.meta = m;
     _metaEvents.add(d);
     return m;

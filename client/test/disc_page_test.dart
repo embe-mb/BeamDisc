@@ -1,8 +1,10 @@
 import 'dart:async';
 
 import 'package:beamdisc/api.dart';
+import 'package:beamdisc/disc_structure.dart';
 import 'package:beamdisc/screens/disc_page.dart';
 import 'package:beamdisc/titles.dart';
+import 'package:beamdisc/widgets/tech_badges.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -25,7 +27,79 @@ class _LateApi extends _SilentApi {
   Stream<Disc> get metaChanges => events.stream;
 }
 
+/// A server that has read the disc.
+class _ReadApi extends _SilentApi {
+  _ReadApi(this.s);
+  final DiscStructure s;
+  @override
+  Future<DiscStructure?> structure(Disc d) async => s;
+}
+
+final _read = DiscStructure.fromJson({
+  'kind': 'dvd', 'main_title': 1, 'disc': 'DVD-9', 'lines': '480i', 'hdr': '',
+  'titles': [
+    {
+      'n': 1, 'seconds': 6000, 'class': 'main', 'aspect': '16:9', 'standard': 'NTSC', 'captions': true,
+      'audio': [
+        {'lang': 'en', 'codec': 'ac3', 'name': 'Dolby Digital', 'layout': '5.1'},
+        {'lang': 'fr', 'codec': 'ac3', 'name': 'Dolby Digital', 'layout': '5.1'},
+        {'lang': 'en', 'codec': 'ac3', 'name': 'Dolby Digital', 'layout': '2.0', 'surround': true},
+        {'lang': 'en', 'codec': 'ac3', 'name': 'Dolby Digital', 'layout': '1.0', 'note': 'commentary'},
+      ],
+      'subs': [{'lang': 'en', 'codec': 'dvdsub'}],
+    },
+  ],
+  'files': [{'name': 'a', 'size': 5000000000, 'role': ''}, {'name': 'b', 'size': 2000000000, 'role': ''}],
+  'report': [
+    ['General', [['Format', 'DVD Video (MPEG-PS)'], ['Overall bit rate', '6 000 kb/s']]],
+    ['Video', [['Format', 'MPEG Video'], ['Maximum bit rate', '9 800 kb/s']]],
+    ['Audio #1', [['Format', 'AC-3'], ['Commercial name', 'Dolby Digital'], ['Language', 'en']]],
+    ['Text', [['Format', 'VobSub (picture)'], ['Language', 'en']]],
+    'junk',
+  ],
+});
+
 void main() {
+  test('badges say what the disc holds, each kind of sound once', () {
+    expect([for (final b in badgesFor(_read, _read.mainTitle)) '${b.big} ${b.small}'], [
+      'DVD-9 DUAL LAYER', '480i NTSC', '16:9 WIDESCREEN', '5.1 DOLBY DIGITAL', '2.0 DOLBY SURROUND', 'CC CAPTIONS',
+    ]);
+    // An older server says none of it.
+    expect(badgesFor(DiscStructure.fromJson({'kind': 'dvd', 'titles': []}), null), isEmpty);
+  });
+
+  for (final (name, size, scale) in [('a phone', const Size(360, 800), 1.6), ('a desktop', const Size(1600, 1000), 1.0)]) {
+    testWidgets('the page shows badges and the technical report on $name', (tester) async {
+      final disc = Disc(
+        id: 'd3', title: 'Some Film', library: 1, path: 'Some Film', isFolder: true,
+        kind: DiscKind.parse('dvd-video'), size: null, added: DateTime(2026), image: 'folder',
+      );
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.view.reset);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await tester.pumpWidget(MaterialApp(home: DiscPage(api: _ReadApi(_read), title: TitleGroup('k', [disc]))));
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(tester.takeException(), isNull);
+      // On its badge, and in the disc's details.
+      expect(find.text('DVD-9'), findsNWidgets(2));
+      expect(find.text('7.00 GB'), findsOneWidget);
+      expect(find.text('Technical information'), findsOneWidget);
+      expect(find.text('9 800 kb/s'), findsOneWidget);
+      // The sound is folded until it's opened.
+      expect(find.text('Commercial name'), findsNothing);
+      unawaited(Scrollable.ensureVisible(tester.element(find.text('Audio #1')), alignment: 0.5));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Audio #1'));
+      await tester.pumpAndSettle();
+      expect(find.text('Commercial name'), findsOneWidget);
+      expect(find.text('English'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets('the disc page shows film information that arrives while it is open', (tester) async {
     final disc = Disc(
       id: 'd2',

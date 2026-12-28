@@ -44,6 +44,7 @@ class _ShelfScreenState extends State<ShelfScreen> {
   bool _autoplayed = false;
   // The interface the shelf is drawn for (the same setting as the player's).
   UiMode _ui = UiMode.desktop;
+  bool _captions = false; // titles under the posters (Settings › Interface)
   bool _searching = false;
   final _searchText = TextEditingController();
   late final ServerActivity _activity = ServerActivity(widget.api)..onDiscsChanged = _load;
@@ -64,7 +65,13 @@ class _ShelfScreenState extends State<ShelfScreen> {
 
   Future<void> _loadUi() async {
     final ui = await InterfacePrefs.effective();
-    if (mounted && ui != _ui) setState(() => _ui = ui);
+    final captions = await InterfacePrefs.titlesUnderPosters();
+    if (mounted && (ui != _ui || captions != _captions)) {
+      setState(() {
+        _ui = ui;
+        _captions = captions;
+      });
+    }
   }
 
   @override
@@ -226,7 +233,8 @@ class _ShelfScreenState extends State<ShelfScreen> {
 
   // Developer aid for testing the real app: BEAMDISC_AUTOPLAY=<disc id or
   // path> opens that disc once the shelf has loaded; BEAMDISC_DVD_START=menu
-  // or wholeDisc picks the DVD start for it, BEAMDISC_FAST=1 uses Fast Play,
+  // or wholeDisc picks the DVD start for it, BEAMDISC_FAST=1 uses Fast Play
+  // and =resume Resume,
   // BEAMDISC_OPEN=1 opens the disc's page instead of playing.
   // BEAMDISC_DASHBOARD=1 (or log, server) opens the Dashboard (on that tab).
   void _autoplay() {
@@ -250,6 +258,7 @@ class _ShelfScreenState extends State<ShelfScreen> {
     final s = devEnv['BEAMDISC_DVD_START'];
     _play(d,
         fast: devEnv['BEAMDISC_FAST'] == '1',
+        resume: devEnv['BEAMDISC_FAST'] == 'resume' ? d.meta.resume : null,
         start: s == 'menu' ? DvdStart.menu : s == 'wholeDisc' ? DvdStart.wholeDisc : null);
   }
 
@@ -369,23 +378,39 @@ class _ShelfScreenState extends State<ShelfScreen> {
     }
     return RefreshIndicator(
       onRefresh: _load,
-      child: GridView.builder(
-        padding: padding ?? EdgeInsets.all(spacing),
-        gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
-          maxCrossAxisExtent: extent,
-          childAspectRatio: 0.66, // a disc case
-          mainAxisSpacing: spacing,
-          crossAxisSpacing: spacing,
-        ),
-        itemCount: discs.length,
-        itemBuilder: (_, i) => _case(discs[i], autofocus: i == 0),
-      ),
+      child: LayoutBuilder(builder: (context, c) {
+        final pad = padding ?? EdgeInsets.all(spacing);
+        final room = c.maxWidth - pad.horizontal;
+        final columns = (room / (extent + spacing)).ceil().clamp(1, 100);
+        final width = (room - spacing * (columns - 1)) / columns;
+        return GridView.builder(
+          padding: pad,
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: columns,
+            mainAxisExtent: _caseHeight(context, width),
+            mainAxisSpacing: spacing,
+            crossAxisSpacing: spacing,
+          ),
+          itemCount: discs.length,
+          itemBuilder: (_, i) => _case(discs[i], autofocus: i == 0),
+        );
+      }),
     );
   }
+
+  /// Read from across the room on a TV.
+  double get _captionSize => _ui == UiMode.tv ? 16 : 13;
+
+  /// How tall a case [width] wide is: a 2:3 poster with the title under it,
+  /// or with the format banner across its top.
+  double _caseHeight(BuildContext context, double width) =>
+      _captions ? width * 1.5 + DiscCase.captionHeight(context, size: _captionSize) : width / 0.66;
 
   Widget _case(TitleGroup d, {bool autofocus = false, double focusScale = 1.04}) => DiscCase(
         key: ValueKey(d.key),
         title: d,
+        caption: _captions,
+        captionSize: _captionSize,
         focusScale: focusScale,
         // Only while the shelf is on top: a covered shelf that rebuilds
         // mustn't take the player's keys.
@@ -638,7 +663,7 @@ class _ShelfScreenState extends State<ShelfScreen> {
             style: t.textTheme.titleLarge?.copyWith(color: Colors.white70, fontWeight: FontWeight.w600)),
       ),
       SizedBox(
-        height: 330,
+        height: 44 + _caseHeight(context, 190),
         child: ListView.separated(
           scrollDirection: Axis.horizontal,
           clipBehavior: Clip.none,

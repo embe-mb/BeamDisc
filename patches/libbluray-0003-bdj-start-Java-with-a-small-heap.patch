@@ -1,0 +1,20 @@
+diff --git a/src/libbluray/bdj/bdj.c b/src/libbluray/bdj/bdj.c
+index b99d565..28b95f6 100644
+--- a/src/libbluray/bdj/bdj.c
++++ b/src/libbluray/bdj/bdj.c
+@@ -966,7 +966,15 @@ static int _create_jvm(void *jvm_lib, const char *java_home, BDJ_CONFIG *cfg,
+     option[n++].optionString = str_dup   ("-Dawt.toolkit=java.awt.BDToolkit");
+     option[n++].optionString = str_dup   ("-Djava.awt.graphicsenv=java.awt.BDGraphicsEnvironment");
+     option[n++].optionString = str_dup   ("-Djava.awt.headless=false");
++#ifdef HAVE_BDJ_J2ME
+     option[n++].optionString = str_dup   ("-Xms256M");
++#else
++    /* Start small: disc programs need some 50 MB, and a heap that begins at its
++     * full size is filled before anything is collected. The serial collector
++     * has no threads and tables of its own, which cost more than they save here. */
++    option[n++].optionString = str_dup   ("-Xms16M");
++    option[n++].optionString = str_dup   ("-XX:+UseSerialGC");
++#endif
+     option[n++].optionString = str_dup   ("-Xmx256M");
+     option[n++].optionString = str_dup   ("-Xss2048k");
+ #ifndef HAVE_BDJ_J2ME

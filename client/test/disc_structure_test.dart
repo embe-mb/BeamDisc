@@ -85,16 +85,62 @@ void main() {
     final s = DiscStructure.fromJson({
       'kind': 'dvd',
       'titles': [
-        {'n': 1, 'seconds': 7000.0, 'class': 'main', 'aspect': '4:3'},
+        {'n': 1, 'seconds': 7000.0, 'class': 'main', 'aspect': '4:3', 'letterbox': true},
         {'n': 2, 'seconds': 30.0, 'class': 'clip', 'aspect': '16:9'},
         {'n': 3, 'seconds': 30.0, 'class': 'clip', 'aspect': '2.35:1'},
         {'n': 4, 'seconds': 30.0, 'class': 'clip'},
       ],
     });
     expect(s.dvdTitle(0)?.aspect, '4:3');
+    expect(s.dvdTitle(0)?.letterbox, isTrue);
+    expect(s.dvdTitle(1)?.letterbox, isFalse);
+    expect(zoomCrop(720, 480), '720x360+0+60');
+    expect(zoomCrop(720, 576), '720x432+0+72');
     expect(s.dvdTitle(1)?.aspect, '16:9');
     expect(s.dvdTitle(2)?.aspect, isNull); // only the two DVD shapes
     expect(s.dvdTitle(3)?.aspect, isNull); // an older server
     expect(s.dvdTitle(-1), isNull); // a menu
+  });
+
+  test('chapter names come with the title, if the disc has any', () {
+    final s = DiscStructure.fromJson({
+      'kind': 'dvd',
+      'titles': [
+        {'n': 1, 'seconds': 7000.0, 'class': 'main', 'chapter_names': ['The Start', '', null]},
+        {'n': 2, 'seconds': 30.0, 'class': 'clip'},
+      ],
+    });
+    expect(s.dvdTitle(0)?.chapterNames, ['The Start', '', '']);
+    expect(s.dvdTitle(1)?.chapterNames, isEmpty);
+  });
+
+  test("the film is the one the disc's own commands lead to", () {
+    Map<String, dynamic> disc(Object? film) => {
+          'kind': 'dvd',
+          'main_title': film,
+          'titles': [
+            {'n': 1, 'seconds': 4564.0, 'class': 'main'},
+            {'n': 4, 'seconds': 5595.0, 'class': 'main'},
+          ],
+        };
+    expect(DiscStructure.fromJson(disc(1)).mainTitle?.n, 1);
+    expect(DiscStructure.fromJson(disc(null)).mainTitle?.n, 4); // an older server: the longest
+    expect(DiscStructure.fromJson(disc(9)).mainTitle?.n, 4); // no such title
+  });
+
+  test('a disc without a menu gives its extras controls at once', () {
+    final s = DiscStructure.fromJson({'kind': 'dvd', 'menu': false, 'titles': []});
+    expect(s.hasMenu, isFalse);
+    expect(DiscStructure.fromJson({'kind': 'dvd', 'titles': []}).hasMenu, isTrue); // an older server
+    expect(isProgramme(menuActive: false, menuSeen: false, playing: TitleClass.extra, hasMenu: false), isTrue);
+    expect(isProgramme(menuActive: false, menuSeen: false, playing: TitleClass.clip, hasMenu: false), isFalse);
+  });
+
+  test('a disc with any Java menu or title says so', () {
+    DiscStructure s(Map<String, dynamic> j) => DiscStructure.fromJson({'kind': 'bluray', 'titles': [], ...j});
+    expect(s({'first_play': 'hdmv', 'top_menu': 'bdj', 'bd_titles': ['hdmv']}).javaMenus, isTrue);
+    expect(s({'first_play': 'hdmv', 'top_menu': 'hdmv', 'bd_titles': ['hdmv', 'bdj']}).javaMenus, isTrue);
+    expect(s({'first_play': 'hdmv', 'top_menu': 'hdmv', 'bd_titles': ['hdmv']}).javaMenus, isFalse);
+    expect(s({}).javaMenus, isFalse);
   });
 }

@@ -9,7 +9,7 @@
 |---|---|---|
 | Who asks to open the URL | Playlists, remote references | mpv origin rules. The disc streams stay `STREAM_ORIGIN_UNSAFE`, so only a direct open (or `--load-unsafe-playlists`) works. Tested. |
 | The URL | Length, characters, redirects | `disc_io_open`: http/https only, at most 8 KiB, no control characters, a redirect off http(s) is refused. Transport is forced to curl (or FFmpeg), never auto-probed, so no recursion back into a disc stream. |
-| The server | Size, bytes, short replies, changing data, number of connections | `disc_io.c` invariants I1–I6: bounded fixed size, reads clamped before I/O, overflow-free offset math, short read = error, mutex for BD-J threads, at most 6 connections and each must report the same size. |
+| The server | Size, bytes, short replies, changing data, number of connections | `disc_io.c` invariants I1–I7: bounded fixed size, reads clamped before I/O, overflow-free offset math, short read = error, mutex for BD-J threads, at most 6 connections and each must report the same size. |
 | The disc content (IFO, UDF, VOB, MPLS, BD-J) | Everything | **Not this patch.** It is parsed by libdvdread, libdvdnav, libbluray, libudfread and FFmpeg, exactly as for a local `.iso`. The patch makes no parser reachable that a local file couldn't already reach. |
 
 Fake or malformed `.VOB` files and IFOs are a parser problem, not a transport problem. The patch neither fixes nor worsens it. The remaining risk is BD-J: Blu-ray Java menus run disc-supplied code in libbluray's Java sandbox. That is the same for local and remote images. If needed, policy for it (for example turning BD-J off for some sources) belongs in a separate change.
@@ -407,3 +407,296 @@ asynchronous API, observed values come with their events, observed
 listeners no longer hold up the event loop, and `mpv_terminate_destroy`
 runs in a short-lived isolate. Every client gets it, and the user
 interface no longer stalls while mpv is busy.
+
+## mpv-0013: timed stills and camera angles
+
+A DVD can hold a picture for a set number of seconds (warning cards,
+slideshows, menus that move on by themselves). Only stills without an end
+were held; timed ones were skipped at once. They are now held for their
+time, counted from when the picture is on screen and its sound is over,
+and not while paused.
+
+New properties: `disc-angles` (how many camera angles the playing title
+has) and `disc-angle` (the one shown, from 1; can be set). Setting it reads
+the disc again from the current position.
+
+## libdvdnav-0002: seek and keep time in any camera angle
+
+With an angle other than the first, the time and position counted the other
+angles' data as film already played, and seeking could land in another
+angle or lose its place and go to the start of the block. The angles of a
+block now count as the same stretch of the title, and a seek follows the
+disc's own pointers to the chosen angle.
+
+## mpv-0014: languages told to the disc
+
+Discs ask the player for its languages and start the matching menus, sound
+and subtitles. `--alang` and `--slang` answer that, but also make the player
+pick tracks by itself, so subtitles came on over speech in the same
+language. `--dvd-audio-lang`, `--dvd-sub-lang`, `--dvd-menu-lang` and the
+same three for `--bluray-` only answer the disc.
+
+## libdvdnav-0003: a widescreen screen
+
+Discs can ask what shape the screen is. libdvdnav said 4:3 at the start,
+then the shape of whatever video played last. It now always says 16:9, so a
+disc with two versions of its opening plays the widescreen one.
+
+## mpv-0015: a menu keeps its own shape
+
+BeamDisc sets the aspect ratio and the crop as titles and menus change. A
+still picture has no next frame to pick that up, and mpv's answer, seeking
+to the picture again, can't work on a disc's still: a menu reached from a
+widescreen clip came out stretched, or cut at the top and bottom after a
+zoomed film, and the seek told the disc to go to another menu page. The
+picture on screen is now shown again in its right shape, without a seek.
+
+## media_kit_video-0005: a new picture size draws the picture again
+
+`setSize()` only took effect with the next frame, which a still menu never
+has. On Windows and Linux it now draws the picture again.
+
+## media_kit_video-0006: Linux drawing doesn't wait for the frame's time
+
+`mpv_render_context_render()` waits until the frame is due unless told not
+to. The Linux plugin calls it on Flutter's raster thread, so the whole app
+was held up: 35 to 45 frames a second on a 60 Hz screen while a film played
+(measured on integrated Radeon graphics). It now returns at once, as the
+Windows plugin's already did, and mpv hands each frame over 25 ms before it's
+due, about what Flutter needs to show it.
+
+## media_kit_video-0007: have the Windows graphics driver give memory back
+
+NVIDIA's Direct3D driver keeps a record of about 650 bytes for each thing
+drawn. A film made some 450 a second, and the driver seldom freed them by
+itself, so the app grew by about 500 MB in half an hour. The plugin now calls
+`IDXGIDevice3::Trim()` on its own device and on ANGLE's once a minute while
+frames are drawn. Memory then stayed level, with no dropped frames.
+
+## mpv-0016: remember look-ups on a remote disc, and keep tokens out of logs
+
+Opening a disc reads the same few tables and menu blocks many times. Every
+step back was a new request, usually on a new connection, so over a slow
+link most of the wait was repeats. `disc_io.c` now keeps the pieces it reads
+after a jump (256 of 32 KiB, least recently used out first), shares them
+between probing a disc and opening it for up to four hours, and moves a
+connection that only looked something up rather than opening another.
+Continuous playback isn't kept.
+
+The app also sets `stream-lavf-o=initial_request_size=131072,short_seek_size=131072`
+so FFmpeg's transport (Linux, Android) keeps those look-ups on one connection.
+
+Two DVDs, 150 ms round trip and 20 Mbit/s (`tc netem`), engine only, straight to the film:
+
+| | Before | After |
+|---|---|---|
+| Requests while opening, both discs | 61 | 19 (without the FFmpeg setting) |
+| Disc 1 open | 14.0 s | 5.5-6.0 s |
+| Disc 2 open | 12.2-12.5 s | 8.1-9.1 s |
+
+Reading the title tables before the video starts was tried too and left out:
+one disc opened sooner, but the other's film started later.
+
+Values of `http-header-fields` are written to the log as `<hidden>`, and
+curl's request trace is left out when there are custom headers.
+
+## HDR subtitles and menus
+
+`mpv-0017-...patch`: a 4K HDR disc's subtitles and menus are stored in the
+colours of its video (PQ, BT.2020), but were drawn as sRGB: white came out as
+a dull grey (158 of 255). They're converted, with SDR white at 203 cd/m².
+Checked on a real HDR disc with a BD-J menu (subtitles, menu), and that an
+ordinary Blu-ray's menu looks the same as before.
+
+## libbluray-0001: Java menus of streamed discs on Java 19 to 23
+
+Java 18 and later ignore a security manager set at run time unless it was
+allowed on the command line. libbluray set its own through a private method:
+that raised no error, but Java never used it. Two things came of it:
+
+- a disc's program ran without its sandbox;
+- its read checks also copy a streamed disc's small files to where Java can
+  read them. Without them the program found no playlists and never drew its
+  menu. (A disc in a local folder is read directly, so its menu worked.)
+
+Java 19 to 23 are now started with `-Djava.security.manager=allow`. Java 9 to
+11 would take that for a class name and 24 and later refuse to start with it,
+so the JNI versions a JVM supports are asked for first. Java 24 and later have
+no security manager at all and count as no Java.
+
+It also checks that the security manager is really the one in use, and stops
+if not: a disc's program never runs without the sandbox, whatever the Java. A
+Java without its graphics part (`-headless`) is refused too, instead of
+carrying on half set up.
+
+When none of a title's programs can start, libbluray now reports it
+(`BD_EVENT_ERROR`, `BD_ERROR_BDJ`) so the film can play without menus. If one
+fails and another is still running, that comes after 10 s, and only if nothing
+plays by then. A program that starts and then hangs isn't noticed.
+
+After a jump, a playlist mark right at the new position now counts. libbluray
+only looked for later ones, and a menu that waits for that mark before it
+draws its buttons never got them (seen when going back from the film).
+
+Discs get no network: every socket and URL permission is refused. BD-Live
+services are gone, and a disc's program could reach the home network. On Linux
+a disc's files are unpacked in the user's own cache folder
+(`~/.cache/bluray/tmp`) instead of `/tmp`, which other users share.
+
+Checked over http with a UHD disc's menu: Java 8 and 21 show it.
+
+## mpv-0018: read ahead when look-ups go on
+
+Opening a Blu-ray reads every playlist: a file's entry, then its contents,
+from two places in turn, and every switch was a new request for 32 KiB. A jump
+that goes on right after pieces that are already known now fetches as many
+pieces as are known before it, up to 16 (512 KiB), so it doubles each time. A
+jump to somewhere new still fetches one.
+
+150 ms round trip, no rate limit, engine only:
+
+| | Before | After |
+|---|---|---|
+| Blu-ray with 285 titles, film playing | 29.3 s | 11.3 s |
+| Connections | 57 | 21 |
+| A DVD, menu showing | 4.1 s | 4.1 s |
+
+## mpv-0019: the bundled Java, and films without it
+
+`--bluray-java-home` says which Java runs a disc's menus. BeamDisc sets it to
+its own (`build/build_jre.sh`). When a disc's program can't run, mpv plays the
+main title without menus; it used to stop near the first picture. Checked with
+Java 25 and with a headless Java 21.
+
+## mpv-0020: menus that can't run
+
+`disc-menus-failed` says whether the disc has menus that can't run here, so
+BeamDisc can say so when Top menu is pressed. `bluray-open` turns off once a
+disc is really closed, a moment after mpv goes idle: BeamDisc waits for it
+before it exits, so that a disc's unpacked files are removed.
+
+## mpv-0021: load ahead with disc menus on
+
+With menus on, mpv never reads ahead, not even in the film: it would run the
+disc's program ahead of the picture. The disc reader now loads what comes next
+itself, below the disc library: 4 MiB at first, at most 32 MiB. After a skip it
+loads from the new position, and a skip into what's loaded needs no download.
+A stop for the network lasts until `cache-pause-wait` seconds are loaded.
+
+A film started from its menu, 36 Mbit/s disc, simulated 20 Mbit/s and 150 ms:
+
+| | Before | After |
+|---|---|---|
+| Stops | 22 in 36 s | 3 in 52 s, each longer |
+
+Checked with ASan/UBSan and TSan, skipping around a DVD, and with
+`tests/mpv/test_hostile.sh`.
+
+## mpv-0022: load ahead only over a slow connection, wait for the disc's program
+
+- The loading of mpv-0021 now starts only once playback stopped for want of
+  data and the disc reader spent at least a fifth of its time waiting. A fast
+  connection is read just in time, as before mpv-0021. Files that the disc's
+  program reads from its own threads are not taken for the film.
+- A stop to load no longer sets the disc's playback rate. That call waits for
+  the read in progress, and held up the whole player.
+- When a clip ends and the disc's Java program hasn't started the next one yet,
+  the file doesn't end for up to a minute. Before, that took about a second,
+  and with `keep-open` the film then began paused on a black screen.
+
+libbluray-0001 belongs to it: the clock of a Java program's player now follows
+the playback time, at most 1 s ahead of it. It ran on while the film stopped to
+load.
+
+Checked with ASan/UBSan and TSan with the loader always on, skipping around a
+DVD, also with a server that sends too little or changes the disc's size.
+
+## mpv-0023: with disc menus, stop only if data is really missing
+
+With menus on, the demuxer never reads ahead, so it always looked dry. Any brief
+underrun of the sound or picture then became a stop of under a millisecond,
+which paused and restarted both and disturbed their sync. Playback now stops
+only if a read takes 0.25 s or longer, or if the loading of mpv-0021 is running
+and hasn't got enough. An underrun alone still asks for that loading.
+
+## mpv-0024: play a clip to its end before the disc's jump
+
+The disc is read ahead of playback. When it moved on to the next clip, the
+player did the resync seek at once and dropped what it hadn't shown yet: 0.8 s
+of a clip's end, or 1.7 s with `vd-queue-enable`. It now waits until picture and
+sound have played out, at most 3 s. A jump the viewer asked for (a button, Top
+menu, another title) still happens at once.
+
+The Linux app needs this because it now sets `vd-queue-enable`: copying 4K
+pictures back from the graphics chip on the player's main thread starved the
+sound.
+
+libbluray-0001 also changed: after a jump, the clock of a Java program's player
+ignored playback times more than 3 s from where it started. If the first one
+came later than that, on a slow connection, it was never corrected and ran on by
+the wall clock, so a disc could save a place to resume up to 30 s too far on. It
+now accepts any time playback can have reached since the jump.
+
+mpv-0024 has two exceptions to the wait: sound that hasn't started or has run
+silent, and a still picture without sound, both count as finished. A disc's
+short clips before a film otherwise ran into the 3 s limit.
+
+## mpv-0025: load as usual when a disc plays without its menus
+
+The check of mpv-0023 was meant for discs with their menus on. It also applied
+to a film opened by itself (`disc-menu=no`), which then stuttered about once a
+second on a slow connection instead of stopping until enough was loaded.
+
+`cache-speed` was always 0 for discs, because demux_disc didn't pass on what its
+inner demuxer read. The app needs it to suggest a quality.
+
+## mpv-0026: remember look-ups for four hours
+
+The memory of mpv-0016 was dropped a minute after the disc was closed. Going back
+to the disc after watching its film converted for longer than that read all of
+its tables again, which took up to half a minute on a disc with 285 titles.
+
+## mpv-0027: play without menus when Java doesn't start
+
+mpv-0019 waits for libbluray's error and plays the film without menus. When Java
+didn't start at all, mpv gave up on the disc before reading that error.
+
+## mpv-0028: set the number locale instead of refusing to start
+
+mpv only starts while the process writes numbers with "." (the "C" locale). A
+library can change that after the application set it, and the next player then
+couldn't be created. mpv now sets it itself.
+
+## libbluray-0002: switch toggle buttons when they are pressed
+
+A HAVi toggle button turns on or off when it is actioned, before its listeners
+are called. libbluray only called the listeners, so the button always stayed
+off. Some discs close a panel (audio, subtitles, scenes) only if the button that
+opened it is on: opened over the film, that panel could never be closed again,
+and its button wasn't shown as pressed.
+
+The key press now goes through the component's own `processHActionEvent`, as the
+specification has it, and a toggle button switches there. In a group the others
+turn off, and with forced selection the one that is on stays on.
+
+## libbluray-0003: start Java with a small heap
+
+libbluray started Java with a fixed heap of 256 MB. A heap that begins at its
+full size is filled before much is collected. It now starts at 16 MB, with the
+same limit, and with the serial collector, which has no threads and tables of
+its own. After 30 changes between a UHD menu and its film the heap held 63 MB
+instead of 103, and was no slower.
+
+## libbluray-0004: 32-bit Android: make sure there is room for Java
+
+Java's heap has to be in one piece, and a 32-bit app has little address space
+left. Java ends the whole process when it can't get it. The room is now looked
+for first: 256 MB for the heap, or 128, or else the disc plays without menus.
+
+## libbluray-0005: keep the number locale when Java starts
+
+On Linux, Java sets the process's locale from the environment. After a
+Blu-ray's Java menus the application read and wrote numbers in the user's own
+format: opening another disc crashed it, and where decimals are written with a
+comma the video shaders were broken (a plain blue picture). libbluray now puts
+the number locale back once Java has started.

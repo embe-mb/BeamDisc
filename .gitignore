@@ -5,13 +5,16 @@ build/tmdb_key.txt
 /tools/
 /build/vendor/
 /build/jars/
+/build/jre/
 
 # Build output
 /build/win/prefix/
 /build/win/work/
 /build/win/host/
 /build/linux/out/
+/build/ffmpeg/out/
 /build/android/out/
+/tests/android_java/out/
 /server/dist/
 /server/target/
 

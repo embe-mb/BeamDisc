@@ -1,0 +1,138 @@
+From 00c31626d7e4c29e6b1e292d9f04dc7734782ea1 Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 11:26:32 -0600
+Subject: [PATCH] player: with disc menus, stop only if data is really missing
+
+The demuxer never reads ahead while menus are on, so it always looked dry,
+and any brief output underrun became a stop of under a millisecond. Stop
+only if a read takes 0.25 s or what the disc reader loaded isn't enough.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ demux/demux.c     |  4 ++++
+ demux/demux.h     |  1 +
+ player/core.h     |  1 +
+ player/playloop.c | 27 ++++++++++++++++++++++++---
+ 4 files changed, 30 insertions(+), 3 deletions(-)
+
+diff --git a/demux/demux.c b/demux/demux.c
+index 296993b..e586056 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -211,6 +211,7 @@ struct demux_internal {
+     bool hyst_active;
+     bool nav_active;            // disc navigation (DVD/BD menus) is active
+     bool nav_pump;              // one-shot request to force a single read
++    double read_start;          // when the read in progress started, or 0
+     size_t max_bytes;
+     size_t max_bytes_bw;
+     bool seekable_cache;
+@@ -2424,6 +2425,7 @@ static bool read_packet(struct demux_internal *in)
+     // for disk or network I/O can take time.
+     in->reading = true;
+     in->nav_pump = false;
++    in->read_start = mp_time_sec();
+     in->after_seek = false;
+     in->after_seek_to_start = false;
+     mp_mutex_unlock(&in->lock);
+@@ -2436,6 +2438,7 @@ static bool read_packet(struct demux_internal *in)
+         eof = !demux->desc->read_packet(demux, &pkt);
+ 
+     mp_mutex_lock(&in->lock);
++    in->read_start = 0;
+     update_cache(in);
+ 
+     if (pkt) {
+@@ -4934,6 +4937,7 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
+         ots->reader = ts->reader;
+         ots->end = ts->end;
+     }
++    r->read_time = in->read_start ? mp_time_sec() - in->read_start : 0;
+     r->idle = (!in->reading && !r->underrun) || r->eof;
+     r->underrun &= !r->idle && in->threading;
+     ots->reader = MP_ADD_PTS(ots->reader, in->ts_offset);
+diff --git a/demux/demux.h b/demux/demux.h
+index 00e3f5a..2a77811 100644
+--- a/demux/demux.h
++++ b/demux/demux.h
+@@ -50,6 +50,7 @@ struct demux_reader_state {
+     int64_t total_bytes;
+     int64_t fw_bytes;
+     int64_t file_cache_bytes;
++    double read_time; // how long the read in progress has taken, or 0
+     double seeking; // current low level seek target, or NOPTS
+     int low_level_seeks; // number of started low level seeks
+     uint64_t byte_level_seeks; // number of byte stream level seeks
+diff --git a/player/core.h b/player/core.h
+index 3bad532..36dc22d 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -446,6 +446,7 @@ typedef struct MPContext {
+ 
+     bool paused_for_cache;
+     bool demux_underrun;
++    bool nav_underrun;  // with disc menus: an output ran dry, see playloop.c
+     double cache_stop_time;
+     int cache_buffer;
+     double cache_update_pts;
+diff --git a/player/playloop.c b/player/playloop.c
+index 349dd6e..5a9f54f 100644
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -710,6 +710,9 @@ static void clear_underruns(struct MPContext *mpctx)
+     }
+ }
+ 
++// With disc menus: a read that takes this long (seconds) is worth a stop.
++#define NAV_SLOW_READ 0.25
++
+ static void handle_update_cache(struct MPContext *mpctx)
+ {
+     bool force_update = false;
+@@ -760,15 +763,30 @@ static void handle_update_cache(struct MPContext *mpctx)
+         // underrun as indication that the underrun was possibly due to a
+         // demuxer underrun.
+         need_wait = mpctx->demux_underrun && output_underrun;
++        mpctx->nav_underrun |= need_wait;
+     }
+ 
+     // With disc menus, the demuxer never reads ahead, so it looks recovered as
+     // soon as it has one packet. Wait for what the disc reader has loaded.
+     struct stream_read_ahead ahead;
+     struct stream *disc = disc_nav_get_stream(mpctx);
+-    if (mpctx->paused_for_cache && mpctx->restart_complete &&
+-        use_pause_on_low_cache && disc && !s.eof &&
+-        stream_control(disc, STREAM_CTRL_GET_READ_AHEAD, &ahead) == STREAM_OK)
++    bool entering = is_low && !mpctx->paused_for_cache && mpctx->restart_complete;
++    bool has_ahead = disc && !s.eof &&
++        stream_control(disc, STREAM_CTRL_GET_READ_AHEAD, &ahead) == STREAM_OK;
++    if (disc && entering && !has_ahead) {
++        // For the same reason, the demuxer always looks dry. If an output ran
++        // dry for a moment although the data is there, stopping would only
++        // disturb the sync, and could set off the next underrun. Stop only if
++        // a read really takes long.
++        if (need_wait) // starts loading ahead if the connection is slow
++            stream_control(disc, STREAM_CTRL_WANT_READ_AHEAD, NULL);
++        if (!s.read_time)
++            mpctx->nav_underrun = false;
++        need_wait = mpctx->nav_underrun && s.read_time >= NAV_SLOW_READ;
++        if (mpctx->nav_underrun && !need_wait)
++            mp_set_timeout(mpctx, NAV_SLOW_READ - s.read_time);
++    } else if (has_ahead && mpctx->restart_complete && use_pause_on_low_cache &&
++               (mpctx->paused_for_cache || need_wait))
+     {
+         double rates[STREAM_TYPE_COUNT];
+         demux_get_bitrate_stats(mpctx->demuxer, rates);
+@@ -777,6 +795,9 @@ static void handle_update_cache(struct MPContext *mpctx)
+                     ahead.bytes < MPMAX(rate, 250e3) * opts->cache_pause_wait;
+     }
+ 
++    if (!is_low || mpctx->paused_for_cache || need_wait)
++        mpctx->nav_underrun = false;
++
+     // Let the underrun flag "stick" around until the cache has fully recovered.
+     // See logic where demux_underrun is used.
+     if (!is_low)
+-- 
+2.54.0.windows.1
+

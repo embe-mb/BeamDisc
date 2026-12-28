@@ -1,0 +1,516 @@
+diff --git a/src/libbluray/bdj/bdj.c b/src/libbluray/bdj/bdj.c
+index 0db04f9..b99d565 100644
+--- a/src/libbluray/bdj/bdj.c
++++ b/src/libbluray/bdj/bdj.c
+@@ -748,7 +748,9 @@ static int _bdj_init(JNIEnv *env, struct bluray *bd, const char *disc_root, cons
+                      BDJ_CONFIG *storage)
+ {
+     if (!bdj_register_native_methods(env)) {
++        /* a JRE without its graphics part, for one */
+         BD_DEBUG(DBG_BDJ | DBG_CRIT, "Couldn't register native methods.\n");
++        return 0;
+     }
+ 
+     // initialize class org.videolan.Libbluray
+@@ -787,6 +789,46 @@ static int _bdj_init(JNIEnv *env, struct bluray *bd, const char *disc_root, cons
+     return 1;
+ }
+ 
++#ifndef HAVE_BDJ_J2ME
++/*
++ * Java 18 and later ignore a security manager set at run time unless this was
++ * allowed on the command line: System.getSecurityManager() returns null, so
++ * Xlets run without restrictions, and files of a disc that is read through
++ * callbacks are never cached for them (this is done in the read checks).
++ *
++ * Java 9 - 11 take the option's value for a class name, and Java 24 and later
++ * refuse to start with it. The JNI versions a JVM supports tell which one it
++ * is before it is created (there is none for Java 18).
++ */
++static int _jni_version_supported(void *jvm_lib, jint version)
++{
++    typedef jint (JNICALL * fptr_JNI_GetDefaultJavaVMInitArgs) (void *args);
++    fptr_JNI_GetDefaultJavaVMInitArgs get_args;
++    JavaVMInitArgs args;
++
++    *(void **)(&get_args) = dl_dlsym(jvm_lib, "JNI_GetDefaultJavaVMInitArgs");
++    if (!get_args) {
++        return 0;
++    }
++
++    memset(&args, 0, sizeof(args));
++    args.version = version;
++    return get_args(&args) == JNI_OK;
++}
++
++/* Java 24 and later have no security manager: Xlets can't be run safely */
++static int _has_security_manager(void *jvm_lib)
++{
++    return !_jni_version_supported(jvm_lib, 0x00180000 /* JNI_VERSION_24 */);
++}
++
++static int _need_allow_security_manager(void *jvm_lib)
++{
++    return _jni_version_supported(jvm_lib, 0x00130000 /* JNI_VERSION_19 */) &&
++           _has_security_manager(jvm_lib);
++}
++#endif
++
+ int bdj_jvm_available(BDJ_CONFIG *storage)
+ {
+     const char *java_home = NULL;
+@@ -795,6 +837,13 @@ int bdj_jvm_available(BDJ_CONFIG *storage)
+         BD_DEBUG(DBG_BDJ | DBG_CRIT, "BD-J check: Failed to load JVM library\n");
+         return BDJ_CHECK_NO_JVM;
+     }
++#ifndef HAVE_BDJ_J2ME
++    if (!_has_security_manager(jvm_lib)) {
++        BD_DEBUG(DBG_BDJ | DBG_CRIT, "BD-J check: this Java has no security manager (24 or later), not using it\n");
++        dl_dlclose(jvm_lib);
++        return BDJ_CHECK_NO_JVM;
++    }
++#endif
+     dl_dlclose(jvm_lib);
+ 
+     if (!_find_libbluray_jar(storage)) {
+@@ -925,6 +974,15 @@ static int _create_jvm(void *jvm_lib, const char *java_home, BDJ_CONFIG *cfg,
+      * own handlers and calls exit() from a JVM thread while the application is running. */
+     option[n++].optionString = str_dup   ("-Xrs");
+ #endif
++#if !defined(_WIN32) && !defined(HAVE_BDJ_J2ME)
++    /* A disc's files are unpacked below this. /tmp is shared with the other
++     * users of the computer, who could prepare a folder there. */
++    char *cache_home = file_get_cache_home();
++    if (cache_home) {
++        option[n++].optionString = str_printf("-Djava.io.tmpdir=%s" DIR_SEP "bluray" DIR_SEP "tmp", cache_home);
++        X_FREE(cache_home);
++    }
++#endif
+ #ifdef HAVE_BDJ_J2ME
+     option[n++].optionString = str_printf("-Djava.home=%s", java_home);
+     option[n++].optionString = str_printf("-Xbootclasspath/a:%s/lib/xmlparser.jar", java_home);
+@@ -958,6 +1016,10 @@ static int _create_jvm(void *jvm_lib, const char *java_home, BDJ_CONFIG *cfg,
+       /* org.havi.ui.HBackgroundImage needs to access sun.awt.image.FileImageSource */
+       option[n++].optionString = str_dup("--add-exports=java.desktop/sun.awt.image=java.base");
+ 
++      if (_need_allow_security_manager(jvm_lib)) {
++          option[n++].optionString = str_dup("-Djava.security.manager=allow");
++      }
++
+       /* Export BluRay packages to Xlets */
+       for (size_t idx = 0; idx < num_java_base_exports; idx++) {
+           option[n++].optionString = str_printf("--add-exports=java.base/%s=ALL-UNNAMED", java_base_exports[idx]);
+diff --git a/src/libbluray/bdj/java/org/videolan/BDJAppProxy.java b/src/libbluray/bdj/java/org/videolan/BDJAppProxy.java
+index c9e861c..1a2c3b1 100644
+--- a/src/libbluray/bdj/java/org/videolan/BDJAppProxy.java
++++ b/src/libbluray/bdj/java/org/videolan/BDJAppProxy.java
+@@ -237,6 +237,7 @@ class BDJAppProxy implements DVBJProxy, Runnable {
+             } catch (Throwable e) {
+                 logger.error("doLoad() failed: " + e + "\n" + Logger.dumpStack(e));
+                 state = INVALID;
++                BDJLoader.xletFailed();
+             }
+         }
+         return false;
+@@ -255,6 +256,7 @@ class BDJAppProxy implements DVBJProxy, Runnable {
+             } catch (Throwable e) {
+                 logger.error("doInit() failed: " + e + "\n" + Logger.dumpStack(e));
+                 state = INVALID;
++                BDJLoader.xletFailed();
+             }
+         }
+         return false;
+@@ -273,6 +275,7 @@ class BDJAppProxy implements DVBJProxy, Runnable {
+             } catch (Throwable e) {
+                 logger.error("doStart() failed: " + e + "\n" + Logger.dumpStack(e));
+                 state = INVALID;
++                BDJLoader.xletFailed();
+             }
+         }
+         return false;
+diff --git a/src/libbluray/bdj/java/org/videolan/BDJLoader.java b/src/libbluray/bdj/java/org/videolan/BDJLoader.java
+index 4b9cd25..0fb610e 100644
+--- a/src/libbluray/bdj/java/org/videolan/BDJLoader.java
++++ b/src/libbluray/bdj/java/org/videolan/BDJLoader.java
+@@ -310,10 +310,52 @@ public class BDJLoader {
+         } catch (Throwable e) {
+             logger.error("loadN() failed: " + e + "\n" + Logger.dumpStack(e));
+             unloadN();
++            Libbluray.titleFailed();
+             return false;
+         }
+     }
+ 
++    /* An Xlet couldn't be started: is another one of the title still there? */
++    protected static void xletFailed() {
++        AppsDatabase db = AppsDatabase.getAppsDatabase();
++        Enumeration ids = db.getAppIDs(new CurrentServiceFilter());
++        while (ids.hasMoreElements()) {
++            AppID id = (AppID)ids.nextElement();
++            AppEntry entry = (AppEntry)db.getAppAttributes(id);
++            BDJAppProxy proxy = (BDJAppProxy)db.getAppProxy(id);
++            if (entry == null || proxy == null)
++                continue;
++            int state = proxy.getState();
++            if (state == BDJAppProxy.INVALID)
++                continue;
++            if (state != BDJAppProxy.NOT_LOADED || entry.getControlCode() == AppEntry.AUTOSTART) {
++                /* It may carry on alone, or wait for the failed one forever */
++                failLater();
++                return;
++            }
++        }
++        logger.error("None of the title's xlets could be started");
++        Libbluray.titleFailed();
++    }
++
++    /* Give the other Xlets 10 s to play something (ignored if they do). */
++    private static void failLater() {
++        /* not in the Xlet's own thread group: that ends with the Xlet */
++        ThreadGroup group = Thread.currentThread().getThreadGroup().getParent();
++        Thread t = new Thread(group, "BDJTitleCheck") {
++                public void run() {
++                    try {
++                        Thread.sleep(10000);
++                    } catch (InterruptedException e) {
++                        return;
++                    }
++                    Libbluray.titleFailed();
++                }
++            };
++        t.setDaemon(true);
++        t.start();
++    }
++
+     private static boolean unloadN() {
+         try {
+             try {
+diff --git a/src/libbluray/bdj/java/org/videolan/BDJSecurityManager.java b/src/libbluray/bdj/java/org/videolan/BDJSecurityManager.java
+index 6ea5aff..10a45dd 100644
+--- a/src/libbluray/bdj/java/org/videolan/BDJSecurityManager.java
++++ b/src/libbluray/bdj/java/org/videolan/BDJSecurityManager.java
+@@ -87,10 +87,9 @@ final class BDJSecurityManager extends SecurityManager {
+         throw new SecurityException("denied " + perm);
+     }
+ 
++    /* No network for discs: BD-Live services are gone, and a disc's program
++     * could reach the home network. */
+     private void checkNet(Permission perm) {
+-        String enable = System.getProperty("bluray.network.connected");
+-        if (enable != null && enable.equals("YES"))
+-            return;
+         deny(perm);
+     }
+ 
+@@ -177,14 +176,8 @@ final class BDJSecurityManager extends SecurityManager {
+ 
+         /* Networking */
+         else if (perm instanceof java.net.SocketPermission) {
+-            if (new java.net.SocketPermission("*", "connect,resolve").implies(perm)) {
+-                checkNet(perm);
+-                return;
+-            }
+-            if (new java.net.SocketPermission("*", "listen,resolve").implies(perm)) {
+-                checkNet(perm);
+-                return;
+-            }
++            checkNet(perm);
++            return;
+         }
+         else if (perm instanceof java.net.NetPermission) {
+             if (new java.net.NetPermission("*", "getNetworkInformation").implies(perm)) {
+@@ -194,7 +187,7 @@ final class BDJSecurityManager extends SecurityManager {
+         }
+         else if (urlPermission != null &&
+                  urlPermission.isInstance(perm)) {
+-            logger.info("grant " + perm);
++            checkNet(perm);
+             return;
+         }
+ 
+diff --git a/src/libbluray/bdj/java/org/videolan/Libbluray.java b/src/libbluray/bdj/java/org/videolan/Libbluray.java
+index 1aecf85..672981a 100644
+--- a/src/libbluray/bdj/java/org/videolan/Libbluray.java
++++ b/src/libbluray/bdj/java/org/videolan/Libbluray.java
+@@ -386,14 +386,19 @@ public class Libbluray {
+         System.setProperty("bluray.memory.java_heap", "32768");
+         System.setProperty("bluray.memory.font_cache", "4096");
+ 
+-        System.setProperty("bluray.network.connected", "YES");
++        System.setProperty("bluray.network.connected", "NO");
+ 
++        SecurityManager sm = new BDJSecurityManager(discRoot, persistentRoot, budaRoot, getJavaMajor());
+         try {
+-            setSecurityManager(new BDJSecurityManager(discRoot, persistentRoot, budaRoot, getJavaMajor()));
++            setSecurityManager(sm);
+         } catch (Exception ex) {
+             System.err.println("System.setSecurityManager() failed: " + ex);
+             throw new SecurityException("Failed initializing SecurityManager");
+         }
++        /* Java can accept it and still not use it: never run Xlets then */
++        if (System.getSecurityManager() != sm) {
++            throw new SecurityException("SecurityManager is not in use");
++        }
+ 
+         loadAdapter(System.getProperty("org.videolan.loader.adapter"));
+         loadAdapter(pkg);
+@@ -628,6 +633,12 @@ public class Libbluray {
+         return soundEffectN(nativePointer, id);
+     }
+ 
++    /* None of the title's Xlets could run */
++    protected static void titleFailed() {
++        if (nativePointer != 0)
++            titleFailedN(nativePointer);
++    }
++
+     public static int getCurrentAngle() {
+         return readPSR(RegisterAccess.PSR_ANGLE_NR);
+     }
+@@ -882,6 +893,7 @@ public class Libbluray {
+     private static native int selectTitleN(long np, int title);
+     private static native int selectAngleN(long np, int angle);
+     private static native int soundEffectN(long np, int id);
++    private static native void titleFailedN(long np);
+     private static native long getUOMaskN(long np);
+     private static native void setUOMaskN(long np, boolean menuCallMask, boolean titleSearchMask);
+     private static native void setKeyInterestN(long np, int mask);
+diff --git a/src/libbluray/bdj/java/org/videolan/media/content/BDHandler.java b/src/libbluray/bdj/java/org/videolan/media/content/BDHandler.java
+index dc56a51..14a61c6 100644
+--- a/src/libbluray/bdj/java/org/videolan/media/content/BDHandler.java
++++ b/src/libbluray/bdj/java/org/videolan/media/content/BDHandler.java
+@@ -199,9 +199,13 @@ public abstract class BDHandler implements Player, ServiceContentHandler {
+ 
+     public long getMediaNanoseconds() {
+         synchronized (this) {
+-            if ((state == Started) && (rate != 0.0f))
+-                return baseMediaTime + (getTimeBase().getNanoseconds() - baseTime);
+-            else
++            if ((state == Started) && (rate != 0.0f)) {
++                long passed = getTimeBase().getNanoseconds() - baseTime;
++                /* No news from the application: playback has stopped to load. */
++                if (following && passed > MAX_AHEAD)
++                    passed = MAX_AHEAD;
++                return baseMediaTime + (long)(passed * (double)rate);
++            } else
+                 return baseMediaTime;
+         }
+     }
+@@ -234,8 +238,21 @@ public abstract class BDHandler implements Player, ServiceContentHandler {
+     public abstract Time getDuration();
+ 
+     protected void updateTime(Time now) {
+-        baseMediaTime = now.getNanoseconds();
+-        baseTime = getTimeBase().getNanoseconds();
++        synchronized (this) {
++            baseMediaTime = now.getNanoseconds();
++            baseTime = getTimeBase().getNanoseconds();
++            following = false;
++            otherFrom = -1;
++        }
++    }
++
++    /* Keep the time reached so far before the clock runs at another rate. */
++    private void changeRate(float newRate) {
++        synchronized (this) {
++            baseMediaTime = getMediaNanoseconds();
++            baseTime = getTimeBase().getNanoseconds();
++            rate = newRate;
++        }
+     }
+ 
+     public float getRate() {
+@@ -348,16 +365,36 @@ public abstract class BDHandler implements Player, ServiceContentHandler {
+     /* handle notification from app */
+     protected void doRateChanged(float rate) {
+         if (this.rate != rate) {
+-            this.rate = rate;
++            changeRate(rate);
+             notifyListeners(new RateChangeEvent(this, rate));
+         }
+     }
+ 
++    /* The application shows this time of the playlist (45 kHz). */
+     protected void doTimeChanged(int time) {
+-        //System.out.println("current time = " + time * TO_SECONDS);
+-        //currentTime = new Time(time * TO_SECONDS);
+-        //
+-        // TODO - not handled !
++        long now = time * 200000L / 9;
++        synchronized (this) {
++            if (state != Started)
++                return;
++            if (!following) {
++                /* After a jump, the application still shows the old position for a while.
++                 * Playback can't be further on than the time since then. */
++                long passed = getTimeBase().getNanoseconds() - baseTime;
++                long most = Math.max(3000000000L, (long)(passed * (double)rate) + 1000000000L);
++                if (now < baseMediaTime - 1000000000L || now > baseMediaTime + most) {
++                    /* But one that goes on playing from there is right, and the clock isn't. */
++                    if (otherFrom < 0 || now < otherLast || now > otherLast + 5000000000L)
++                        otherFrom = now;
++                    otherLast = now;
++                    if (now - otherFrom < MAX_OTHER)
++                        return;
++                }
++            }
++            following = true;
++            otherFrom = -1;
++            baseMediaTime = now;
++            baseTime = getTimeBase().getNanoseconds();
++        }
+     }
+ 
+     protected void doEndOfMediaReached(int playlist) {
+@@ -399,15 +436,18 @@ public abstract class BDHandler implements Player, ServiceContentHandler {
+     }
+ 
+     protected ControllerErrorEvent doStart(Time at) {
+-        if (at != null)
+-            baseMediaTime = at.getNanoseconds();
+-        baseTime = getTimeBase().getNanoseconds();
++        synchronized (this) {
++            if (at != null)
++                baseMediaTime = at.getNanoseconds();
++            baseTime = getTimeBase().getNanoseconds();
++            following = false;
++            otherFrom = -1;
++        }
+         return null;
+     }
+ 
+     protected ControllerErrorEvent doStop(boolean eof) {
+-        baseMediaTime = getMediaNanoseconds();
+-        rate = 1.0f;
++        changeRate(1.0f);
+         return null;
+     }
+ 
+@@ -425,7 +465,7 @@ public abstract class BDHandler implements Player, ServiceContentHandler {
+ 
+     protected void doSetRate(Float factor) {
+         if (rate != factor.floatValue()) {
+-            rate = factor.floatValue();
++            changeRate(factor.floatValue());
+             notifyListeners(new RateChangeEvent(this, rate));
+         }
+     }
+@@ -713,6 +753,13 @@ public abstract class BDHandler implements Player, ServiceContentHandler {
+     protected Time stopTime = Clock.RESET;
+     protected long baseMediaTime = 0;
+     protected long baseTime;
++    /* The application's playback time was seen since the last jump. */
++    private boolean following = false;
++    private static final long MAX_AHEAD = 1000000000L;
++    /* Times too far from the clock to be believed: the first and last of a run, or -1. */
++    private long otherFrom = -1;
++    private long otherLast;
++    private static final long MAX_OTHER = 3000000000L;
+     protected float rate = 1.0f;
+     protected Control[] controls = null;
+     private BDJListeners listeners = new BDJListeners();
+diff --git a/src/libbluray/bdj/native/org_videolan_Libbluray.c b/src/libbluray/bdj/native/org_videolan_Libbluray.c
+index 56a063c..f88000a 100644
+--- a/src/libbluray/bdj/native/org_videolan_Libbluray.c
++++ b/src/libbluray/bdj/native/org_videolan_Libbluray.c
+@@ -332,6 +332,12 @@ JNIEXPORT jint JNICALL Java_org_videolan_Libbluray_soundEffectN(JNIEnv * env,
+     return bdpriv_sound_effect(bd, id);
+ }
+ 
++JNIEXPORT void JNICALL Java_org_videolan_Libbluray_titleFailedN(JNIEnv * env,
++        jclass cls, jlong np) {
++    BLURAY* bd = (BLURAY*)(intptr_t)np;
++    bdpriv_bdj_failed(bd);
++}
++
+ JNIEXPORT jlong JNICALL Java_org_videolan_Libbluray_tellTimeN(JNIEnv * env,
+         jclass cls, jlong np) {
+     BLURAY* bd = (BLURAY*)(intptr_t)np;
+@@ -695,6 +701,11 @@ Java_org_videolan_Libbluray_methods[] =
+         CC("(JI)I"),
+         VC(Java_org_videolan_Libbluray_soundEffectN),
+     },
++    {
++        CC("titleFailedN"),
++        CC("(J)V"),
++        VC(Java_org_videolan_Libbluray_titleFailedN),
++    },
+     {
+         CC("tellTimeN"),
+         CC("(J)J"),
+diff --git a/src/libbluray/bdj/native/org_videolan_Libbluray.h b/src/libbluray/bdj/native/org_videolan_Libbluray.h
+index d75d5ca..b119464 100644
+--- a/src/libbluray/bdj/native/org_videolan_Libbluray.h
++++ b/src/libbluray/bdj/native/org_videolan_Libbluray.h
+@@ -188,6 +188,14 @@ JNIEXPORT jint JNICALL Java_org_videolan_Libbluray_selectAngleN
+ JNIEXPORT jint JNICALL Java_org_videolan_Libbluray_soundEffectN
+   (JNIEnv *, jclass, jlong, jint);
+ 
++/*
++ * Class:     org_videolan_Libbluray
++ * Method:    titleFailedN
++ * Signature: (J)V
++ */
++JNIEXPORT void JNICALL Java_org_videolan_Libbluray_titleFailedN
++  (JNIEnv *, jclass, jlong);
++
+ /*
+  * Class:     org_videolan_Libbluray
+  * Method:    tellTimeN
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index 2453984..e0043a4 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -1269,6 +1269,16 @@ int bdpriv_sound_effect(BLURAY *bd, int id)
+     return 0;
+ }
+ 
++void bdpriv_bdj_failed(BLURAY *bd)
++{
++    /* None of the title's Xlets could run. Only matters if nothing plays:
++     * without this, the application waits for a menu that never comes. */
++    if (!bd->title) {
++        BD_DEBUG(DBG_BLURAY | DBG_CRIT, "BD-J title failed to start\n");
++        _queue_event(bd, BD_EVENT_ERROR, BD_ERROR_BDJ);
++    }
++}
++
+ void bdpriv_select_rate(BLURAY *bd, float rate, int reason)
+ {
+     if (reason == BDJ_PLAYBACK_STOP) {
+@@ -1652,7 +1662,8 @@ static void _find_next_playmark(BLURAY *bd)
+     bd->next_mark_pos = (uint64_t)-1;
+     for (ii = 0; ii < bd->title->mark_list.count; ii++) {
+         uint64_t pos = (uint64_t)bd->title->mark_list.mark[ii].title_pkt * 192L;
+-        if (pos > bd->s_pos) {
++        /* a mark right at the new position counts too: menus wait for it */
++        if (pos >= bd->s_pos) {
+             bd->next_mark = ii;
+             bd->next_mark_pos = pos;
+             break;
+@@ -3386,7 +3397,12 @@ static void _process_psr_write_event(BLURAY *bd, const BD_PSR_EVENT *ev)
+             _queue_event(bd, BD_EVENT_PLAYITEM, ev->new_val);
+             break;
+         case PSR_TIME:
+-            _bdj_event  (bd, BDJ_EVENT_PTS,     ev->new_val);
++            /* the program's players use the time in the playlist */
++            if (bd->app_scr && bd->st0.clip &&
++                ev->new_val >= bd->st0.clip->in_time && ev->new_val <= bd->st0.clip->out_time) {
++                _bdj_event(bd, BDJ_EVENT_PTS,
++                           bd->st0.clip->title_time + (ev->new_val - bd->st0.clip->in_time));
++            }
+             break;
+ 
+         case 102:
+diff --git a/src/libbluray/bluray_internal.h b/src/libbluray/bluray_internal.h
+index a1105c4..73b6984 100644
+--- a/src/libbluray/bluray_internal.h
++++ b/src/libbluray/bluray_internal.h
+@@ -73,6 +73,7 @@ BD_PRIVATE int      bdpriv_play_playlist_at(struct bluray *bd, int playlist, int
+ BD_PRIVATE void     bdpriv_select_rate(struct bluray *bd, float rate, int reason);
+ BD_PRIVATE int      bdpriv_seek(struct bluray *bd, int playitem, int playmark, int64_t time);
+ BD_PRIVATE int      bdpriv_sound_effect(struct bluray *bd, int id);
++BD_PRIVATE void     bdpriv_bdj_failed(struct bluray *bd);
+ 
+ /*
+  * BD-J overlay

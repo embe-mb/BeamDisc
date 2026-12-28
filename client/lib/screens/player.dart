@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Platform;
 import 'dart:math' show max;
-import 'dart:ui' show ImageFilter;
+import 'dart:ui' show AppExitResponse, ImageFilter;
 
 import 'package:flutter/gestures.dart' show LongPressGestureRecognizer, PointerScrollEvent;
 import 'package:flutter/material.dart';
@@ -10,20 +10,27 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../android_video.dart';
 import '../api.dart';
+import '../converted.dart';
 import '../dev_env.dart';
 import '../disc_loader.dart';
 import '../refresh_match.dart';
 import '../settings.dart';
 import '../tracks.dart';
 import '../widgets/chapter_timeline.dart';
+import '../widgets/loading_disc.dart';
+import '../linux_memory.dart';
+import '../picture_quality.dart';
+import '../stalls.dart';
 import '../window.dart';
 
 part 'player_mobile.dart';
 part 'player_desktop.dart';
 part 'player_tv.dart';
+part 'player_convert.dart';
 
 /// Plays one disc the way a disc player does: it starts the disc as if it
 /// had just been put in, and the remote (arrow keys + Enter, a TV remote's
@@ -59,12 +66,6 @@ class PlayerScreen extends StatefulWidget {
 }
 
 
-class _Title {
-  _Title(this.id, this.name);
-  final int id;
-  final String name;
-}
-
 /// Which TV panel is open.
 enum _TvPanel { none, transport, sidebar }
 
@@ -97,6 +98,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   // a menu section with none: to the user that is not a menu yet.
   bool _menuButtons = false;
   bool get _onMenu => _menu && _menuButtons;
+  final _memory = LinuxMemory();
   bool _menuSeen = false; // a menu with buttons, at some point since it started
   // The mouse is over one of the menu's buttons (mpv's disc-menu-pointer;
   // BD-J menus can't tell, and keep the plain arrow).
@@ -119,7 +121,32 @@ class _PlayerScreenState extends State<PlayerScreen> {
   // waits for the network.
   bool _voConfigured = false;
   bool _waitingForData = false;
-  bool get _wantSpinner => (!_voConfigured || _waitingForData) && _fatal == null;
+  final _stalls = StallGuard();
+  bool _seeking = false; // the first picture after a jump isn't there yet
+  bool _stuck = false; // see _moved
+  bool get _wantSpinner =>
+      (!_voConfigured || _waitingForData || _switching || ((_seeking || _stuck) && !_menu)) && _fatal == null;
+
+  Timer? _stuckTimer;
+
+  /// The position changed. A Blu-ray's program can take a while between two
+  /// titles, with a black picture and nothing else to tell by: when it should
+  /// be playing and the position stands still, that's loading too. (Not on a
+  /// DVD: its warnings can be still pictures.)
+  void _moved() {
+    if (!_isBluray) return;
+    _stuckTimer?.cancel();
+    if (_stuck) {
+      _stuck = false;
+      _updateSpinner();
+    }
+    _stuckTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (!mounted || !_playing) return;
+      _stuck = true;
+      _updateSpinner();
+    });
+  }
+
   // Shown only after half a second of waiting, so a DVD changing title
   // (the picture is set up again for a moment) doesn't flash it.
   bool _loading = true;
@@ -148,7 +175,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
   int _chapters = 0;
   List<Duration> _chapterStarts = const [];
   int _title = -1;
-  List<_Title> _titles = [];
   Duration _pos = Duration.zero;
 
   Timer? _statsTimer;
@@ -220,7 +246,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   /// Blu-ray on touch: a tap during the film opens the pop-up menu; this
   /// waits to see whether the disc has one, else shows the controls.
-  Timer? _popupWait;
+  double? _swiped; // how far up (-) or down (+) the finger has swiped
 
   /// Hold ripples on show (mobile, Android): an id and where the finger was.
   final List<(int, Offset)> _ripples = [];
@@ -251,6 +277,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Timer? _skipTimer;
   int? _skipShownFor; // the title it was last shown for
   bool _skipping = false;
+  bool _skipSettled = false; // see _settleSkip
+  Timer? _skipSettle;
   // Skipped to the menu: the menu's own intro isn't something to skip.
   bool _jumpedToMenu = false;
   // Fast Play: the picture stays covered (and the sound off) until the
@@ -279,9 +307,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
   bool _osdShown = false;
   Timer? _osdTimer;
 
-  // Android: the volume level, shown for a moment when it changes.
-  bool _volumeShown = false;
-  Timer? _volumeTimer;
 
   // Desktop.
   /// Starts as the app's window is (Settings › Window), then F / F11.
@@ -307,7 +332,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
   bool _seekFlashLeft = false;
   Timer? _seekFlashTimer;
 
-  bool get _isBluray => widget.disc.kind == DiscKind.bluray;
+  bool get _isBluray => widget.disc.kind.isBluray;
+
+  // A lower quality (player_convert.dart): what the server can do, the
+  // conversion playing (null: the disc itself), and the playlist it's of.
+  ConvertAbility? _ability;
+  Conversion? _conversion;
+  int? _playlist;
+  bool _askingQuality = false;
+  bool _switching = false;
+  bool _lost = false; // the conversion couldn't be played
+  final _speed = SpeedMeter();
+  Timer? _speedTimer;
 
   @override
   void initState() {
@@ -317,6 +353,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // tap would hide controls the user can't see over a dark opening.
     WidgetsBinding.instance.addPostFrameCallback((_) => _showControls());
     _enterAndroidPlayer();
+    _lifecycle; // starts listening
+    if (Platform.isAndroid) _androidWindow.setMethodCallHandler(_onAndroidCall);
     _start();
   }
 
@@ -347,8 +385,27 @@ class _PlayerScreenState extends State<PlayerScreen> {
       SchedulerBinding.instance.addTimingsCallback(_countFrames);
       _statsTimer = Timer.periodic(const Duration(seconds: 2), (_) => _printStats());
     }
+    // The languages a disc is told when it asks (Settings › Playback). They
+    // don't pick tracks here: that stays with the disc and the viewer.
+    for (final (kind, l) in [
+      ('audio', await LanguagePrefs.audio()),
+      ('sub', await LanguagePrefs.subtitles()),
+      ('menu', await LanguagePrefs.menus()),
+    ]) {
+      await _mpv.setProperty('dvd-$kind-lang', l.dvd);
+      await _mpv.setProperty('bluray-$kind-lang', l.bluray);
+    }
+    // Reading a disc starts with many short look-ups all over it. Asking for
+    // small pieces first keeps those on one connection, which saves seconds
+    // over the internet. (Windows connects another way and ignores this.)
+    await _mpv.setProperty('stream-lavf-o', 'initial_request_size=131072,short_seek_size=131072');
     // Play the disc with its menus, like putting it in a player.
     await _mpv.setProperty('disc-menu', 'yes');
+    // Blu-ray Java menus run on the Java that comes with BeamDisc, never on
+    // another one while it's there: it's known to keep a disc's program in
+    // its sandbox.
+    final java = _isBluray ? await bundledJava() : null;
+    if (java != null) await _mpv.setProperty('bluray-java-home', java);
     // media_kit draws text subtitles itself and turns mpv's off. A DVD's
     // menu highlights and its subtitles are pictures that only mpv draws,
     // so mpv draws them all (media_kit's own layer is off, see build()).
@@ -358,6 +415,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // a DVD that was whichever stream turned up first: a language nobody
     // chose, or the closed captions hidden in the video.
     await _mpv.setProperty('subs-fallback', 'no');
+    // On Linux a decoded picture is often copied back from the graphics chip.
+    // For 4K that takes so long that the sound ran dry and the picture fell
+    // behind, so it gets a thread of its own. A few pictures in reserve are
+    // enough, and each 4K one takes about 25 MB.
+    if (Platform.isLinux) {
+      await _mpv.setProperty('vd-queue-enable', 'yes');
+      await _mpv.setProperty('vd-queue-max-samples', '4');
+    }
     // Interlaced discs (TV material, 1080i) show combing on motion unless
     // deinterlaced; mpv's default is off. "auto" deinterlaces only frames
     // the disc marks as interlaced, on the GPU when decoding there.
@@ -371,6 +436,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     await _mpv.setProperty('video-aspect-method', 'bitstream');
     await _paceToDisplay();
     if (Platform.isAndroid) await _setUpAndroidVideo();
+    await _setUpQuality();
     // Subtitle look from Settings. The colour is never applied to menus
     // (mpv leaves them alone); size and height are reset while one is up.
     final subColor = (await SubtitlePrefs.color()).mpv;
@@ -379,16 +445,44 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _subRaise = await SubtitlePrefs.raise();
     await _applySubLayout(menu: false);
     _skipEnabled = await PlayerPrefs.skipButton();
-    _rememberVolume = await PlayerPrefs.rememberVolume();
+    // On Android the volume is the system's (see MainActivity.kt): the
+    // player itself stays at full.
+    _rememberVolume = !Platform.isAndroid && await PlayerPrefs.rememberVolume();
     if (_rememberVolume) await _mpv.setProperty('volume', (await PlayerPrefs.volume()).toStringAsFixed(0));
     final structure = widget.api.structure(widget.disc);
     structure.then((s) {
       _set(() => _structure = s);
       _applyDeclaredAspect();
+      _applyZoom();
       // Games and galleries kept in titles: their buttons work like a menu's.
       final buttons = s?.buttonTitles ?? '';
       if (mounted && buttons.isNotEmpty) _mpv.setProperty('dvd-button-titles', buttons);
     });
+    if (_isBluray) {
+      widget.api.convertAbility().then((a) async {
+        final uhd = widget.disc.kind == DiscKind.uhd || (await structure)?.lines == '2160p';
+        if (a == null || (uhd && !a.uhd) || !mounted) return;
+        _set(() => _ability = a);
+        _speedTimer = Timer.periodic(const Duration(seconds: 1), (_) => _measureSpeed());
+      });
+    }
+    // Developer aid: BEAMDISC_QUALITY=20:4,50:0 picks 4 Mbit/s after 20 s and
+    // the original after 50 (-1: Top menu, -2: a converted film's first
+    // subtitles, -3: none).
+    for (final step in (devEnv['BEAMDISC_QUALITY'] ?? '').split(',')) {
+      final [at, rate] = step.contains(':') ? [for (final n in step.split(':')) int.tryParse(n)] : [null, null];
+      if (at == null || rate == null) continue;
+      Timer(Duration(seconds: at), () {
+        if (rate == -1) {
+          _menuCall('menu');
+        } else if (rate < 0) {
+          final t = rate == -3 ? const TrackChoice('no', 'Off') : _conversion?.choices('sub').firstOrNull;
+          if (t != null) _pickSubtitle(t);
+        } else {
+          _pickQuality(rate == 0 ? null : rate);
+        }
+      });
+    }
     if (widget.fastPlay) _fastPending = true;
     _resumeTimer = Timer.periodic(const Duration(seconds: 15), (_) {
       if (_playing) _saveResume();
@@ -399,13 +493,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
     await _watch('disc-menu-active', (v) async {
       final menu = v == 'yes';
       if (menu == _menu) return;
+      final over = menu && _programme ? _dur : null;
       _set(() {
+        _popupOver = over;
+        _closeAsked = null;
+        _popupOpen = over != null && _popupAsked.elapsed < const Duration(seconds: 5) && _popupAsked.isRunning;
         _menu = menu;
         _steering = _steered = false;
       });
-      if (menu) _popupWait?.cancel();
+      _updateSpinner();
       _maybeOfferNext();
       _applyDeclaredAspect();
+      _applyZoom();
       if (_subsOff) _mpv.setProperty('sid', menu ? 'auto' : 'no');
       _applySubLayout(menu: menu);
       // A menu that appeared under a still mouse: is it on a button?
@@ -427,7 +526,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
       });
     });
     await _watch('disc-menu-pointer', (v) async => _set(() => _overButton = v == 'button'));
-    await _watch('disc-menu-call-allowed', (v) async => _set(() => _menuCallAllowed = v != 'no'));
+    await _watch('disc-menu-call-allowed', (v) async {
+      _set(() => _menuCallAllowed = v != 'no');
+      _settleSkip();
+    });
+    await _watch('disc-menus-failed', (v) async => _menusFailed = v == 'yes');
     await _watch('video-params/h', (v) async {
       _videoHeight = int.tryParse(v) ?? 0;
       await _maybeMatchRefresh();
@@ -442,25 +545,36 @@ class _PlayerScreenState extends State<PlayerScreen> {
     });
     await _watch('video-params/dw', (v) async {
       _videoSize = Size(double.tryParse(v) ?? 0, _videoSize.height);
+      if (_videoSize.width > 1920) _large = true;
       _fitWindow();
     });
     await _watch('video-params/dh', (v) async {
       _videoSize = Size(_videoSize.width, double.tryParse(v) ?? 0);
+      _outputChanged();
+      _applyZoom();
       _fitWindow();
     });
     await _watch('video-params/aspect', (v) async {
       final a = double.tryParse(v);
       if (a != null && a > 0) _set(() => _aspect = a);
+      _outputChanged();
     });
-    await _watch('chapter', (v) async => _set(() => _chapter = int.tryParse(v) ?? -1));
-    await _watch('chapters', (v) async => _set(() => _chapters = int.tryParse(v) ?? 0));
-    await _watch('chapter-list', (v) async => _set(() => _chapterStarts = _parseChapters(v)));
+    await _watch('disc-angles', (v) async => _conversion != null ? null : _set(() => _angles = int.tryParse(v) ?? 1));
+    await _watch('disc-angle', (v) async => _set(() => _angle = int.tryParse(v) ?? 1));
+    // A conversion has no chapters or titles of its own: the server told them.
+    await _watch('chapter', (v) async => _conversion != null ? null : _set(() => _chapter = int.tryParse(v) ?? -1));
+    await _watch('chapters', (v) async => _conversion != null ? null : _set(() => _chapters = int.tryParse(v) ?? 0));
+    await _watch('chapter-list', (v) async => _conversion != null ? null : _set(() => _chapterStarts = _parseChapters(v)));
     await _watch('current-edition', (v) async {
+      _memory.titleChanged();
+      if (_conversion != null) return;
       _maybeOfferNext(); // before the title changes: was the film at its end?
       _set(() => _title = int.tryParse(v) ?? -1);
+      _findPlaylist();
+      _settleSkip();
       _applyDeclaredAspect();
+      _applyZoom();
     });
-    await _watch('editions', (v) async => _loadTitles());
     _showClosedCaptions = await PlaybackPrefs.closedCaptions();
     await _watch('track-list', (v) async {
       try {
@@ -476,6 +590,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
           _sid = chosen('sub');
           _aid = chosen('audio');
         });
+        if (!_fastPending) _restoreTracks();
       } catch (_) {}
     });
     await _watch('aid', (v) async => _set(() => _aid = v));
@@ -490,11 +605,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
     // media_kit's own playback state doesn't follow: read mpv's state.
     await _watch('pause', (v) async {
       _set(() => _playing = v == 'no');
+      _moved();
       _keepDrawing();
+      _keepAwake(_playing);
     });
     await _watch('time-pos', (v) async {
       final t = double.tryParse(v);
       if (t != null) _moveTo(Duration(milliseconds: (t * 1000).round()));
+      _moved();
       _maybeMarkWatched();
       _maybeOfferNext();
     });
@@ -506,15 +624,33 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _voConfigured = v == 'yes';
       _updateSpinner();
     });
-    await _watch('paused-for-cache', (v) async {
-      _waitingForData = v == 'yes';
+    await _watch('seeking', (v) async {
+      _stalls.seeked(DateTime.now());
+      _seeking = v == 'yes';
       _updateSpinner();
     });
+    await _watch('paused-for-cache', (v) async {
+      final waited = _waitingForData;
+      _waitingForData = v == 'yes';
+      _updateSpinner();
+      if (_waitingForData == waited || !mounted) return;
+      if (_waitingForData) {
+        final stall = _stalls.stalled(DateTime.now(), inFilm: (_programme || _playingClass == TitleClass.main) && !_fastPending);
+        if (stall.tell) _tellSlow();
+        if (stall.wait != StallGuard.normalWait) await _mpv.setProperty('cache-pause-wait', '${stall.wait}');
+      } else {
+        _stalls.resumed(DateTime.now());
+        await _mpv.setProperty('cache-pause-wait', '${StallGuard.normalWait}');
+      }
+    });
     await _watch('idle-active', (v) async {
+      if (!mounted || _closing) return; // the player is closing: mpv stops, as it should
       if (v == 'no') {
         _sawActive = true;
       } else if (v == 'yes' && _sawActive) {
         // mpv went idle after starting the disc: it couldn't go on.
+        if (_conversion != null) return _conversionLost();
+        _keepAwake(false);
         _set(() => _fatal = _lastError ?? 'The disc stopped unexpectedly.');
         _updateSpinner();
         widget.api.report('error', 'playback',
@@ -522,6 +658,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
       }
     });
     if (widget.fastPlay) await _mpv.setProperty('mute', 'yes');
+    // A Java disc's own program would keep running behind the film and take
+    // over again: it isn't started.
+    if (_filmAlone) {
+      if (!mounted) return;
+      await _mpv.setProperty('disc-menu', 'no');
+    }
+    await _watch('eof-reached', (v) async {
+      if (v != 'yes' || !_filmAlone || _fastPending) return;
+      _conversion != null ? _conversionEnded() : _filmEnded();
+    });
     await loadDisc(_mpv, widget.api.imageUrl(widget.disc), widget.api.authHeaders);
     if (widget.fastPlay) {
       await _fastPlay(await structure);
@@ -536,7 +682,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _markedWatched = true;
     _lastSaved = null;
     // The server also forgets the resume point.
-    widget.api.setWatched(widget.disc, true).catchError((_) => widget.disc.meta);
+    _send(() => widget.api.setWatched(widget.disc, true));
+  }
+
+  // Positions and the watched mark replace each other on the server, so
+  // they're sent one at a time, in the order they happened.
+  Future<void> _sending = Future.value();
+  void _send(Future<DiscMeta> Function() request) {
+    _sending = _sending.then((_) => request()).then<void>((_) {}, onError: (_) {});
   }
 
   /// On Android the film takes the whole screen: the status and navigation
@@ -549,6 +702,75 @@ class _PlayerScreenState extends State<PlayerScreen> {
       SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
     }
   }
+
+  /// While the disc plays, keep the screen on, and on Android hold the
+  /// device's audio: other apps pause, and Android says when a call comes in
+  /// or the headphones are unplugged (see [_onAndroidCall]). media_kit's own
+  /// screen lock follows its playback state, which discs don't set.
+  void _keepAwake(bool on) {
+    if (on == _awake) return;
+    _awake = on;
+    WakelockPlus.toggle(enable: on).catchError((_) {});
+    // A pause Android asked for keeps the audio claimed, to hear when it may
+    // play again.
+    if (Platform.isAndroid && (on || !_pausedByAndroid)) {
+      _androidWindow.invokeMethod<void>('playing', on).catchError((_) {});
+    }
+  }
+
+  /// An interruption that paused the disc no longer matters: the audio it
+  /// kept is given back.
+  void _releaseAudio() {
+    if (!_pausedByAndroid) return;
+    _pausedByAndroid = false;
+    _androidWindow.invokeMethod<void>('playing', false).catchError((_) {});
+  }
+
+  bool _awake = false;
+  bool _pausedByAndroid = false;
+
+  /// Android interrupts: "pause" for a while (a call), "stop" (headphones or
+  /// a Bluetooth speaker went away, another app plays), "resume" when the
+  /// interruption that paused the disc is over.
+  Future<void> _onAndroidCall(MethodCall call) async {
+    if (!mounted || call.method != 'audio') return;
+    switch (call.arguments) {
+      case 'pause' when _playing:
+        _pausedByAndroid = true;
+        await _mpv.setProperty('pause', 'yes');
+      case 'stop':
+        _pausedByAndroid = false;
+        if (_playing) await _mpv.setProperty('pause', 'yes');
+      case 'resume' when _pausedByAndroid:
+        _pausedByAndroid = false;
+        await _mpv.setProperty('pause', 'no');
+    }
+  }
+
+  /// Android: another app or the home screen took over. A film nobody can
+  /// see pauses, and waits paused for the user to come back.
+  late final AppLifecycleListener _lifecycle = AppLifecycleListener(onPause: () {
+    if (!Platform.isAndroid) return;
+    _releaseAudio();
+    _saveResume(leaving: true);
+    if (_playing) _mpv.setProperty('pause', 'yes');
+  }, onExitRequested: () async {
+    // The window is closing. Stop the disc first: that removes the files its
+    // menu program had unpacked. Never hold up closing for long.
+    _closing = true;
+    _saveResume(leaving: true);
+    try {
+      await Future.wait([
+        _sending,
+        if (_conversion != null) widget.api.endConversion(_conversion!.id).catchError((_) {}),
+        _mpv.command(['stop']).then((_) =>
+            waitForProperty(_mpv, 'bluray-open', (v) => v != 'yes', const Duration(seconds: 3), orMissing: true)),
+      ]).timeout(const Duration(seconds: 3));
+    } catch (_) {}
+    return AppExitResponse.exit;
+  });
+
+  bool _closing = false;
 
   /// Android and Linux: while a disc plays, draw on every screen refresh.
   /// mpv hands each video frame to Flutter, which is otherwise idle between
@@ -607,14 +829,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final prefer = double.tryParse(devEnv['BEAMDISC_ANDROID_HZ'] ?? '');
     if (prefer == 0) return;
     // A TV's picture goes dark for a moment at each switch: only when asked.
-    if (prefer == null && await androidIsTelevision() && !await VideoPrefs.matchRefresh()) return;
+    final television = await androidIsTelevision();
+    if (prefer == null && television && !await VideoPrefs.matchRefresh()) return;
     try {
       final list = await _androidWindow.invokeMethod<List<Object?>>('displayModes') ?? const [];
       final modes = [
         for (final m in list)
           if (m is List && m.length == 2 && m[0] is int && m[1] is num) (m[0] as int, (m[1] as num).toDouble())
       ];
-      final id = pickAndroidMode(fps: fps, modes: modes, prefer: prefer);
+      final id = pickAndroidMode(fps: fps, modes: modes, prefer: prefer, television: television);
       if (id == null || !mounted) return;
       await _androidWindow.invokeMethod<void>('setDisplayMode', id);
       _androidModeSet = true;
@@ -640,8 +863,107 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (hw != null && hw.isNotEmpty) await _mpv.setProperty('hwdec', hw);
   }
 
+  /// How a DVD's picture is enlarged (picture_quality.dart). A Blu-ray's is
+  /// already about as large as the screen.
+  PictureQuality _quality = PictureQuality.standard;
+  Timer? _outputTimer;
+
+  Future<void> _setUpQuality() async {
+    if (widget.disc.kind != DiscKind.dvdVideo) return;
+    final q = await QualityPrefs.dvd();
+    if (q == PictureQuality.standard || !mounted) return;
+    try {
+      await _video.platform.future.timeout(const Duration(seconds: 10));
+    } on TimeoutException {
+      return;
+    }
+    for (final o in qualityOptions(q).entries) {
+      await _mpv.setProperty(o.key, o.value);
+    }
+    if (q == PictureQuality.best) {
+      final f = await neuralScaler();
+      if (f != null) await _runNeural(f);
+    }
+    _quality = q;
+    await _sizeOutput();
+  }
+
+  Timer? _keepUpTimer;
+
+  /// Use the neural scaler ([file]) where the graphics chip keeps up with it,
+  /// and go on without it rather than stutter where it doesn't.
+  Future<void> _runNeural(String file) async {
+    final g = NeuralGovernor(await QualityPrefs.neuralLimit());
+    Future<void> apply() => g.on
+        ? _mpv.command(['change-list', 'glsl-shaders', 'append', file])
+        : _mpv.setProperty('glsl-shaders', '');
+    if (g.on) await apply();
+    if (!mounted) return;
+    var busy = false;
+    _keepUpTimer = Timer.periodic(const Duration(seconds: 1), (t) async {
+      if (busy) return;
+      busy = true;
+      try {
+        if (_menu ||
+            _fastPending ||
+            await _mpv.getProperty('pause') == 'yes' ||
+            await _mpv.getProperty('paused-for-cache') == 'yes' ||
+            await _mpv.getProperty('seeking') == 'yes') {
+          return g.reset();
+        }
+        final drops = int.tryParse(await _mpv.getProperty('frame-drop-count')) ?? 0;
+        final fps = double.tryParse(await _mpv.getProperty('estimated-vf-fps')) ?? 0;
+        if (!mounted || !t.isActive) return;
+        switch (g.tick(drops, fps)) {
+          case NeuralStep.none:
+            break;
+          case NeuralStep.turnOff || NeuralStep.turnOn:
+            await apply();
+          case NeuralStep.remember:
+            await QualityPrefs.setNeuralLimit(g.limit!);
+        }
+      } finally {
+        busy = false;
+      }
+    });
+  }
+
+  /// On a computer the picture is drawn at the size media_kit is given here
+  /// and then stretched to its place in the window. (Android draws straight
+  /// to the screen.)
+  Future<void> _sizeOutput() async {
+    if (Platform.isAndroid || !mounted) return;
+    final c = _video.notifier.value;
+    final size = (_quality.atScreenSize || _large) && !_videoSize.isEmpty
+        ? screenPixels(_pictureBox, MediaQuery.of(context).devicePixelRatio, _shownAspect)
+        : null;
+    final s = size ?? (_zoomed ? _shownSize : null);
+    if (s == null) {
+      await c?.setSize();
+    } else {
+      await c?.setSize(width: s.width.round(), height: s.height.round());
+    }
+  }
+
+  /// The picture's place or shape changed. While a window is being dragged
+  /// larger that's many times a second: once it has settled is enough.
+  void _outputChanged() {
+    if (!(_quality.atScreenSize || _large) || Platform.isAndroid) return;
+    _outputTimer?.cancel();
+    _outputTimer = Timer(const Duration(milliseconds: 120), _sizeOutput);
+  }
+
   /// The video's own display size (a 4:3 DVD 640x480, 16:9 853x480).
   Size _videoSize = Size.zero;
+
+  /// The disc has shown a 4K picture: drawing it larger than its place in the
+  /// window would be four times the work on an HD screen, for nothing. (Its
+  /// menus may be HD: once set, this stays.)
+  bool _large = false;
+
+  /// The picture's shape on screen: the zoom cuts a 4:3 one down to 16:9.
+  Size get _shownSize => _zoomed ? Size(_videoSize.width, _videoSize.height * 3 / 4) : _videoSize;
+  double get _shownAspect => _zoomed ? _aspect * 4 / 3 : _aspect;
 
   /// The picture's area on screen, from the last layout.
   Size _pictureBox = Size.zero;
@@ -655,16 +977,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void _fitWindow() {
     if (!AppWindow.supported || _ui != UiMode.desktop || _fullscreen) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _fullscreen || _videoSize.width < 16 || _videoSize.height < 16) return;
+      if (!mounted || _fullscreen || _shownSize.width < 16 || _shownSize.height < 16) return;
       if (_pictureBox.isEmpty) return;
       final view = View.of(context);
       final dpr = MediaQuery.of(context).devicePixelRatio; // includes the interface size
       final extraW = (view.physicalSize.width - _pictureBox.width * dpr).round().clamp(0, 20000);
       final extraH = (view.physicalSize.height - _pictureBox.height * dpr).round().clamp(0, 20000);
-      final key = '${_videoSize.width.round()}x${_videoSize.height.round()}+${extraW}x$extraH';
+      final key = '${_shownSize.width.round()}x${_shownSize.height.round()}+${extraW}x$extraH';
       if (key == _fittedFor) return;
       _fittedFor = key;
-      AppWindow.fitVideo(_videoSize.width.round(), _videoSize.height.round(), extraW, extraH);
+      AppWindow.fitVideo(_shownSize.width.round(), _shownSize.height.round(), extraW, extraH);
     });
   }
 
@@ -750,7 +1072,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
     try {
       next = await widget.api.disc(widget.disc.set!.next!);
     } catch (_) {
-      return; // gone since the list was read
+      // Gone since the list was read.
+      if (_filmAlone) _leaveNow();
+      return;
     }
     if (!mounted) return;
     String where(Disc x, {bool season = true}) =>
@@ -762,7 +1086,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
         title: Text('End of ${where(widget.disc)}'),
         content: Text('Next: ${next.displayTitle}, ${where(next, season: newSeason)}.'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Return to the disc menu')),
+          TextButton(onPressed: () => Navigator.pop(c, false), child: Text(_filmAlone ? 'Back to the shelf' : 'Return to the disc menu')),
           FilledButton.icon(
             autofocus: true,
             onPressed: () => Navigator.pop(c, true),
@@ -782,6 +1106,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
               dvdStart: widget.dvdStart,
               uiMode: widget.uiMode,
               fastPlay: widget.fastPlay)));
+    } else if (_filmAlone) {
+      _leaveNow();
     } else if (go == false && !_menu) {
       _menuCall(_isBluray ? 'menu' : 'title-menu');
     }
@@ -803,6 +1129,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Timer? _reportTimer;
 
   void _reportPlaying() {
+    _checkConversion();
     widget.api
         .reportPlaying(widget.disc, pos: _pos.inSeconds, dur: _dur.inSeconds, paused: !_playing)
         .catchError((_) {});
@@ -811,17 +1138,21 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// Save where the user is in the main film (not menus, warnings or
   /// extras), at most every 15 s while playing and once more on leaving.
   void _saveResume({bool leaving = false}) {
-    if (_markedWatched || _menu || _fastPending || _playingClass != TitleClass.main || _title < 0) return;
+    if (_menu || _fastPending || _playingClass != TitleClass.main || _title < 0) return;
     if (_dur.inSeconds <= 0) return;
     // The first minute isn't worth resuming; the end is "watched".
     if (_pos < const Duration(minutes: 1) || _pastTheEnd) return;
-    final r = ResumePoint(_title, Duration(seconds: _pos.inSeconds), Duration(seconds: _dur.inSeconds));
+    final r = ResumePoint(_title, Duration(seconds: _pos.inSeconds), Duration(seconds: _dur.inSeconds),
+        audio: _wantAudio ?? _audioStream, sub: _wantSub ?? _subStream);
     final last = _lastSaved;
-    if (!leaving && last != null && last.title == r.title && (last.position - r.position).abs() < const Duration(seconds: 10)) {
+    if (!leaving && last != null && last.title == r.title && last.audio == r.audio && last.sub == r.sub && (last.position - r.position).abs() < const Duration(seconds: 10)) {
       return;
     }
     _lastSaved = r;
-    widget.api.setResume(widget.disc, r).catchError((_) => widget.disc.meta);
+    // Back in the film after its end (a skip that went too far, or watching
+    // it again): it can be marked watched again later.
+    _markedWatched = false;
+    _send(() => widget.api.setResume(widget.disc, r));
   }
 
   /// Start the disc's main film. DVD: mpv's editions are the disc's titles
@@ -833,8 +1164,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       final main = s?.mainTitle;
       final resume = widget.resume;
       if (main == null && resume == null) return;
-      if (!await waitForProperty(_mpv, 'editions', (v) => (int.tryParse(v) ?? 0) > 0, const Duration(seconds: 60),
-          cancelled: gone)) {
+      if (!await waitForProperty(_mpv, 'editions', (v) => (int.tryParse(v) ?? 0) > 0, const Duration(minutes: 4),
+          cancelled: () => gone() || _fatal != null)) {
         return;
       }
       int? target;
@@ -853,10 +1184,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
       }
       if (target == null) return;
       // The disc may refuse a jump for a moment (while it starts up): try a
-      // few times.
+      // few times. Over a slow connection a jump takes a while, and asking
+      // again starts it over, so each try gets longer.
       for (var i = 0; i < 4 && !ok && !gone(); i++) {
         await _mpv.setProperty('edition', '$target');
-        ok = await waitForProperty(_mpv, 'current-edition', (v) => v == '$target', const Duration(seconds: 5),
+        ok = await waitForProperty(_mpv, 'current-edition', (v) => v == '$target', Duration(seconds: 5 * (i + 1)),
             cancelled: gone);
       }
       // Back to where the user stopped, a few seconds early to pick up the
@@ -867,12 +1199,62 @@ class _PlayerScreenState extends State<PlayerScreen> {
         final at = resume.position - const Duration(seconds: 5);
         await _mpv.command(['seek', '${at.inSeconds}', 'absolute']);
       }
+      if (ok && resume != null && mounted) {
+        _wantAudio = resume.audio;
+        _wantSub = resume.sub;
+        await _restoreTracks();
+      }
     } finally {
       if (mounted) {
         await _mpv.setProperty('mute', 'no');
-        _set(() => _fastPending = false);
+        _set(() {
+          _fastPending = false;
+          _wentToFilm = ok;
+        });
         if (!ok && _fatal == null) _toast("Couldn't go straight to the film, so the disc plays from the start.");
       }
+    }
+  }
+
+  // ---- the tracks that were on, kept with the resume point --------------------
+
+  /// What Resume still has to bring back (see [ResumePoint.audio]).
+  int? _wantAudio, _wantSub;
+  Timer? _restoreEnd;
+  int _restoreTries = 0;
+
+  /// The stream of the sound that's on, and of the subtitles (0: off). Null
+  /// when not known: closed captions have none of their own.
+  int? get _audioStream => _conversion == null ? _playingPid('audio') : _conversion!.playingAudio;
+  int? get _subStream {
+    if (_subsOff || _sid == 'no') return 0;
+    final c = _conversion;
+    if (c != null) return c.playingSub ?? 0;
+    return _mpvTracks.any((t) => t['type'] == 'sub' && t['selected'] == true && t['codec'] == 'eia_608')
+        ? null
+        : _playingPid('sub');
+  }
+
+  /// Bring back the tracks from the resume point. A DVD's subtitles are only
+  /// listed once some have come by, and a disc can pick its own tracks just
+  /// after a jump: so it's looked at again with each change of the list, for a
+  /// little while.
+  Future<void> _restoreTracks() async {
+    if (_wantAudio == null && _wantSub == null) return;
+    _restoreEnd ??= Timer(const Duration(seconds: 30), () => _wantAudio = _wantSub = null);
+    if (_conversion != null || _switching || _menu || _restoreTries > 20) return;
+    final sub = _wantSub;
+    for (final (type, option, want) in [('audio', 'aid', _wantAudio), ('sub', 'sid', sub == 0 ? null : sub)]) {
+      if (want == null || _playingPid(type) == want) continue;
+      final id = await _trackFor(type, want);
+      if (id == null || !mounted || (type == 'audio' ? _wantAudio : _wantSub) != want) continue;
+      _restoreTries++;
+      if (type == 'sub') _subsOff = false;
+      await _mpv.setProperty(option, id);
+    }
+    if (sub == 0 && !_subsOff && mounted) {
+      _set(() => _subsOff = true);
+      await _mpv.setProperty('sid', 'no');
     }
   }
 
@@ -891,9 +1273,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   /// See [skipToDvdMenu]: tells the user if the disc doesn't allow it.
   Future<void> _skipToDvdMenu() async {
-    final ok = await skipToDvdMenu(_mpv, cancelled: () => !mounted);
+    final ok = await skipToDvdMenu(_mpv, cancelled: () => !mounted || _fatal != null);
     _set(() => _jumpedToMenu = ok);
-    if (ok || !mounted) return;
+    if (ok || !mounted || _fatal != null) return;
     _toast("This disc doesn't allow skipping to its menu, so it plays from the start.");
   }
 
@@ -903,6 +1285,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// timeline would visibly move.
   void _moveTo(Duration pos) {
     _pos = pos;
+    final c = _conversion;
+    if (c != null && c.chapterAt(pos) != _chapter) _set(() => _chapter = c.chapterAt(pos));
     // Nothing shows the position while the controls are hidden; showing
     // them redraws with the latest. (A redraw took up to 14 ms on a phone,
     // longer than a 120 Hz refresh: the video frame on screen then stayed
@@ -920,35 +1304,29 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (mounted) setState(f);
   }
 
-  void _toast(String text) {
+  void _toast(String text, [Duration duration = const Duration(seconds: 4), SnackBarAction? action]) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(
         content: Text(text, style: TextStyle(fontSize: _ui == UiMode.tv ? 20 : null)),
         behavior: SnackBarBehavior.floating,
+        duration: duration,
+        action: action,
+        persist: false,
         width: _ui == UiMode.mobile ? null : 480,
       ));
-  }
-
-  Future<void> _loadTitles() async {
-    try {
-      final list = jsonDecode(await _mpv.getProperty('edition-list')) as List;
-      _set(() => _titles = [
-            for (final e in list)
-              if (e is Map)
-                _Title(e['id'] as int, (e['title'] as String?)?.trim().isNotEmpty == true
-                    ? e['title'] as String
-                    : 'Title ${(e['id'] as int) + 1}'),
-          ]);
-    } catch (_) {
-      // No title list (yet): leave it empty.
-    }
   }
 
   // ---- disc commands --------------------------------------------------------
 
   void _nav(String action, [Offset? at]) {
+    if (action == 'popup') {
+      _popupAsked
+        ..reset()
+        ..start();
+      if (_menu) _popupOpen = !_popupOpen;
+    }
     _mpv.command([
       'discnav',
       action,
@@ -957,87 +1335,26 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   void _togglePause() => _mpv.command(['cycle', 'pause']);
-  void _chapterStep(int d) => _mpv.command(['add', 'chapter', '$d']);
+  void _chapterStep(int d) {
+    if (_conversion == null) {
+      _mpv.command(['add', 'chapter', '$d']);
+      return;
+    }
+    if (_chapterStarts.isEmpty) return;
+    // Back: to this chapter's start first, unless it has only just begun.
+    var to = _chapter + d;
+    if (d < 0 && _chapter >= 0 && _pos - _chapterStarts[_chapter] > const Duration(seconds: 3)) to++;
+    if (to < _chapterStarts.length) _goToChapter(max(0, to));
+  }
+
   void _seek(int seconds) => _mpv.command(['seek', '$seconds', 'relative']);
   void _seekTo(Duration t) => _mpv.command(['seek', (t.inMilliseconds / 1000).toStringAsFixed(3), 'absolute']);
-  void _goToChapter(int i) => _mpv.setProperty('chapter', '$i');
-  void _playTitle(int id) => _mpv.setProperty('edition', '$id');
+  void _goToChapter(int i) => _conversion == null ? _mpv.setProperty('chapter', '$i') : _seekTo(_chapterStarts[i]);
   void _setVolume(double v) {
     _mpv.setProperty('volume', v.clamp(0, 130).toStringAsFixed(0));
-    _flashVolume();
   }
 
-  void _toggleMute() {
-    _mpv.command(['cycle', 'mute']);
-    _flashVolume();
-  }
-
-  /// Android: show the volume level for a moment, also over a disc menu.
-  void _flashVolume() {
-    if (!Platform.isAndroid) return;
-    _volumeTimer?.cancel();
-    _set(() => _volumeShown = true);
-    _volumeTimer = Timer(const Duration(milliseconds: 1500), () => _set(() => _volumeShown = false));
-  }
-
-  /// The level from [_flashVolume]: a slim bar at the right edge of the
-  /// screen, whichever way up the phone is held.
-  Widget _volumeIndicator() {
-    final level = _muted ? 0.0 : (_volume / 100).clamp(0.0, 1.0);
-    return Positioned(
-      right: 0,
-      top: 0,
-      bottom: 0,
-      child: IgnorePointer(
-        child: SafeArea(
-          left: false,
-          child: Center(
-            child: AnimatedOpacity(
-              opacity: _volumeShown ? 1 : 0,
-              duration: Duration(milliseconds: _volumeShown ? 120 : 400),
-              child: Container(
-                margin: const EdgeInsets.only(right: 20),
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 14),
-                decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(24)),
-                child: Column(mainAxisSize: MainAxisSize.min, children: [
-                  Icon(
-                      _muted || _volume == 0
-                          ? Icons.volume_off
-                          : _volume < 50
-                              ? Icons.volume_down
-                              : Icons.volume_up,
-                      color: Colors.white,
-                      size: 24),
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    width: 6,
-                    height: 150,
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(3),
-                      child: Stack(children: [
-                        const Positioned.fill(child: ColoredBox(color: Colors.white24)),
-                        Align(
-                          alignment: Alignment.bottomCenter,
-                          child: FractionallySizedBox(
-                            heightFactor: level,
-                            widthFactor: 1,
-                            child: const ColoredBox(color: Colors.white),
-                          ),
-                        ),
-                      ]),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Text(_muted ? 'Muted' : '${_volume.round()}%',
-                      style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600)),
-                ]),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  void _toggleMute() => _mpv.command(['cycle', 'mute']);
 
   /// Subtitle size and height from Settings, during the film only: a menu's
   /// buttons are subtitle pictures too and must stay where the disc put them.
@@ -1047,13 +1364,68 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   void _pickSubtitle(TrackChoice t) {
+    _wantSub = null;
     _subsOff = t.id == 'no';
     // While a menu is up, "off" waits: the menu needs its highlights.
     if (_subsOff && _menu) return;
+    final c = _conversion;
+    if (c != null && !_subsOff) {
+      // Only one is sent along: another one needs a new start.
+      if (t.id != '${c.playingSub}') {
+        _convert(c.rate, sub: int.parse(t.id));
+      } else {
+        _mpv.setProperty('sid', '1');
+      }
+      return;
+    }
     _mpv.setProperty('sid', t.id);
   }
 
-  void _pickAudio(TrackChoice t) => _mpv.setProperty('aid', t.id);
+  void _pickAudio(TrackChoice t) {
+    _wantAudio = null;
+    final c = _conversion;
+    if (c == null) {
+      _mpv.setProperty('aid', t.id);
+    } else if (t.id != '${c.playingAudio}') {
+      _convert(c.rate, audio: int.parse(t.id));
+    }
+  }
+
+  // Camera angles: how many the playing title has, and which one is on.
+  int _angles = 1;
+  int _angle = 1;
+
+  /// Only where there is something to pick: not on a menu.
+  bool get _hasAngles => _angles > 1 && !_menu;
+
+  void _pickAngle(int a) => _mpv.setProperty('disc-angle', '$a');
+
+  // Zoom: a DVD can declare that a title is a widescreen film inside a 4:3
+  // picture, with black bars above and below. On a wide screen it would have
+  // bars all around, so its 16:9 middle is shown.
+  bool _zoomed = false;
+  String _zoomFor = ''; // the crop and picture size last applied
+
+  bool get _wantsZoom => !_menu && (_declared?.letterbox ?? false);
+
+  Future<void> _applyZoom() async {
+    var crop = '';
+    if (_wantsZoom) {
+      final w = int.tryParse(await _mpv.getProperty('video-params/w')) ?? 0;
+      final h = int.tryParse(await _mpv.getProperty('video-params/h')) ?? 0;
+      // No picture yet: its size, once known, brings this back.
+      if (w < 16 || h < 16 || _videoSize.isEmpty || !mounted || !_wantsZoom) return;
+      crop = zoomCrop(w, h);
+    }
+    final key = crop.isEmpty ? '' : '$crop $_videoSize';
+    if (key == _zoomFor) return;
+    _zoomFor = key;
+    _set(() => _zoomed = crop.isNotEmpty);
+    await _mpv.setProperty('video-crop', crop);
+    // Unless told otherwise, the picture is drawn at the uncut one's size.
+    await _sizeOutput();
+    _fitWindow();
+  }
 
   /// What the playing DVD title declares (null on a Blu-ray or a menu: then
   /// mpv's own list is named instead).
@@ -1076,15 +1448,21 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   List<TrackChoice> get _audioTracks =>
-      buildTrackChoices(type: 'audio', mpvTracks: _mpvTracks, declared: _declared?.audio);
+      _conversion?.choices('audio') ?? buildTrackChoices(type: 'audio', mpvTracks: _mpvTracks, declared: _declared?.audio);
   List<TrackChoice> get _subTracks => [
         const TrackChoice('no', 'Off'),
-        ...buildTrackChoices(
+        ...?_conversion?.choices('sub'),
+        if (_conversion == null) ...buildTrackChoices(
             type: 'sub', mpvTracks: _mpvTracks, declared: _declared?.subs, showClosedCaptions: _showClosedCaptions),
       ];
-  bool _audioSelected(TrackChoice t) => t.id == _aid;
-  bool _subSelected(TrackChoice t) => _subsOff || _sid == 'no' ? t.id == 'no' : t.id == _sid;
+  bool _audioSelected(TrackChoice t) => t.id == (_conversion == null ? _aid : '${_conversion!.playingAudio}');
+  bool _subSelected(TrackChoice t) => _subsOff || _sid == 'no'
+      ? t.id == 'no'
+      : t.id == (_conversion == null ? _sid : '${_conversion!.playingSub}');
   String _audioLabel(TrackChoice t) => t.label;
+
+  /// On one line: "English · Dolby Digital 5.1".
+  String _audioLine(TrackChoice t) => t.detail.isEmpty ? t.label : '${t.label} · ${t.detail}';
   String _subLabel(TrackChoice t) => t.label;
 
   /// What's playing: the main programme, an extra, a short clip or a menu
@@ -1092,26 +1470,50 @@ class _PlayerScreenState extends State<PlayerScreen> {
   TitleClass? get _playingClass {
     if (_dur == Duration.zero) return null;
     final secs = _dur.inMilliseconds / 1000;
-    return _structure?.classify(edition: _title, seconds: secs) ?? DiscStructure.byLength(secs);
+    final c = _structure?.classify(edition: _title, seconds: secs) ?? DiscStructure.byLength(secs);
+    // A film short enough to count as an extra, gone to directly.
+    final film = _structure?.mainTitle;
+    if (_wentToFilm && c == TitleClass.extra && film != null && (film.seconds - secs).abs() <= 1.5) return TitleClass.main;
+    return c;
   }
+
+  /// Fast Play or Resume got to its title.
+  bool _wentToFilm = false;
 
   /// Playback controls only for the programme, not menus or what plays
   /// around them.
-  bool get _programme => isProgramme(menuActive: _menu, menuSeen: _menuSeen, playing: _playingClass);
+  bool get _programme => isProgramme(
+      menuActive: _menu, menuSeen: _menuSeen, playing: _playingClass, hasMenu: _structure?.hasMenu ?? true);
 
   // ---- skip button ----------------------------------------------------------
 
   /// What the disc plays before its menu (warnings, trailers, logos): not a
   /// menu, not the main programme, and the menu hasn't been reached yet.
+  /// On a disc without a menu there's nowhere to skip to.
   bool get _skippable {
     final c = _playingClass;
-    return _fatal == null && !_onMenu && !_menuSeen && !_jumpedToMenu && c != null && c != TitleClass.main;
+    return (_structure?.hasMenu ?? true) &&
+        _fatal == null && !_onMenu && !_menuSeen && !_jumpedToMenu && c != null && c != TitleClass.main;
   }
 
-  bool get _skipVisible => _skippable && DateTime.now().isBefore(_skipUntil);
+  /// The button is only there when it would work: not where the disc forbids
+  /// skipping, nor on a disc with nothing to skip before its menu. (Trying to
+  /// skip anyway shows the "not allowed" sign: see [_trySkip].)
+  bool get _skipOffered => _skippable && _menuCallAllowed && _skipSettled && _structure?.skippable != false;
+
+  bool get _skipVisible => _skipOffered && DateTime.now().isBefore(_skipUntil);
+
+  /// The disc's permission can come a moment after the picture it's about:
+  /// it has to hold this long before the button appears.
+  void _settleSkip() {
+    _skipSettled = false;
+    _skipSettle?.cancel();
+    if (!_menuCallAllowed) return;
+    _skipSettle = Timer(const Duration(milliseconds: 700), () => _set(() => _skipSettled = true));
+  }
 
   void _showSkip() {
-    if (!_skipEnabled || !_skippable) return;
+    if (!_skipEnabled || !_skipOffered) return;
     _skipUntil = DateTime.now().add(const Duration(seconds: 10));
     _skipTimer?.cancel();
     _skipTimer = Timer(const Duration(seconds: 10), () => _set(() {}));
@@ -1120,19 +1522,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   /// Called on every build: a new skippable title shows the button.
   void _checkSkip() {
-    if (!_skipEnabled || !_skippable || _skipShownFor == _title) return;
+    if (!_skipEnabled || !_skipOffered || _skipShownFor == _title) return;
     _skipShownFor = _title;
     WidgetsBinding.instance.addPostFrameCallback((_) => _showSkip());
   }
 
   /// The Skip button.
-  Future<void> _skip() async {
-    if (!_menuCallAllowed) {
-      _toast("This disc can't be skipped here.");
-      return;
-    }
-    await _trySkip(quiet: true);
-  }
+  Future<void> _skip() => _trySkip(quiet: true);
 
   /// A skip asked for with a key, remote, gamepad or click during what the
   /// disc plays before its menu, with or without the Skip button: it skips
@@ -1154,12 +1550,40 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
   }
 
+  /// Fast Play (and Resume) of a Blu-ray is the film and nothing else: no way
+  /// to the disc's menus, and at its end the player closes. So is Authentic
+  /// Play once a lower quality was chosen, until the player is left.
+  bool get _filmAlone => _isBluray && (widget.fastPlay || _leftAuthentic);
+  bool _leftAuthentic = false;
+
+  /// The film that Fast Play opened by itself has ended.
+  void _filmEnded() {
+    _maybeOfferNext(); // the next disc of the set: it leaves when declined
+    if (!_nextAsked) _leaveNow();
+  }
+
+  /// Leave, also with a track menu or the like open.
+  void _leaveNow() {
+    if (!mounted || _closing) return;
+    final us = ModalRoute.of(context);
+    Navigator.of(context)
+      ..popUntil((r) => r == us)
+      ..pop();
+  }
+
   /// A disc menu asked for (Top menu, Root menu) where the disc forbids it:
   /// the "not allowed" sign instead of nothing happening.
   void _menuCall(String action) {
+    if (_filmAlone) return _osd(Icons.block);
+    if (_menusFailed) return _toast(_menuCantRun);
     if (!_menu && !_menuCallAllowed) return _osd(Icons.block);
     _nav(action);
   }
+
+  static const _menuCantRun = "This disc's menu can't run on this device.";
+
+  /// The disc has menus, but no Java to run them with.
+  bool _menusFailed = false;
 
   void _osd(IconData icon) {
     _osdTimer?.cancel();
@@ -1195,14 +1619,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   /// The Skip button, for every interface. [focusable]: TV focus ring.
   Widget _skipButton({double scale = 1}) {
-    final allowed = _menuCallAllowed;
     return AnimatedOpacity(
       opacity: _skipVisible ? 1 : 0,
       duration: const Duration(milliseconds: 400),
       child: IgnorePointer(
         ignoring: !_skipVisible,
         child: Material(
-          color: allowed ? Colors.white : Colors.white24,
+          color: Colors.white,
           borderRadius: BorderRadius.circular(8 * scale),
           child: InkWell(
             borderRadius: BorderRadius.circular(8 * scale),
@@ -1212,7 +1635,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
               child: Row(mainAxisSize: MainAxisSize.min, children: [
                 Text('Skip to menu',
                     style: TextStyle(
-                        color: allowed ? Colors.black : Colors.white54,
+                        color: Colors.black,
                         fontSize: 16 * scale,
                         fontWeight: FontWeight.w600)),
                 SizedBox(width: 6 * scale),
@@ -1221,7 +1644,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         width: 18 * scale,
                         height: 18 * scale,
                         child: const CircularProgressIndicator(strokeWidth: 2))
-                    : Icon(Icons.skip_next, size: 22 * scale, color: allowed ? Colors.black : Colors.white54),
+                    : Icon(Icons.skip_next, size: 22 * scale, color: Colors.black),
               ]),
             ),
           ),
@@ -1235,11 +1658,23 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void _showControls() {
     _hide?.cancel();
     if (!_controls) _set(() => _controls = true);
+    if (_onTimeline) return; // until the finger lifts
     _hide = Timer(Duration(seconds: _ui == UiMode.mobile ? 4 : 3), () {
       // Keep the bar while the user is using it.
       if (!_controlsScope.hasFocus && mounted) setState(() => _controls = false);
     });
   }
+
+  /// A finger (or the mouse button) is down on the timeline: the controls
+  /// stay for as long as it is, then their time starts again.
+  void _holdTimeline(bool down) {
+    _onTimeline = down;
+    if (!mounted) return;
+    if (_ui == UiMode.tv) return _tvKeepOpen();
+    _showControls();
+  }
+
+  bool _onTimeline = false;
 
   void _hideControls() {
     _hide?.cancel();
@@ -1248,6 +1683,40 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   // ---- input ----------------------------------------------------------------
+
+  /// How long the film is that the disc's menu opened over.
+  Duration? _popupOver;
+
+  /// A Blu-ray's pop-up menu, or a panel of it, is open over the film (and
+  /// not a menu the disc has gone to).
+  bool get _overFilm => _isBluray && _menu && _popupOver != null && _popupOver == _dur;
+
+  /// The pop-up menu was asked for and is open. A disc can also show just its
+  /// time bar over the film (when playback stops to load, say): that counts as
+  /// a menu too, but Pop-up opens the menu from there.
+  bool _popupOpen = false;
+  final _popupAsked = Stopwatch();
+
+  /// When Back last asked the disc to close it.
+  DateTime? _closeAsked;
+
+  /// Back, with the disc's pop-up menu open over the film: close it. Discs
+  /// have no key of their own for that, only Pop-up, which opens and closes.
+  /// False when there's nothing to close, or the disc didn't: then Back does
+  /// what it otherwise does, and nobody gets stuck.
+  bool _closePopup() {
+    if (!_overFilm) return false;
+    final asked = _closeAsked;
+    // It may still be fading out.
+    if (asked != null) return DateTime.now().difference(asked) < const Duration(seconds: 1);
+    _set(() => _closeAsked = DateTime.now());
+    _nav('popup');
+    return true;
+  }
+
+  /// A gamepad's View / Share button: the pop-up menu during a Blu-ray's
+  /// film, or else the disc's root menu.
+  void _padMenu() => _isBluray && !_filmAlone && (_programme || _overFilm) ? _nav('popup') : _menuCall('menu');
 
   bool _isSelectKey(LogicalKeyboardKey k) =>
       k == LogicalKeyboardKey.enter ||
@@ -1270,8 +1739,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   KeyEventResult _onKey(FocusNode node, KeyEvent e) {
     if (e is KeyUpEvent) return KeyEventResult.ignored;
-    if (_ui == UiMode.tv) return _onKeyTv(e);
     final k = e.logicalKey;
+    if (_isBackKey(k)) {
+      // Held down, it's still one press: not "close the menu" and then more.
+      if (e is KeyRepeatEvent) return KeyEventResult.handled;
+      final ours = _tvPanel != _TvPanel.none || (_controls && _controlsScope.hasFocus);
+      if (!ours && _closePopup()) return KeyEventResult.handled;
+    }
+    if (_ui == UiMode.tv) return _onKeyTv(e);
     if (_ui == UiMode.desktop) {
       final r = _onKeyDesktop(e);
       if (r != KeyEventResult.ignored) return r;
@@ -1290,6 +1765,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       return KeyEventResult.handled;
     }
     // When the bar has focus, arrows move between its buttons.
+    if (inBar && k == LogicalKeyboardKey.gameButtonY) return _did(_hideControls);
     if (inBar) {
       _showControls();
       return KeyEventResult.ignored;
@@ -1332,19 +1808,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// Keys every interface understands, menu or not.
   KeyEventResult _commonKeys(LogicalKeyboardKey k) {
     if (_skippable && _isSkipKey(k)) return _did(_trySkip);
-    // Gamepad: X play/pause, Y top menu, View root menu, bumpers chapters,
-    // triggers ±10 s, Start the controls (the TV layout's side menu takes
-    // Start before this).
+    // Gamepad, as on a PlayStation: Y (triangle) and Start (Options) the
+    // controls, bumpers chapters, triggers ±10 s; X play/pause, View (Share)
+    // the disc's menu. (The TV layout takes Y and Start before this.)
     if (k == LogicalKeyboardKey.gameButtonX && !_menu) return _did(_togglePause);
-    if (k == LogicalKeyboardKey.gameButtonY) return _did(() => _menuCall('title-menu'));
-    if (k == LogicalKeyboardKey.gameButtonSelect) return _did(() => _menuCall('menu'));
+    if (k == LogicalKeyboardKey.gameButtonSelect) return _did(_padMenu);
     if (k == LogicalKeyboardKey.gameButtonLeft1) return _did(() => _chapterStep(-1));
     if (k == LogicalKeyboardKey.gameButtonRight1) return _did(() => _chapterStep(1));
     if (_programme && !_menu) {
       if (k == LogicalKeyboardKey.gameButtonLeft2) return _did(() => _seek(-10));
       if (k == LogicalKeyboardKey.gameButtonRight2) return _did(() => _seek(10));
     }
-    if (k == LogicalKeyboardKey.gameButtonStart && _ui != UiMode.tv) {
+    if ((k == LogicalKeyboardKey.gameButtonStart || k == LogicalKeyboardKey.gameButtonY) && _ui != UiMode.tv) {
       return _did(() {
         _showControls();
         _controlsScope.requestFocus();
@@ -1354,12 +1829,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (k == LogicalKeyboardKey.pageUp || k == LogicalKeyboardKey.mediaTrackPrevious) return _did(() => _chapterStep(-1));
     if (k == LogicalKeyboardKey.keyM || k == LogicalKeyboardKey.contextMenu) return _did(() => _menuCall('menu'));
     if (k == LogicalKeyboardKey.keyT) return _did(() => _menuCall('title-menu'));
-    if (k == LogicalKeyboardKey.keyP) return _did(() => _nav('popup'));
+    if (k == LogicalKeyboardKey.keyP) return _did(() => _filmAlone ? _osd(Icons.block) : _nav('popup'));
     if (k == LogicalKeyboardKey.backspace) return _did(() => _nav('prev'));
     if (k == LogicalKeyboardKey.colorF0Red) return _did(() => _nav('red'));
     if (k == LogicalKeyboardKey.colorF1Green) return _did(() => _nav('green'));
     if (k == LogicalKeyboardKey.colorF2Yellow) return _did(() => _nav('yellow'));
     if (k == LogicalKeyboardKey.colorF3Blue) return _did(() => _nav('blue'));
+    // Android's volume keys are left to Android: it shows its own volume
+    // panel and changes whatever is playing the sound, Bluetooth included.
+    if (Platform.isAndroid) return KeyEventResult.ignored;
     if (k == LogicalKeyboardKey.audioVolumeUp) return _did(() => _setVolume(_volume + 5));
     if (k == LogicalKeyboardKey.audioVolumeDown) return _did(() => _setVolume(_volume - 5));
     if (k == LogicalKeyboardKey.audioVolumeMute) return _did(_toggleMute);
@@ -1373,10 +1851,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   /// Where the picture is inside the widget (letterboxed, like BoxFit.contain).
   Rect _pictureRect(Size box) {
-    var w = box.width, h = box.width / _aspect;
+    var w = box.width, h = box.width / _shownAspect;
     if (h > box.height) {
       h = box.height;
-      w = h * _aspect;
+      w = h * _shownAspect;
     }
     return Rect.fromLTWH((box.width - w) / 2, (box.height - h) / 2, w, h);
   }
@@ -1410,7 +1888,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   /// A tap or click on the picture: a menu button, or show/hide the controls.
   void _tap(Offset p, Size box) {
-    if (_menu) {
+    // Some discs play their warnings and logos as part of a menu, before it
+    // has any buttons: a tap there is about skipping, not about the menu.
+    if (_menu && (_menuButtons || !_skippable)) {
       final at = _onPicture(p, box);
       if (at != null) return _nav('mouse-click', at);
     }
@@ -1420,6 +1900,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
         _trySkip();
         return;
       }
+      if (!_menuCallAllowed) _osd(Icons.block);
       _showSkip();
     }
     _controls ? _hideControls() : _showControls();
@@ -1427,20 +1908,34 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   @override
   void dispose() {
+    _memory.closed();
+    _outputTimer?.cancel();
+    _keepUpTimer?.cancel();
     _saveResume(leaving: true);
     _resumeTimer?.cancel();
     _reportTimer?.cancel();
+    _speedTimer?.cancel();
     widget.api.stopPlaying(widget.disc).catchError((_) {});
+    final c = _conversion;
+    if (c != null) widget.api.endConversion(c.id).catchError((_) {});
     _osdTimer?.cancel();
-    _volumeTimer?.cancel();
+    _lifecycle.dispose();
+    // The next disc's player has its own claim on both.
+    if (!_handingOff) {
+      _releaseAudio();
+      _keepAwake(false);
+      if (Platform.isAndroid) _androidWindow.setMethodCallHandler(null);
+    }
     if (_rememberVolume) PlayerPrefs.setVolume(_volume);
     FocusManager.instance.removeListener(_keepFocus);
     _hide?.cancel();
     _spinnerDelay?.cancel();
+    _restoreEnd?.cancel();
+    _stuckTimer?.cancel();
+    _skipSettle?.cancel();
     _skipTimer?.cancel();
     _tvHide?.cancel();
     _seekFlashTimer?.cancel();
-    _popupWait?.cancel();
     _statsTimer?.cancel();
     if (devEnv['BEAMDISC_STATS'] == '1') SchedulerBinding.instance.removeTimingsCallback(_countFrames);
     // The next disc's player keeps the window as it is.
@@ -1490,12 +1985,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
               _ => _buildMobile(),
             },
             _osdSign(),
-            if (Platform.isAndroid) _volumeIndicator(),
-            if (_fastPending)
-              const ColoredBox(
-                color: Colors.black,
-                child: Center(child: CircularProgressIndicator(color: Colors.white70)),
-              ),
+            if (_fastPending) const ColoredBox(color: Colors.black),
+            // One for all of it, so that it doesn't start over between two
+            // reasons for waiting.
+            _loadingSign(),
           ]),
         ),
       ),
@@ -1505,7 +1998,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// Back: on a phone it leaves the player at once (to the shelf, upright
   /// again); with a remote it first shows the controls (or closes a TV
   /// panel), then leaves.
-  bool get _canPop => switch (_ui) {
+  bool get _canPop => (!_overFilm || _closeAsked != null) && switch (_ui) {
         UiMode.tv => _tvPanel == _TvPanel.none && _controls,
         UiMode.mobile => true,
         _ => _controls,
@@ -1519,6 +2012,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void _leave() => Navigator.of(context).pop();
 
   void _onBlockedPop() {
+    if (_tvPanel == _TvPanel.none && _closePopup()) return;
     if (_ui == UiMode.tv) {
       _tvBack();
     } else {
@@ -1538,6 +2032,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       final box = Size(c.maxWidth, c.maxHeight);
       if (box != _pictureBox) {
         _pictureBox = box;
+        _outputChanged();
         // The player bar came or went: the window fits around it.
         _fitWindow();
       }
@@ -1558,6 +2053,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
             child: Video(
               controller: _video,
               controls: NoVideoControls,
+              wakelock: false, // see _keepAwake
+              pauseUponEnteringBackgroundMode: false, // see _lifecycle
               fill: Colors.black,
               // mpv draws subtitles and menu highlights (see _start).
               subtitleViewConfiguration: const SubtitleViewConfiguration(visible: false),
@@ -1590,7 +2087,25 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
-  Widget _spinner() => const IgnorePointer(child: Center(child: CircularProgressIndicator()));
+  Widget _loadingSign() {
+    // Mobile has its play button in the middle: it moves out of the way.
+    final aside = _ui == UiMode.mobile && _controls && _programme && !_fastPending;
+    return IgnorePointer(
+      child: AnimatedAlign(
+        alignment: aside ? const Alignment(0, -0.45) : Alignment.center,
+        duration: const Duration(milliseconds: 250),
+        curve: Curves.easeOut,
+        child: AnimatedScale(
+          scale: aside ? 0.55 : 1,
+          duration: const Duration(milliseconds: 250),
+          curve: Curves.easeOut,
+          child: _loading || _fastPending
+              ? LoadingDisc(size: _ui == UiMode.tv ? 128 : 96)
+              : SizedBox.square(dimension: _ui == UiMode.tv ? 128 : 96),
+        ),
+      ),
+    );
+  }
 
   Widget _fade({required Widget child, required Alignment align, bool? visible}) {
     final v = visible ?? _controls;
@@ -1612,34 +2127,25 @@ class _PlayerScreenState extends State<PlayerScreen> {
     required void Function(T) onSelected,
     double iconSize = 24,
     Color color = Colors.white,
+    int atLeast = 2,
   }) =>
       PopupMenuButton<T>(
         tooltip: tooltip,
-        enabled: items.length > 1,
+        enabled: items.length >= atLeast,
         iconSize: iconSize,
-        icon: Icon(icon, color: items.length > 1 ? color : color.withValues(alpha: 0.25)),
+        icon: Icon(icon, color: items.length >= atLeast ? color : color.withValues(alpha: 0.25)),
         onSelected: onSelected,
         itemBuilder: (_) => [
           for (final t in items) CheckedPopupMenuItem<T>(value: t, checked: selected(t), child: Text(label(t))),
         ],
       );
 
-  Widget _titlePicker({double iconSize = 24, Color color = Colors.white}) => _picker<_Title>(
-        icon: Icons.movie_filter_outlined,
-        tooltip: 'Titles',
-        items: _titles,
-        label: (t) => t.name,
-        selected: (t) => t.id == _title,
-        onSelected: (t) => _playTitle(t.id),
-        iconSize: iconSize,
-        color: color,
-      );
-
   Widget _audioPicker({double iconSize = 24, Color color = Colors.white}) => _picker<TrackChoice>(
         icon: Icons.audiotrack_outlined,
         tooltip: 'Audio',
         items: _audioTracks,
-        label: _audioLabel,
+        label: _audioLine,
+        atLeast: 1, // one track still says what it is
         selected: _audioSelected,
         onSelected: _pickAudio,
         iconSize: iconSize,
@@ -1657,12 +2163,25 @@ class _PlayerScreenState extends State<PlayerScreen> {
         color: color,
       );
 
+  /// Shown only for a title with several camera angles.
+  Widget _anglePicker({double iconSize = 24}) => _picker<int>(
+        icon: Icons.switch_video_outlined,
+        tooltip: 'Camera angle',
+        items: [for (var a = 1; a <= _angles; a++) a],
+        label: (a) => 'Angle $a',
+        selected: (a) => a == _angle,
+        onSelected: _pickAngle,
+        iconSize: iconSize,
+      );
+
   Widget _timeline({double height = 28, double thickness = 4, double tagScale = 1, FocusNode? focusNode}) =>
       ChapterTimeline(
         position: _pos,
         duration: _dur,
         chapters: _chapterStarts,
+        names: _chapterNames,
         onSeek: _seekTo,
+        onHold: _holdTimeline,
         height: height,
         thickness: thickness,
         tagScale: tagScale,
@@ -1685,7 +2204,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
         ),
       );
 
-  String get _chapterText => _chapters > 0 ? 'Chapter ${_chapter + 1} of $_chapters' : '';
+  /// The playing title's chapter names, on the few discs that have them.
+  List<String> get _chapterNames => _declared?.chapterNames ?? const [];
+
+  String get _chapterText {
+    if (_chapters <= 0) return '';
+    final name = ChapterTimeline.nameOf(_chapterNames, _chapter);
+    return 'Chapter ${_chapter + 1} of $_chapters${name == null ? '' : ' · $name'}';
+  }
 
   String _fmt(Duration d) => ChapterTimeline.formatTime(d);
 }

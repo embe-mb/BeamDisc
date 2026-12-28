@@ -1,0 +1,213 @@
+From 1d3910f8504784b3423c2c6f5d5ed98ecc45b819 Mon Sep 17 00:00:00 2001
+From: BeamDisc <noreply@beamdisc>
+Date: Wed, 23 Dec 2026 02:46:30 -0600
+Subject: [PATCH] sd_lavc, stream_bluray: show HDR disc graphics in their own
+ colours
+
+The subtitles and menus of a 4K HDR disc are in the colours of its video (PQ,
+BT.2020). They were drawn as if they were sRGB, so white came out as a dull
+grey. Convert them, with SDR white at 203 cd/m^2.
+---
+ stream/stream_bluray.c | 45 ++++++++++++++++++++++++++++++++++--------
+ sub/sd_lavc.c          |  8 ++++++++
+ video/csputils.c       | 44 +++++++++++++++++++++++++++++++++++++++++
+ video/csputils.h       |  4 ++++
+ 4 files changed, 93 insertions(+), 8 deletions(-)
+
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index 4edb27a..f22da16 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -382,8 +382,24 @@ static enum pl_color_system bd_overlay_csp(struct bluray_priv_s *priv)
+     }
+ }
+ 
++// Whether menus are in HDR colours: they're in those of the video behind them.
++// A BD-J menu can draw before its video has started: then what the disc says
++// it starts in has to do.
++static bool bd_overlay_hdr(struct bluray_priv_s *priv)
++{
++#if BLURAY_VERSION >= BLURAY_VERSION_CODE(1, 5, 0)
++    const BLURAY_CLIP_INFO *ci = bd_current_clip(priv);
++    if (ci && ci->video_stream_count)
++        return ci->video_streams[0].dynamic_range_type != BLURAY_DYNAMIC_RANGE_SDR;
++    const BLURAY_DISC_INFO *di = bd_get_disc_info(priv->bd);
++    return di && di->initial_dynamic_range_type != BLURAY_DYNAMIC_RANGE_SDR;
++#else
++    return false;
++#endif
++}
++
+ static void bd_palette_to_bgra(const BD_PG_PALETTE_ENTRY *pg, uint32_t out[256],
+-                               enum pl_color_system csp)
++                               enum pl_color_system csp, bool hdr)
+ {
+     struct mp_csp_params params = MP_CSP_PARAMS_DEFAULTS;
+     params.repr.sys = csp;
+@@ -397,6 +413,12 @@ static void bd_palette_to_bgra(const BD_PG_PALETTE_ENTRY *pg, uint32_t out[256],
+         int rgb[3];
+         mp_map_fixp_color(&yuv2rgb, 8, yuv, 8, rgb);
+         int T = pg[i].T;
++        if (hdr) {
++            uint32_t c = mp_pq_graphics_to_srgb(rgb[0] << 16 | rgb[1] << 8 | rgb[2]);
++            rgb[0] = c >> 16 & 0xFF;
++            rgb[1] = c >> 8 & 0xFF;
++            rgb[2] = c & 0xFF;
++        }
+         // Pre-multiply RGB by alpha so the OSD layer can composite directly.
+         int r = rgb[0] * T / 255;
+         int g = rgb[1] * T / 255;
+@@ -410,12 +432,12 @@ static void bd_palette_to_bgra(const BD_PG_PALETTE_ENTRY *pg, uint32_t out[256],
+ 
+ // Composite one RLE-encoded sub-bitmap into the IG plane at (ov->x, ov->y).
+ static void bd_overlay_draw_rle(struct bd_overlay_plane *p, const BD_OVERLAY *ov,
+-                                enum pl_color_system csp)
++                                enum pl_color_system csp, bool hdr)
+ {
+     if (!ov->img || !ov->palette || ov->w <= 0 || ov->h <= 0)
+         return;
+     uint32_t pal[256];
+-    bd_palette_to_bgra(ov->palette, pal, csp);
++    bd_palette_to_bgra(ov->palette, pal, csp, hdr);
+ 
+     const BD_PG_RLE_ELEM *rle = ov->img;
+     for (int y = 0; y < ov->h; y++) {
+@@ -497,7 +519,7 @@ static void bd_yuv_overlay_cb(void *handle, const struct bd_overlay_s *ov)
+         break;
+     case BD_OVERLAY_DRAW:
+         if (p->work)
+-            bd_overlay_draw_rle(p, ov, bd_overlay_csp(priv));
++            bd_overlay_draw_rle(p, ov, bd_overlay_csp(priv), bd_overlay_hdr(priv));
+         break;
+     case BD_OVERLAY_FLUSH:
+         bd_overlay_flush(priv, p);
+@@ -525,7 +547,7 @@ static inline uint32_t bd_argb_premul(uint32_t src)
+ }
+ 
+ static void bd_overlay_draw_argb(struct bd_overlay_plane *p,
+-                                 const BD_ARGB_OVERLAY *ov)
++                                 const BD_ARGB_OVERLAY *ov, bool hdr)
+ {
+     if (!ov->argb || ov->w <= 0 || ov->h <= 0)
+         return;
+@@ -541,8 +563,15 @@ static void bd_overlay_draw_argb(struct bd_overlay_plane *p,
+     for (int y = 0; y < h; y++) {
+         const uint32_t *src = ov->argb + (size_t)(sy + y) * ov->stride + sx;
+         uint32_t *dst = p->work + (size_t)(dy + y) * p->w + dx;
+-        for (int x = 0; x < w; x++)
+-            dst[x] = bd_argb_premul(src[x]);
++        // Neighbours are mostly the same colour: convert it once.
++        uint32_t last = 0, conv = 0;
++        for (int x = 0; x < w; x++) {
++            if (src[x] != last) {
++                last = src[x];
++                conv = bd_argb_premul(hdr && last >> 24 ? mp_pq_graphics_to_srgb(last) : last);
++            }
++            dst[x] = conv;
++        }
+     }
+ }
+ 
+@@ -574,7 +603,7 @@ static void bd_argb_overlay_cb(void *handle, const BD_ARGB_OVERLAY *ov)
+         break;
+     case BD_ARGB_OVERLAY_DRAW:
+         if (p->work)
+-            bd_overlay_draw_argb(p, ov);
++            bd_overlay_draw_argb(p, ov, bd_overlay_hdr(priv));
+         break;
+     case BD_ARGB_OVERLAY_FLUSH:
+         bd_overlay_flush(priv, p);
+diff --git a/sub/sd_lavc.c b/sub/sd_lavc.c
+index b5d4fda..49126d1 100644
+--- a/sub/sd_lavc.c
++++ b/sub/sd_lavc.c
+@@ -384,6 +384,14 @@ static void read_sub_bitmaps(struct sd *sd, struct sub *sub)
+         mp_assert(r->nb_colors <= 256);
+         uint32_t pal[256] = {0};
+         memcpy(pal, data[1], r->nb_colors * 4);
++        // A Blu-ray's subtitles are in the colour space of its video. Shown
++        // as they are, the white of an HDR disc's is a dull grey.
++        if (priv->avctx->codec_id == AV_CODEC_ID_HDMV_PGS_SUBTITLE &&
++            priv->video_params.color.transfer == PL_COLOR_TRC_PQ)
++        {
++            for (int n = 0; n < r->nb_colors; n++)
++                pal[n] = mp_pq_graphics_to_srgb(pal[n]);
++        }
+         if (opts->sub_image_color.a && !priv->menu_active)
+             recolor_pal(sd, r, pal);
+         convert_pal(pal, 256, opts->sub_gray);
+diff --git a/video/csputils.c b/video/csputils.c
+index 695f23f..0532ada 100644
+--- a/video/csputils.c
++++ b/video/csputils.c
+@@ -28,6 +28,7 @@
+ 
+ #include "mp_image.h"
+ #include "csputils.h"
++#include "osdep/threads.h"
+ #include "common/msg.h"
+ #include "options/m_config.h"
+ #include "options/m_option.h"
+@@ -597,3 +598,46 @@ int mp_parse_raw_primaries(struct mp_log *log, const char *str,
+ 
+     return ret;
+ }
++
++#define SRGB_STEPS 4096
++static float pq_linear[256];              // 1.0: SDR white
++static uint8_t srgb_encoded[SRGB_STEPS + 1];
++
++static void init_pq_graphics(void)
++{
++    for (int i = 0; i < 256; i++) {
++        // SMPTE ST 2084, as cd/m^2, with SDR white at 203 (ITU-R BT.2408).
++        double e = pow(i / 255.0, 32.0 / 2523);
++        double n = MPMAX(e - 3424.0 / 4096, 0) /
++                   (2413.0 / 128 - 2392.0 / 128 * e);
++        pq_linear[i] = 10000 * pow(n, 16384.0 / 2610) / 203;
++    }
++    for (int i = 0; i <= SRGB_STEPS; i++) {
++        double l = (double)i / SRGB_STEPS;
++        double v = l <= 0.0031308 ? 12.92 * l : 1.055 * pow(l, 1 / 2.4) - 0.055;
++        srgb_encoded[i] = lrint(v * 255);
++    }
++}
++
++uint32_t mp_pq_graphics_to_srgb(uint32_t argb)
++{
++    static mp_once once = MP_STATIC_ONCE_INITIALIZER;
++    mp_exec_once(&once, init_pq_graphics);
++
++    float r = pq_linear[(argb >> 16) & 0xFF];
++    float g = pq_linear[(argb >> 8) & 0xFF];
++    float b = pq_linear[argb & 0xFF];
++    // BT.2020 to BT.709 primaries. What doesn't fit is clipped: these are flat
++    // colours, there's no detail to keep.
++    float out[3] = {
++         1.6605f * r - 0.5876f * g - 0.0728f * b,
++        -0.1246f * r + 1.1329f * g - 0.0083f * b,
++        -0.0182f * r - 0.1006f * g + 1.1187f * b,
++    };
++    uint32_t res = argb & 0xFF000000;
++    for (int n = 0; n < 3; n++) {
++        int i = MPCLAMP(out[n], 0, 1) * SRGB_STEPS + 0.5f;
++        res |= (uint32_t)srgb_encoded[i] << (16 - n * 8);
++    }
++    return res;
++}
+diff --git a/video/csputils.h b/video/csputils.h
+index b010bac..6f4cded 100644
+--- a/video/csputils.h
++++ b/video/csputils.h
+@@ -141,4 +141,8 @@ enum pl_color_primaries mp_get_best_prim_container(const struct pl_raw_primaries
+ int mp_parse_raw_primaries(struct mp_log *log, const char *str,
+                            struct pl_raw_primaries *out);
+ 
++// Convert a colour of an HDR disc's subtitles or menus (non-premultiplied ARGB,
++// 8 bits each, PQ and BT.2020) to sRGB. The alpha is kept.
++uint32_t mp_pq_graphics_to_srgb(uint32_t argb);
++
+ #endif /* MPLAYER_CSPUTILS_H */
+-- 
+2.54.0.windows.1
+

@@ -1,7 +1,7 @@
 name: beamdisc
 description: "BeamDisc: play your DVD and Blu-ray discs, menus and all, from a BeamDisc server."
 publish_to: 'none'
-version: 0.1.7+8
+version: 0.1.8+10
 
 environment:
   sdk: ^3.6.0
@@ -14,6 +14,8 @@ dependencies:
   media_kit_libs_video: ^1.0.7
   shared_preferences: ^2.3.0
   ffi: ^2.1.0
+  wakelock_plus: ^1.1.6
+  file_selector: ^1.0.3
 dependency_overrides:
   # media_kit 1.2.6 with its property calls made asynchronous
   # (patches/media_kit-0001-asynchronous-property-calls.patch).
@@ -36,3 +38,6 @@ flutter:
   uses-material-design: true
   assets:
     - assets/brand/logo_512.png
+    - assets/brand/logo_marks.png
+    - assets/brand/logo_sheen.png
+    - assets/shaders/

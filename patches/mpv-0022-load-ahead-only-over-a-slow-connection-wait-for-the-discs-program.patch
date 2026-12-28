@@ -1,0 +1,405 @@
+From 94012f0ea89fa22c7cabadcde381885285538b18 Mon Sep 17 00:00:00 2001
+From: BeamDisc <noreply@beamdisc>
+Date: Thu, 24 Dec 2026 22:46:26 -0600
+Subject: [PATCH] stream/disc_io, player/discnav: load ahead only over a slow
+ connection, wait for the disc's program
+
+Loading ahead starts once playback stopped for want of data and the reads
+really were slow. What the disc's program reads from its own threads doesn't
+count as playback.
+
+A stop to load no longer sets the disc's rate, which waited for the read in
+progress and held up the player.
+
+When a clip ends and the disc's Java program hasn't started the next one yet,
+don't end the file for up to a minute.
+---
+ player/core.h          |   1 +
+ player/discnav.c       |  26 +++++++++-
+ player/playloop.c      |   7 ++-
+ stream/disc_io.c       | 108 ++++++++++++++++++++++++++++++++++-------
+ stream/disc_io.h       |  12 ++++-
+ stream/stream.h        |   2 +
+ stream/stream_bluray.c |   6 +++
+ stream/stream_dvdnav.c |   3 ++
+ 8 files changed, 145 insertions(+), 20 deletions(-)
+
+diff --git a/player/core.h b/player/core.h
+index e281325..3bad532 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -463,6 +463,7 @@ typedef struct MPContext {
+     // The disc just jumped (a menu button, a title change): audio and video
+     // running out now is the jump, not the end of the disc.
+     bool disc_nav_jumping;
++    bool disc_nav_waiting; // for the disc's program, see disc_nav_update()
+     struct encode_lavc_context *encode_lavc_ctx;
+ 
+     struct mp_option_callback *option_callbacks;
+diff --git a/player/discnav.c b/player/discnav.c
+index 1f475ad..a7f45b0 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -86,6 +86,8 @@ struct disc_nav_state {
+     uint32_t jump_disc_id;
+     double jump_until;
+ 
++    double ended_at; // when the clip ended that nothing followed yet, or 0
++
+     // A timed still: the jump it follows, seconds left, and when that was
+     // last counted (0: not counting).
+     bool still_counting;
+@@ -131,6 +133,7 @@ void disc_nav_reset(struct MPContext *mpctx)
+     mp_image_unrefp(&st->bd_image);
+     *st = (struct disc_nav_state){0};
+     mpctx->disc_nav_jumping = false;
++    mpctx->disc_nav_waiting = false;
+ }
+ 
+ void disc_nav_destroy(struct MPContext *mpctx)
+@@ -618,6 +621,24 @@ void disc_nav_update(struct MPContext *mpctx)
+     if (jumping)
+         mp_set_timeout(mpctx, st->jump_until - now);
+ 
++    // A disc's Java program can take long to start the next clip, above all
++    // over a slow connection. Ending the file (or, with keep-open, pausing)
++    // would have the film start paused. A disc that is really over keeps
++    // showing its last frame, and ends this much later.
++    bool ended = mpctx->video_status == STATUS_EOF &&
++                 mpctx->audio_status == STATUS_EOF;
++    if (!ended) {
++        st->ended_at = 0;
++    } else if (!st->ended_at) {
++        st->ended_at = now;
++    }
++    bool waiting = have && nav.program_running &&
++                   (!st->ended_at || now - st->ended_at < 60);
++    if (waiting != mpctx->disc_nav_waiting && s)
++        MP_VERBOSE(s, "wait for the disc's program %d->%d\n",
++                   mpctx->disc_nav_waiting, waiting);
++    mpctx->disc_nav_waiting = waiting;
++
+     // BD-J applets schedule against the presentation clock. Left alone
+     // libbluray derives it from the read position, which runs ahead by the
+     // whole readahead, set the real playback time.
+@@ -626,7 +647,10 @@ void disc_nav_update(struct MPContext *mpctx)
+         stream_control(s, STREAM_CTRL_SET_PLAYBACK_TIME, &t);
+     }
+ 
+-    double rate = mpctx->paused ? 0.0 : mpctx->opts->playback_speed;
++    // Not for a stop to load: setting the rate waits for the read in progress,
++    // which is what's slow then, and would hold up the whole player. The
++    // disc's clock follows the playback time by itself.
++    double rate = mpctx->opts->pause ? 0.0 : mpctx->opts->playback_speed;
+     if (have && rate != st->pushed_rate) {
+         if (stream_control(s, STREAM_CTRL_SET_PLAYBACK_RATE, &rate) >= 1)
+             st->pushed_rate = rate;
+diff --git a/player/playloop.c b/player/playloop.c
+index 6da670e..349dd6e 100644
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -786,8 +786,11 @@ static void handle_update_cache(struct MPContext *mpctx)
+         mpctx->paused_for_cache = need_wait;
+         update_internal_pause_state(mpctx);
+         force_update = true;
+-        if (mpctx->paused_for_cache)
++        if (mpctx->paused_for_cache) {
+             mpctx->cache_stop_time = now;
++            if (disc)
++                stream_control(disc, STREAM_CTRL_WANT_READ_AHEAD, NULL);
++        }
+     }
+ 
+     if (!mpctx->paused_for_cache)
+@@ -1310,6 +1313,8 @@ static void handle_eof(struct MPContext *mpctx)
+      * file there (or, with keep-open, pausing) would leave the disc stuck at
+      * the jump. */
+     prevent_eof |= mpctx->disc_nav_jumping;
++    /* And while the disc's program loads what it plays next. */
++    prevent_eof |= mpctx->disc_nav_waiting;
+     /* It's possible for the user to simultaneously switch both audio
+      * and video streams to "disabled" at runtime. Handle this by waiting
+      * rather than immediately stopping playback due to EOF.
+diff --git a/stream/disc_io.c b/stream/disc_io.c
+index 3fbb22c..ca0bd72 100644
+--- a/stream/disc_io.c
++++ b/stream/disc_io.c
+@@ -151,6 +151,9 @@ static struct memory *last_memory; // guarded by memory_lock
+ 
+ struct ahead {
+     bool enabled;       // the thread runs
++    bool on;            // the connection is too slow to do without
++    // Seconds playback's reads recently took, and the time between them.
++    double busy, idle, last_read;
+     mp_thread thread;
+     mp_cond wakeup;     // anything below changed
+     uint8_t *buf;       // AHEAD_SIZE bytes; position p is at p % AHEAD_SIZE
+@@ -169,8 +172,18 @@ struct ahead {
+     // Set without a lock: the disc went somewhere else. Nothing is loaded
+     // until the new position is known.
+     atomic_bool moved;
++    atomic_bool wanted; // playback stopped for want of data
+ };
+ 
++// Reading on without a jump.
++struct run {
++    uint64_t end;       // where the last fetched piece ended
++    uint64_t len;       // bytes fetched up to there
++};
++
++// The reader whose playback this thread is reading for.
++static _Thread_local struct disc_io *playback_io;
++
+ struct disc_io {
+     struct mp_log *log;
+     struct ahead ahead;
+@@ -182,11 +195,12 @@ struct disc_io {
+     int num_conns;
+     uint64_t use_count;
+     uint64_t pos;       // read position of the DVD callbacks
+-    uint64_t run_end;   // where the last fetched piece ended
+-    uint64_t run;       // bytes fetched up to there without a jump
++    struct run runs[2]; // [1]: playback, [0]: the disc's program
+     uint8_t *buf;       // MAX_AHEAD * PIECE bytes
+     struct memory *memory;
+ 
++    atomic_bool marked; // playback's reads are marked (disc_io_begin_playback)
++
+     // How to open more connections like the first (I5).
+     struct mpv_global *global;
+     struct mp_cancel *cancel;
+@@ -557,6 +571,24 @@ void disc_io_moved(struct disc_io *io)
+         atomic_store(&io->ahead.moved, true);
+ }
+ 
++void disc_io_want_ahead(struct disc_io *io)
++{
++    if (io && io->ahead.enabled)
++        atomic_store(&io->ahead.wanted, true);
++}
++
++void disc_io_begin_playback(struct disc_io *io)
++{
++    playback_io = io;
++    if (io)
++        atomic_store(&io->marked, true);
++}
++
++void disc_io_end_playback(struct disc_io *io)
++{
++    playback_io = NULL;
++}
++
+ bool disc_io_get_ahead(struct disc_io *io, int64_t *bytes, bool *full)
+ {
+     if (!io || !io->ahead.enabled)
+@@ -575,6 +607,17 @@ static void ahead_start(struct disc_io *io, uint64_t pos)
+     if (!a->enabled)
+         return;
+     double now = mp_time_sec();
++    if (!a->on) {
++        // Playback also stops for other reasons, such as slow decoding. A
++        // connection that keeps up is best read just in time. (Data comes in
++        // bursts, so one that is just too slow is still idle most of the time.)
++        if (!atomic_exchange(&a->wanted, false) || a->busy * 4 < a->idle)
++            return;
++        MP_VERBOSE(io, "slow connection (reading %.0f%% of the time), "
++                   "loading ahead\n", 100 * a->busy / (a->busy + a->idle));
++        a->on = true;
++        atomic_store(&a->moved, true); // take over right here
++    }
+     bool coming = a->active && !a->ended && pos <= a->start &&
+                   a->start - pos <= AHEAD_LEAD;
+     bool moved = atomic_exchange(&a->moved, false);
+@@ -618,6 +661,9 @@ static bool ahead_read(struct disc_io *io, uint8_t *buf, size_t len, uint64_t po
+         mp_cond_broadcast(&a->wakeup);
+     unsigned generation = a->generation;
+     while (pos + len > a->end) {
++        // Set while waiting here, it would keep the thread from loading.
++        if (atomic_exchange(&a->moved, false))
++            mp_cond_broadcast(&a->wakeup);
+         if (a->ended || mp_cancel_test(io->cancel))
+             return false;
+         // Woken by the thread; the timeout is for the cancel check.
+@@ -752,6 +798,27 @@ static int64_t fetch_locked(struct disc_io *io, void *buf, uint64_t len,
+     return done;
+ }
+ 
++// Like fetch_locked(), and keep track of how long playback waits for reads.
++static int64_t fetch_timed(struct disc_io *io, bool playback, void *buf,
++                           uint64_t len, uint64_t pos)
++{
++    struct ahead *a = &io->ahead;
++    double start = mp_time_sec();
++    int64_t res = fetch_locked(io, buf, len, pos);
++    if (playback) {
++        double end = mp_time_sec();
++        a->busy += end - start;
++        if (a->last_read)
++            a->idle += MPCLAMP(start - a->last_read, 0, 1);
++        a->last_read = end;
++        if (a->busy + a->idle > 1) {
++            a->busy /= 2;
++            a->idle /= 2;
++        }
++    }
++    return res;
++}
++
+ // Read len bytes at pos into buf. The caller must hold io->lock. Returns the
+ // number of bytes read (fewer than len only at the end of the image), or -1.
+ static int64_t pread_locked(struct disc_io *io, void *buf, uint64_t len,
+@@ -765,6 +832,10 @@ static int64_t pread_locked(struct disc_io *io, void *buf, uint64_t len,
+     if (!buf)
+         return -1;
+ 
++    // The files a disc's program reads meanwhile are not what comes next.
++    bool playback = !atomic_load(&io->marked) || playback_io == io;
++    struct run *run = &io->runs[playback];
++
+     uint64_t done = 0;
+     while (done < len) {
+         uint64_t at = pos + done;
+@@ -774,33 +845,36 @@ static int64_t pread_locked(struct disc_io *io, void *buf, uint64_t len,
+         size_t part = MPMIN(len - done, PIECE - offset);
+         uint8_t *dst = (uint8_t *)buf + done;
+ 
+-        if (ahead_read(io, dst, part, at)) {
+-            io->run = MAX_RUN;
+-            io->run_end = at + part;
++        if (playback && ahead_read(io, dst, part, at)) {
++            run->len = MAX_RUN;
++            run->end = at + part;
+         } else if (!memory_read(io->memory, index, dst, offset, part)) {
+             // Reading on from the last piece goes straight through once it's
+             // clear that it's playback; the rest is fetched as whole pieces.
+-            bool jump = at != io->run_end && start != io->run_end;
++            bool jump = at != run->end && start != run->end;
+             if (jump)
+-                io->run = 0;
+-            if (!jump && io->run >= MAX_RUN) {
+-                atomic_store(&io->ahead.ready, -1);
+-                ahead_start(io, at);
+-                if (fetch_locked(io, dst, part, at) < 0)
++                run->len = 0;
++            if (!jump && run->len >= MAX_RUN) {
++                if (playback) {
++                    atomic_store(&io->ahead.ready, -1);
++                    ahead_start(io, at);
++                }
++                if (fetch_timed(io, playback, dst, part, at) < 0)
+                     return -1;
+-                io->run_end = at + part;
++                run->end = at + part;
+             } else {
+                 int num = jump ? memory_ahead(io->memory, index) : 1;
+                 size_t got = MPMIN((uint64_t)num * PIECE, io->size - start); // I7
+-                if (fetch_locked(io, io->buf, got, start) < 0)
++                if (fetch_timed(io, playback, io->buf, got, start) < 0)
+                     return -1;
+                 for (size_t n = 0; n * PIECE < got; n++)
+                     memory_add(io->memory, index + n, io->buf + n * PIECE);
+                 memcpy(dst, io->buf + offset, part);
+-                io->run += got;
+-                io->run_end = start + got;
+-                if (atomic_load(&io->ahead.moved) && io->run >= AHEAD_RUN)
+-                    ahead_start(io, io->run_end);
++                run->len += got;
++                run->end = start + got;
++                if (playback && atomic_load(&io->ahead.moved) &&
++                    run->len >= AHEAD_RUN)
++                    ahead_start(io, run->end);
+             }
+         }
+         done += part;
+diff --git a/stream/disc_io.h b/stream/disc_io.h
+index a800153..e3004fa 100644
+--- a/stream/disc_io.h
++++ b/stream/disc_io.h
+@@ -53,9 +53,19 @@ void disc_io_close(struct disc_io *io);
+ // Load what comes next in the image in the background while something long is
+ // being read in one go (a film). For disc menus: the player can't read ahead
+ // there, since that would run the disc's program ahead of the picture. Call
+-// it once, right after opening.
++// it once, right after opening. Loading only starts once the player asks for
++// it (disc_io_want_ahead) and the connection really is what held it up.
+ void disc_io_read_ahead(struct disc_io *io);
+ 
++// Playback had to stop for want of data. Never waits.
++void disc_io_want_ahead(struct disc_io *io);
++
++// For a disc whose program reads files of its own from other threads: call
++// these around the calls that read what is played, on the thread that does.
++// Everything read elsewhere is then left out of the read-ahead.
++void disc_io_begin_playback(struct disc_io *io);
++void disc_io_end_playback(struct disc_io *io);
++
+ // The disc is about to go on somewhere else, or just did (a skip, a menu
+ // button). Stop loading what followed the old position, and load from the new
+ // one as soon as it's known, unless it's already loaded. Never waits.
+diff --git a/stream/stream.h b/stream/stream.h
+index 1403970..ebfd3ec 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -102,6 +102,7 @@ enum stream_ctrl {
+     STREAM_CTRL_NAV_CMD,             // struct stream_nav_cmd*
+     STREAM_CTRL_GET_NAV_STATE,       // struct stream_nav_state*
+     STREAM_CTRL_GET_READ_AHEAD,      // struct stream_read_ahead*
++    STREAM_CTRL_WANT_READ_AHEAD,     // playback stopped for want of data
+     STREAM_CTRL_GET_NAV_OVERLAY,     // struct stream_nav_overlay_req*
+     STREAM_CTRL_GET_STILL,           // struct stream_still_req*
+     STREAM_CTRL_SET_STILL_PAGE,      // int*, force the shown still page
+@@ -220,6 +221,7 @@ struct stream_nav_state {
+     // restrictions, e.g. while a warning screen plays).
+     bool menu_call_blocked;
+     bool menus_failed;       // the disc has menus, but they can't run here
++    bool program_running;    // a program on the disc decides what plays next
+     // The menu has buttons to press. A DVD can play video from a menu
+     // section (warnings, logos) with none: that is not a menu to the user.
+     bool menu_has_buttons;
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index c7dce06..3b05a91 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -727,7 +727,9 @@ static int bluray_stream_fill_buffer(stream_t *s, void *buf, int len)
+         // Once a jump was detected, stop consuming data (it belongs to the
+         // new position and the slave demuxer must be reopened first); a
+         // zero-length read only polls the remaining events.
++        disc_io_begin_playback(b->io);
+         int n = bd_read_ext(b->bd, buf, hopped ? 0 : len, &ev);
++        disc_io_end_playback(b->io);
+         if (n < 0) {
+             // A failed read can still have queued the event that explains it,
+             // and that event does not come back with the failure, so ask.
+@@ -1030,6 +1032,9 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+     struct bluray_priv_s *b = s->priv;
+ 
+     switch (cmd) {
++    case STREAM_CTRL_WANT_READ_AHEAD:
++        disc_io_want_ahead(b->io);
++        return STREAM_OK;
+     case STREAM_CTRL_GET_READ_AHEAD: {
+         struct stream_read_ahead *ra = arg;
+         return disc_io_get_ahead(b->io, &ra->bytes, &ra->full)
+@@ -1407,6 +1412,7 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+             st->menu_active = b->ig.visible || b->pg.visible;
+             st->menu_has_buttons = st->menu_active;
+             st->still_active = b->still_active;
++            st->program_running = b->bdj_title && !b->bdj_failed;
+             st->src_w = MPMAX(b->ig.disp_w, b->pg.disp_w);
+             st->src_h = MPMAX(b->ig.disp_h, b->pg.disp_h);
+             st->change_id = b->nav_change_id;
+diff --git a/stream/stream_dvdnav.c b/stream/stream_dvdnav.c
+index fe92263..3e6de81 100644
+--- a/stream/stream_dvdnav.c
++++ b/stream/stream_dvdnav.c
+@@ -1167,6 +1167,9 @@ static int control(stream_t *stream, int cmd, void *arg)
+     int tit, part;
+ 
+     switch (cmd) {
++    case STREAM_CTRL_WANT_READ_AHEAD:
++        disc_io_want_ahead(priv->io);
++        return STREAM_OK;
+     case STREAM_CTRL_GET_READ_AHEAD: {
+         struct stream_read_ahead *ra = arg;
+         return disc_io_get_ahead(priv->io, &ra->bytes, &ra->full)

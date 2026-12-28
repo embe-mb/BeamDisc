@@ -1,0 +1,108 @@
+From a019150a16214b5e7ba10d39f33c0f956824111d Mon Sep 17 00:00:00 2001
+From: BeamDisc <noreply@beamdisc>
+Date: Thu, 24 Dec 2026 06:03:44 +0000
+Subject: [PATCH] stream/disc_io: read ahead when look-ups go on
+
+Blu-ray libraries read many small files in turn, a file's entry and its
+contents from two places: every switch was a new request for one piece.
+Fetch as many pieces as are known right before a jump, up to 16.
+---
+ stream/disc_io.c | 45 +++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 37 insertions(+), 8 deletions(-)
+
+diff --git a/stream/disc_io.c b/stream/disc_io.c
+index 4811281..e1db63e 100644
+--- a/stream/disc_io.c
++++ b/stream/disc_io.c
+@@ -80,6 +80,9 @@
+ // are remembered (see struct memory).
+ #define PIECE (32 * 1024)
+ #define MAX_PIECES 256
++// Most pieces fetched at once when a jump goes on where an earlier one ended
++// (see memory_ahead).
++#define MAX_AHEAD 16
+ // After reading on for this long without a jump, it's the film being played:
+ // not worth remembering, and it would push out what is.
+ #define MAX_RUN (1 << 20)
+@@ -138,7 +141,7 @@ struct disc_io {
+     uint64_t pos;       // read position of the DVD callbacks
+     uint64_t run_end;   // where the last fetched piece ended
+     uint64_t run;       // bytes fetched up to there without a jump
+-    uint8_t *buf;       // PIECE bytes
++    uint8_t *buf;       // MAX_AHEAD * PIECE bytes
+     struct memory *memory;
+ 
+     // How to open more connections like the first (I5).
+@@ -285,6 +288,30 @@ static bool memory_read(struct memory *m, uint64_t index, void *buf,
+     return found;
+ }
+ 
++// How many pieces to fetch at once for a jump to a piece that isn't known: as
++// many as are known right before it, so it doubles each time. Disc libraries
++// read many small files in turn, and a file's entry and its contents are in
++// different places: every switch between the two took a new request for a
++// single piece. A jump to somewhere new still fetches one piece.
++static int memory_ahead(struct memory *m, uint64_t index)
++{
++    bool before[MAX_AHEAD] = {0}; // [n]: piece index - 1 - n is known
++    int limit = MAX_AHEAD;        // up to the next known piece
++    mp_mutex_lock(&memory_lock);
++    for (int n = 0; n < m->num; n++) {
++        uint64_t other = m->pieces[n].index;
++        if (other < index && index - other <= MAX_AHEAD)
++            before[index - other - 1] = true;
++        if (other > index && other - index < limit)
++            limit = other - index;
++    }
++    mp_mutex_unlock(&memory_lock);
++    int num = 0;
++    while (num < limit && before[num])
++        num++;
++    return MPMAX(num, 1);
++}
++
+ // Remember a piece (PIECE bytes at data), in place of the one that went
+ // unused the longest if there's no room.
+ static void memory_add(struct memory *m, uint64_t index, const uint8_t *data)
+@@ -342,7 +369,7 @@ struct disc_io *disc_io_open(struct stream *owner, const char *url, bool quiet)
+     io->memory = memory_get(url, io->flags, 0);
+     if (io->memory) {
+         io->size = io->memory->size;
+-        io->buf = talloc_zero_size(io, PIECE);
++        io->buf = talloc_zero_size(io, MAX_AHEAD * PIECE);
+         mp_mutex_init(&io->lock);
+         return io;
+     }
+@@ -363,7 +390,7 @@ struct disc_io *disc_io_open(struct stream *owner, const char *url, bool quiet)
+     io->size = size;
+     io->conns[0] = (struct conn){ .s = s };
+     io->num_conns = 1;
+-    io->buf = talloc_zero_size(io, PIECE);
++    io->buf = talloc_zero_size(io, MAX_AHEAD * PIECE);
+     io->memory = memory_get(url, io->flags, io->size);
+     mp_mutex_init(&io->lock);
+     return io;
+@@ -510,13 +537,15 @@ static int64_t pread_locked(struct disc_io *io, void *buf, uint64_t len,
+                     return -1;
+                 io->run_end = at + part;
+             } else {
+-                size_t piece = MPMIN(PIECE, io->size - start); // I7
+-                if (fetch_locked(io, io->buf, piece, start) < 0)
++                int num = jump ? memory_ahead(io->memory, index) : 1;
++                size_t got = MPMIN((uint64_t)num * PIECE, io->size - start); // I7
++                if (fetch_locked(io, io->buf, got, start) < 0)
+                     return -1;
+-                memory_add(io->memory, index, io->buf);
++                for (size_t n = 0; n * PIECE < got; n++)
++                    memory_add(io->memory, index + n, io->buf + n * PIECE);
+                 memcpy(dst, io->buf + offset, part);
+-                io->run += piece;
+-                io->run_end = start + piece;
++                io->run += got;
++                io->run_end = start + got;
+             }
+         }
+         done += part;
+-- 
+2.54.0.windows.1
+

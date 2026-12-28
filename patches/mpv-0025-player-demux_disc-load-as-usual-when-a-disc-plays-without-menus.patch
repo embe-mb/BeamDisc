@@ -1,0 +1,76 @@
+From 32c81c293ea19d9ae77505b2b82588e5d3889568 Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 18:21:28 -0600
+Subject: [PATCH] player, demux_disc: load as usual when a disc plays without
+ its menus
+
+The check for really missing data was meant for discs with their menus on,
+where the demuxer never reads ahead. It also applied to a film opened by
+itself, which then stuttered about once a second on a slow connection
+instead of stopping until enough was loaded.
+
+demux_disc also never counted what its inner demuxer read, so cache-speed
+was always 0 for discs.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ demux/demux.c      | 1 +
+ demux/demux.h      | 1 +
+ demux/demux_disc.c | 2 ++
+ player/playloop.c  | 3 ++-
+ 4 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/demux/demux.c b/demux/demux.c
+index e586056..0ca4279 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -4937,6 +4937,7 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
+         ots->reader = ts->reader;
+         ots->end = ts->end;
+     }
++    r->nav_active = in->nav_active;
+     r->read_time = in->read_start ? mp_time_sec() - in->read_start : 0;
+     r->idle = (!in->reading && !r->underrun) || r->eof;
+     r->underrun &= !r->idle && in->threading;
+diff --git a/demux/demux.h b/demux/demux.h
+index 2a77811..9bf94a6 100644
+--- a/demux/demux.h
++++ b/demux/demux.h
+@@ -50,6 +50,7 @@ struct demux_reader_state {
+     int64_t total_bytes;
+     int64_t fw_bytes;
+     int64_t file_cache_bytes;
++    bool nav_active; // disc menus are on: it doesn't read ahead
+     double read_time; // how long the read in progress has taken, or 0
+     double seeking; // current low level seek target, or NOPTS
+     int low_level_seeks; // number of started low level seeks
+diff --git a/demux/demux_disc.c b/demux/demux_disc.c
+index d8ae732..bb420cc 100644
+--- a/demux/demux_disc.c
++++ b/demux/demux_disc.c
+@@ -969,6 +969,8 @@ static bool d_read_packet(struct demuxer *demuxer, struct demux_packet **out_pkt
+ 
+     bool new_streams = false;
+     struct demux_packet *pkt = demux_read_any_packet(p->slave, &new_streams);
++    // For cache-speed.
++    demux_report_unbuffered_read_bytes(demuxer, demux_get_bytes_read_hack(p->slave));
+     pull_segments(demuxer);
+     if (!pkt && new_streams) {
+         // Map and enable the new slave streams before more data goes by,
+diff --git a/player/playloop.c b/player/playloop.c
+index 5a9f54f..96878fe 100644
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -769,7 +769,8 @@ static void handle_update_cache(struct MPContext *mpctx)
+     // With disc menus, the demuxer never reads ahead, so it looks recovered as
+     // soon as it has one packet. Wait for what the disc reader has loaded.
+     struct stream_read_ahead ahead;
+-    struct stream *disc = disc_nav_get_stream(mpctx);
++    // (A disc that only plays its film is read ahead like any file.)
++    struct stream *disc = s.nav_active ? disc_nav_get_stream(mpctx) : NULL;
+     bool entering = is_low && !mpctx->paused_for_cache && mpctx->restart_complete;
+     bool has_ahead = disc && !s.eof &&
+         stream_control(disc, STREAM_CTRL_GET_READ_AHEAD, &ahead) == STREAM_OK;
+-- 
+2.54.0.windows.1
+

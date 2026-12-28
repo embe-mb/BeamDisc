@@ -182,7 +182,7 @@ class AutoMatcher {
   /// Discs nobody has matched or edited, and not tried in the last week.
   static bool wanted(Disc d, {bool retry = false}) {
     if (d.meta.known || d.meta.edited) return false;
-    if (d.kind != DiscKind.dvdVideo && d.kind != DiscKind.bluray) return false;
+    if (d.kind != DiscKind.dvdVideo && !d.kind.isBluray) return false;
     if (retry) return true;
     final tried = d.meta.tried;
     final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;

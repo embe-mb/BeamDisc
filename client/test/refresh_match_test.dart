@@ -37,6 +37,8 @@ void main() {
   test('disc frame rates', () {
     expect(discFps(bluray: false, height: 480), closeTo(59.94, 0.01));
     expect(discFps(bluray: false, height: 576), 50);
+    expect(discFps(bluray: false, height: 288), 50);
+    expect(discFps(bluray: false, height: 240), closeTo(59.94, 0.01));
     expect(discFps(bluray: true, height: 1080, containerFps: 29.97), closeTo(59.94, 0.01));
     expect(discFps(bluray: true, height: 1080, containerFps: 23.976023), closeTo(film, 1e-9));
     expect(discFps(bluray: true, height: 1080, containerFps: 0), 0);

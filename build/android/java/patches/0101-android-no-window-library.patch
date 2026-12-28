@@ -1,0 +1,25 @@
+BeamDisc: there is no window library on Android. isHeadless() stays as it is:
+libbluray gives disc programs its own toolkit.
+
+--- a/src/java.desktop/unix/native/libawt/awt/awt_LoadLibrary.c
++++ b/src/java.desktop/unix/native/libawt/awt/awt_LoadLibrary.c
+@@ -131,7 +131,9 @@
+ #ifdef MACOSX
+         tk = LWAWT_PATH;
+ #else
++#ifndef __ANDROID__
+         tk = XAWT_PATH;
++#endif
+ #endif
+ 
+ #ifndef MACOSX
+@@ -139,6 +141,9 @@
+         tk = HEADLESS_PATH;
+     }
+ #endif
++#ifdef __ANDROID__
++    tk = HEADLESS_PATH;
++#endif
+ 
+ #ifndef STATIC_BUILD
+     /* Calculate library name to load */

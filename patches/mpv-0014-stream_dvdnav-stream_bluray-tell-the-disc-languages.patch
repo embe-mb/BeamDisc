@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH] stream_dvdnav, stream_bluray: tell the disc languages without
+ picking tracks
+
+Discs ask the player for its menu, audio and subtitle languages and start
+the matching version. mpv answers with --alang and --slang, but those also
+make the player pick tracks by itself: subtitles in the wanted language came
+on over speech in that same language, where the disc had them off.
+
+Add --dvd-audio-lang, --dvd-sub-lang and --dvd-menu-lang (two letters), and
+--bluray-audio-lang, --bluray-sub-lang and --bluray-menu-lang (three
+letters), which only answer the disc.
+---
+ options/options.h      |  1 +
+ stream/stream_bluray.c | 14 ++++++++++++++
+ stream/stream_dvdnav.c |  9 ++++++++-
+ 3 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/options/options.h b/options/options.h
+index b87a620..4b5cddb 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -168,6 +168,7 @@ struct mp_bluray_opts {
+     int min_title_length;
+     int region;
+     int uo_restriction;
++    char *audio_lang, *sub_lang, *menu_lang;
+ };
+ 
+ struct dvda_opts {
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index c23da66..4edb27a 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -90,6 +90,9 @@ const struct m_sub_options stream_bluray_conf = {
+         {"region", OPT_CHOICE(region, {"auto", 0}, {"a", 1}, {"b", 2}, {"c", 4})},
+         {"uo-restriction", OPT_CHOICE(uo_restriction, {"auto", -1},
+             {"disabled", 0}, {"relaxed", 5}, {"safe", 10}, {"compliant", 20})},
++        {"audio-lang", OPT_STRING(audio_lang)},
++        {"sub-lang", OPT_STRING(sub_lang)},
++        {"menu-lang", OPT_STRING(menu_lang)},
+         {0},
+     },
+     .size = sizeof(struct mp_bluray_opts),
+@@ -1634,6 +1637,17 @@ static int bluray_stream_open_internal(stream_t *s)
+         MP_VERBOSE(s, "subtitle language set to '%s'\n", pg_pick.code);
+     talloc_free(mpopts);
+ 
++    // What the disc is told when it asks, without picking tracks by it.
++    const struct { char *lang; int setting; } told[] = {
++        {b->opts->audio_lang, BLURAY_PLAYER_SETTING_AUDIO_LANG},
++        {b->opts->sub_lang,   BLURAY_PLAYER_SETTING_PG_LANG},
++        {b->opts->menu_lang,  BLURAY_PLAYER_SETTING_MENU_LANG},
++    };
++    for (int i = 0; i < MP_ARRAY_SIZE(told); i++) {
++        if (told[i].lang && told[i].lang[0])
++            bd_set_player_setting_str(bd, told[i].setting, told[i].lang);
++    }
++
+     // these should be set before any callback
+     b->current_angle = -1;
+     b->current_title = -1;
+diff --git a/stream/stream_dvdnav.c b/stream/stream_dvdnav.c
+index 3fef9af..a219c48 100644
+--- a/stream/stream_dvdnav.c
++++ b/stream/stream_dvdnav.c
+@@ -125,6 +125,7 @@ struct dvd_opts {
+     int region;
+     char *device;
+     char **button_titles;
++    char *langs[3];                     // audio, subtitle, menu
+ };
+ 
+ #define OPT_BASE_STRUCT struct dvd_opts
+@@ -136,6 +137,9 @@ const struct m_sub_options dvd_conf = {
+         {"angle", OPT_INT(angle), M_RANGE(1, 99)},
+         {"region", OPT_CHOICE(region, {"auto", 0}), M_RANGE(1, 8)},
+         {"button-titles", OPT_STRINGLIST(button_titles)},
++        {"audio-lang", OPT_STRING(langs[0])},
++        {"sub-lang", OPT_STRING(langs[1])},
++        {"menu-lang", OPT_STRING(langs[2])},
+         {0}
+     },
+     .size = sizeof(struct dvd_opts),
+@@ -1572,7 +1576,10 @@ static void set_dvd_languages(stream_t *stream)
+     };
+ 
+     for (int i = 0; i < MP_ARRAY_SIZE(regs); i++) {
+-        char **langs = opts->stream_lang[regs[i].type];
++        // --dvd-audio-lang and the like only answer the disc when it asks.
++        // --alang and --slang also make the player pick tracks by itself.
++        char *own[] = {priv->opts->langs[i], NULL};
++        char **langs = own[0] && own[0][0] ? own : opts->stream_lang[regs[i].type];
+         for (int n = 0; langs && langs[n]; n++) {
+             // dvdnav_*_language_select() take the first two bytes as they are,
+             // so a longer code would be truncated into a bogus one.
+-- 
+2.54.0.windows.1
+

@@ -23,10 +23,18 @@ class TitleGroup {
   /// A TV show (from a TV library, or matched to a series).
   bool get tv => lead.set?.tv == true || meta.isTv;
 
-  /// Blu-ray if any disc is; otherwise the first disc's format.
-  DiscKind get kind => discs.any((d) => d.kind == DiscKind.bluray) ? DiscKind.bluray : lead.kind;
+  /// The best format among its Blu-rays, if any; otherwise the first disc's.
+  DiscKind get kind =>
+      [DiscKind.uhd, DiscKind.bluray].where((k) => discs.any((d) => d.kind == k)).firstOrNull ?? lead.kind;
 
   bool get encrypted => discs.any((d) => d.encrypted);
+
+  /// The formats it comes in (a film can be here on DVD and on Blu-ray),
+  /// each with whether any of those discs is still encrypted.
+  List<(DiscKind, bool)> get formats => [
+        for (final k in DiscKind.values)
+          if (discs.any((d) => d.kind == k)) (k, discs.any((d) => d.kind == k && d.encrypted)),
+      ];
 
   /// Every disc watched.
   bool get watched => discs.every((d) => d.meta.watched);

@@ -9,6 +9,7 @@ import '../metadata/tmdb.dart';
 import '../android_video.dart';
 import '../settings.dart';
 import '../widgets/controls_guide.dart';
+import '../picture_quality.dart';
 import '../window.dart';
 import 'accounts.dart';
 import 'libraries.dart';
@@ -34,16 +35,24 @@ class _Draft {
   UiMode ui = UiMode.auto;
   bool fullScreen = false;
   int uiSize = 0;
+  bool titles = false;
   NavDevice nav = NavDevice.keyboardMouse;
   bool skipButton = true;
   bool rememberVolume = true;
   Deinterlace deinterlace = Deinterlace.auto;
+  PictureQuality quality = PictureQuality.high;
+
+  /// See [QualityPrefs.neuralLimit]: shown, not edited.
+  double? neuralLimit;
   bool matchRefresh = false;
   bool smoothMotion = true;
   SubColor subColor = SubColor.disc;
   double subScale = 1.0;
   int subRaise = 0;
   bool closedCaptions = false;
+  DiscLanguage menuLang = DiscLanguage.english;
+  DiscLanguage audioLang = DiscLanguage.english;
+  DiscLanguage subLang = DiscLanguage.english;
   bool autoMatch = true;
   String tmdbKey = '';
 
@@ -51,16 +60,22 @@ class _Draft {
     ..ui = await InterfacePrefs.mode()
     ..fullScreen = await WindowPrefs.fullScreen()
     ..uiSize = await InterfacePrefs.size()
+    ..titles = await InterfacePrefs.titlesUnderPosters()
     ..nav = await NavigationPrefs.device()
     ..skipButton = await PlayerPrefs.skipButton()
     ..rememberVolume = await PlayerPrefs.rememberVolume()
     ..deinterlace = await VideoPrefs.deinterlace()
+    ..quality = await QualityPrefs.dvd()
+    ..neuralLimit = await QualityPrefs.neuralLimit()
     ..matchRefresh = await VideoPrefs.matchRefresh()
     ..smoothMotion = await VideoPrefs.smoothMotion()
     ..subColor = await SubtitlePrefs.color()
     ..subScale = await SubtitlePrefs.scale()
     ..subRaise = await SubtitlePrefs.raise()
     ..closedCaptions = await PlaybackPrefs.closedCaptions()
+    ..menuLang = await LanguagePrefs.menus()
+    ..audioLang = await LanguagePrefs.audio()
+    ..subLang = await LanguagePrefs.subtitles()
     ..autoMatch = await MetadataPrefs.autoMatch()
     ..tmdbKey = await MetadataPrefs.tmdbKey();
 
@@ -68,16 +83,21 @@ class _Draft {
     await InterfacePrefs.setMode(ui);
     await WindowPrefs.setFullScreen(fullScreen);
     await InterfacePrefs.setSize(uiSize);
+    await InterfacePrefs.setTitlesUnderPosters(titles);
     await NavigationPrefs.setDevice(nav);
     await PlayerPrefs.setSkipButton(skipButton);
     await PlayerPrefs.setRememberVolume(rememberVolume);
     await VideoPrefs.setDeinterlace(deinterlace);
+    await QualityPrefs.setDvd(quality);
     await VideoPrefs.setMatchRefresh(matchRefresh);
     await VideoPrefs.setSmoothMotion(smoothMotion);
     await SubtitlePrefs.setColor(subColor);
     await SubtitlePrefs.setScale(subScale);
     await SubtitlePrefs.setRaise(subRaise);
     await PlaybackPrefs.setClosedCaptions(closedCaptions);
+    await LanguagePrefs.setMenus(menuLang);
+    await LanguagePrefs.setAudio(audioLang);
+    await LanguagePrefs.setSubtitles(subLang);
     await MetadataPrefs.setAutoMatch(autoMatch);
     await MetadataPrefs.setTmdbKey(tmdbKey);
   }
@@ -86,16 +106,22 @@ class _Draft {
     ..ui = ui
     ..fullScreen = fullScreen
     ..uiSize = uiSize
+    ..titles = titles
     ..nav = nav
     ..skipButton = skipButton
     ..rememberVolume = rememberVolume
     ..deinterlace = deinterlace
+    ..quality = quality
+    ..neuralLimit = neuralLimit
     ..matchRefresh = matchRefresh
     ..smoothMotion = smoothMotion
     ..subColor = subColor
     ..subScale = subScale
     ..subRaise = subRaise
     ..closedCaptions = closedCaptions
+    ..menuLang = menuLang
+    ..audioLang = audioLang
+    ..subLang = subLang
     ..autoMatch = autoMatch
     ..tmdbKey = tmdbKey;
 
@@ -103,16 +129,21 @@ class _Draft {
       ui == o.ui &&
       fullScreen == o.fullScreen &&
       uiSize == o.uiSize &&
+      titles == o.titles &&
       nav == o.nav &&
       skipButton == o.skipButton &&
       rememberVolume == o.rememberVolume &&
       deinterlace == o.deinterlace &&
+      quality == o.quality &&
       matchRefresh == o.matchRefresh &&
       smoothMotion == o.smoothMotion &&
       subColor == o.subColor &&
       subScale == o.subScale &&
       subRaise == o.subRaise &&
       closedCaptions == o.closedCaptions &&
+      menuLang == o.menuLang &&
+      audioLang == o.audioLang &&
+      subLang == o.subLang &&
       autoMatch == o.autoMatch &&
       tmdbKey.trim() == o.tmdbKey.trim();
 }
@@ -371,6 +402,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
         ],
+        const _Label('Shelf'),
+        SwitchListTile(
+          value: d.titles,
+          onChanged: (v) => _edit((d) => d.titles = v),
+          title: const Text('Show titles under the posters'),
+          subtitle: const Text('With DVD and Blu-ray tags beside the year, in place of the banner across the top. '
+              'An orange tag with a lock means the disc is still encrypted.'),
+        ),
       ]),
       _Section(icon: Icons.sports_esports_outlined, title: 'Navigation', children: [
         RadioGroup<NavDevice>(
@@ -401,14 +440,66 @@ class _SettingsScreenState extends State<SettingsScreen> {
           subtitle: const Text('During warnings, trailers and logos before the menu. When off, skip the way '
               'you would on a disc player: Right or Next on a remote or keyboard, or a click.'),
         ),
-        SwitchListTile(
-          value: d.rememberVolume,
-          onChanged: (v) => _edit((d) => d.rememberVolume = v),
-          title: const Text('Remember the volume'),
-          subtitle: const Text('Start each film at the volume the last one ended at'),
+        // Android keeps the volume itself, for each speaker and headset.
+        if (!Platform.isAndroid)
+          SwitchListTile(
+            value: d.rememberVolume,
+            onChanged: (v) => _edit((d) => d.rememberVolume = v),
+            title: const Text('Remember the volume'),
+            subtitle: const Text('Start each film at the volume the last one ended at'),
+          ),
+        const _Label('Disc languages'),
+        const Padding(
+          padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: Text('What a disc is told when it asks for your language. Discs that have it start '
+              'with it. The rest play as usual.'),
         ),
+        for (final (label, value, change) in [
+          ('Menus', d.menuLang, (DiscLanguage v) => _edit((d) => d.menuLang = v)),
+          ('Audio', d.audioLang, (DiscLanguage v) => _edit((d) => d.audioLang = v)),
+          ('Subtitles', d.subLang, (DiscLanguage v) => _edit((d) => d.subLang = v)),
+        ])
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+            child: DropdownButtonFormField<DiscLanguage>(
+              initialValue: value,
+              isExpanded: true,
+              decoration: InputDecoration(labelText: label, border: const OutlineInputBorder()),
+              items: [for (final l in DiscLanguage.values) DropdownMenuItem(value: l, child: Text(l.label))],
+              onChanged: (v) => v == null ? null : change(v),
+            ),
+          ),
       ]),
       _Section(icon: Icons.monitor_outlined, title: 'Picture', children: [
+        const _Label('DVD picture quality'),
+        RadioGroup<PictureQuality>(
+          groupValue: d.quality,
+          onChanged: (v) => v == null ? null : _edit((d) => d.quality = v),
+          child: Column(children: [
+            const RadioListTile(value: PictureQuality.standard, title: Text('Standard'),
+                subtitle: Text('Plain scaling. Uses the least power')),
+            const RadioListTile(value: PictureQuality.high, title: Text('High'),
+                subtitle: Text('Sharper scaling, and smoother skies and shadows')),
+            RadioListTile(value: PictureQuality.best, title: const Text('Best'),
+                subtitle: Text('Also redraws edges with a small neural network. '
+                    '${Platform.isAndroid ? 'Needs a fast phone or TV box, and uses more battery' : 'Needs a graphics card, or a recent laptop'}. '
+                    'Drops back to High where it would stutter')),
+          ]),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: Text('The larger the picture, the more it helps. If playback stutters, choose a lower one.', style: small),
+        ),
+        if (d.quality == PictureQuality.best && d.neuralLimit != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Text(
+                d.neuralLimit! > 40
+                    ? 'On this device Best is used for films. Interlaced DVDs (TV shows, concerts) play at High, '
+                        "because its graphics chip can't keep up with them."
+                    : "This device's graphics chip can't keep up with Best, so DVDs play at High.",
+                style: small),
+          ),
         const _Label('Deinterlacing'),
         RadioGroup<Deinterlace>(
           groupValue: d.deinterlace,

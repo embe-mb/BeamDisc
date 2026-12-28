@@ -1,0 +1,138 @@
+From 5ede8ebad699fb2f58d9e0ce8cc1c3c5f937eebd Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 15:37:53 -0600
+Subject: [PATCH] player/discnav: play a clip to its end before the disc's jump
+
+The resync seek dropped everything read but not shown yet. Wait until both
+ends run dry, unless the viewer asked for the jump.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ player/command.c |  3 +++
+ player/core.h    |  1 +
+ player/discnav.c | 54 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 58 insertions(+)
+
+diff --git a/player/command.c b/player/command.c
+index 73bc08c..8b15a23 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -1306,6 +1306,7 @@ static int mp_property_edition(void *ctx, struct m_property *prop,
+             if (new_ed < 0 || new_ed >= demuxer->num_editions)
+                 return M_PROPERTY_ERROR;
+             unsigned new_title = new_ed;
++            disc_nav_user_acted(mpctx);
+             if (stream_control(demuxer->stream, STREAM_CTRL_SET_CURRENT_TITLE,
+                                &new_title) < 1)
+                 return M_PROPERTY_ERROR;
+@@ -7693,6 +7694,8 @@ static void cmd_discnav(void *p)
+         }
+     }
+ 
++    if (action != STREAM_NAV_MOUSE_MOVE)
++        disc_nav_user_acted(mpctx);
+     bool ok = stream_control(s, STREAM_CTRL_NAV_CMD, &nc) >= 1;
+     if (action == STREAM_NAV_MOUSE_MOVE || action == STREAM_NAV_MOUSE_CLICK)
+         disc_nav_set_pointer(mpctx, ok ? nc.on_button : 0);
+diff --git a/player/core.h b/player/core.h
+index 36dc22d..7c52b46 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -698,6 +698,7 @@ struct stream_nav_state;
+ void disc_nav_update(struct MPContext *mpctx);
+ void disc_nav_reset(struct MPContext *mpctx);
+ void disc_nav_destroy(struct MPContext *mpctx);
++void disc_nav_user_acted(struct MPContext *mpctx);
+ struct stream *disc_nav_get_stream(struct MPContext *mpctx);
+ void disc_nav_set_pointer(struct MPContext *mpctx, int on_button);
+ int disc_nav_get_pointer(struct MPContext *mpctx);
+diff --git a/player/discnav.c b/player/discnav.c
+index a7f45b0..61f8389 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -23,6 +23,7 @@
+ #include "common/common.h"
+ #include "common/msg.h"
+ #include "osdep/timer.h"
++#include "audio/out/ao.h"
+ #include "input/input.h"
+ #include "player/command.h"
+ 
+@@ -54,6 +55,10 @@ struct disc_nav_state {
+     bool overlay_change_seen;
+ 
+     uint32_t resync_queued_id; // discontinuity the resync seek was queued for
++    uint32_t resync_wait_id;   // discontinuity playback is finishing for
++    double resync_wait_until;  // when to stop waiting for that
++    double resync_silent_at;   // since when only silent sound holds it up, or 0
++    double user_acted_at;      // last button press or menu call, or 0
+ 
+     // DVD-only: dvd_subtitle track we force-selected for the menu, and the
+     // selection it displaced (restored on menu close).
+@@ -347,7 +352,49 @@ static void check_async_discontinuity(struct MPContext *mpctx, struct stream *s,
+ 
+     if (!nav->drain_pending || nav->discontinuity_id == st->resync_queued_id)
+         return;
++
++    // The disc is read ahead of playback, so what was read before the jump is
++    // still to be shown: the seek would drop it, and cut the end of the clip.
++    // Reading stops at the jump, so both ends run dry when it's all played.
++    // Not when the viewer asked for the jump, and not for ever, in case one
++    // of them never reports its end.
++    double now = mp_time_sec();
++    if (!st->user_acted_at || now - st->user_acted_at > 5) {
++        bool video = !mpctx->vo_chain || mpctx->video_status == STATUS_EOF;
++        // A picture without sound counts as an image, which would stay up for
++        // --image-display-duration. The disc itself times its stills.
++        if (!video && mpctx->video_status == STATUS_DRAINING &&
++            mpctx->vo_chain->is_sparse && !mpctx->ao_chain)
++            video = true;
++        bool audio = !mpctx->ao_chain || mpctx->audio_status == STATUS_EOF;
++        if (st->resync_wait_id != nav->discontinuity_id || mpctx->paused) {
++            st->resync_wait_id = nav->discontinuity_id;
++            st->resync_wait_until = now + 3;
++            st->resync_silent_at = 0;
++        }
++        // Sound that was just restarted, or got no data since the last jump,
++        // has nothing to play and never reports an end. The short wait is for
++        // sound that is about to start.
++        if (video && !audio && (mpctx->audio_status < STATUS_PLAYING ||
++                                !mpctx->ao || !ao_is_playing(mpctx->ao)))
++        {
++            if (!st->resync_silent_at)
++                st->resync_silent_at = now;
++            audio = now - st->resync_silent_at >= 0.15;
++        } else {
++            st->resync_silent_at = 0;
++        }
++        if ((!video || !audio) && now < st->resync_wait_until) {
++            mp_set_timeout(mpctx, 0.02);
++            return;
++        }
++        if (!video || !audio)
++            MP_VERBOSE(s, "not waiting for the end any longer (video %s, audio %s)\n",
++                       mp_status_str(mpctx->video_status),
++                       mp_status_str(mpctx->audio_status));
++    }
+     st->resync_queued_id = nav->discontinuity_id;
++    st->user_acted_at = 0; // counts for one jump
+ 
+     // The disc jumped on its own, resync through the regular seek path.
+     // demux_disc releases the held boundary instead of repositioning the VM.
+@@ -543,6 +590,13 @@ static void ensure_menu_sub_selection(struct MPContext *mpctx,
+     }
+ }
+ 
++// The viewer pressed a button or called the menu: a jump that follows takes
++// effect at once.
++void disc_nav_user_acted(struct MPContext *mpctx)
++{
++    get_state(mpctx)->user_acted_at = mp_time_sec();
++}
++
+ // Let a timed still go once it was on screen for its time. The disc reader
+ // gets there ahead of playback, so the time counts from when the frame is
+ // shown, and stops while paused.
+-- 
+2.54.0.windows.1
+

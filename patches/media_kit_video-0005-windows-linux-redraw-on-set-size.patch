@@ -1,0 +1,37 @@
+From: BeamDisc <noreply@beamdisc>
+Subject: [PATCH] windows, linux: draw again when the picture's size is set
+
+setSize() took effect with the next video frame. A still picture (a disc's
+menu) has none, so a menu shown after a zoomed film kept the film's shape.
+Ask for one more frame.
+
+---
+diff --git a/linux/video_output.cc b/linux/video_output.cc
+index b65a647..3c6dd95 100644
+--- a/linux/video_output.cc
++++ b/linux/video_output.cc
+@@ -398,6 +398,9 @@ void video_output_set_size(VideoOutput* self, gint64 width, gint64 height) {
+     self->width = CLAMP(width, 0, SW_RENDERING_MAX_WIDTH);
+     self->height = CLAMP(height, 0, SW_RENDERING_MAX_HEIGHT);
+   }
++  // BeamDisc: a still picture (a disc's menu) has no next frame to pick the
++  // new size up, so ask for one.
++  video_output_request_frame(self);
+ }
+ 
+ mpv_render_context* video_output_get_render_context(VideoOutput* self) {
+diff --git a/windows/video_output.cc b/windows/video_output.cc
+index 784a93f..c28ff47 100644
+--- a/windows/video_output.cc
++++ b/windows/video_output.cc
+@@ -275,6 +275,10 @@ void VideoOutput::SetSize(std::optional<int64_t> width,
+     } else {
+       height_ = std::nullopt;
+     }
++    // BeamDisc: a still picture (a disc's menu) has no next frame to pick
++    // the new size up, so draw it again.
++    thread_pool_ref_->Post(std::bind(&VideoOutput::CheckAndResize, this));
++    thread_pool_ref_->Post(std::bind(&VideoOutput::Render, this));
+   });
+ }
+ 

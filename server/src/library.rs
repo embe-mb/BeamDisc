@@ -30,7 +30,10 @@ use crate::vdisc::DiscKind;
 
 const MAX_DEPTH: usize = 32;
 const MAX_DIRS: usize = 2_000_000;
-const INDEX_MAGIC: &str = "DSIDX 3";
+const INDEX_MAGIC: &str = "DSIDX 4";
+/// Before Blu-rays were checked for encryption and images without an ISO 9660
+/// file system were recognised: those are looked at again.
+const INDEX_MAGIC_V3: &str = "DSIDX 3";
 // Version 2 didn't know flat DVD folders, so its directory listings may miss
 // discs: they're dropped (each directory is read once more), and its .iso
 // records are kept.
@@ -121,7 +124,8 @@ pub struct Disc {
     pub kind: Option<DiscKind>,
     /// Image size for .iso files; folders are sized when first opened.
     pub size: Option<u64>,
-    /// A DVD-Video whose audio and video are still CSS-encrypted (see css.rs).
+    /// Its audio and video are still encrypted: a DVD-Video's by CSS (see
+    /// css.rs), a Blu-ray's by AACS (see aacs.rs).
     /// False until checked.
     pub encrypted: bool,
     /// Unix seconds when the disc first appeared in the library.
@@ -337,7 +341,8 @@ impl Index {
         let mut lines = BufReader::new(f).lines();
         let magic = lines.next()?.ok()?;
         let old = magic == INDEX_MAGIC_V2;
-        if magic != INDEX_MAGIC && !old {
+        let recheck = old || magic == INDEX_MAGIC_V3;
+        if magic != INDEX_MAGIC && !recheck {
             return None;
         }
         let mut idx = Index::default();
@@ -356,11 +361,13 @@ impl Index {
                     });
                 }
                 ["I", root, rel, size, mtime, probed, kind, css] => {
+                    let kind = kind_from_code(kind)?;
+                    let again = recheck && matches!(kind, None | Some(DiscKind::Bluray));
                     idx.isos.insert((unesc(root)?, unesc(rel)?), IsoRecord {
                         size: size.parse().ok()?,
                         mtime: mtime.parse().ok()?,
-                        probed: *probed == "1",
-                        kind: kind_from_code(kind)?,
+                        probed: *probed == "1" && !again,
+                        kind,
                         css: Css::from_code(css)?,
                     });
                 }
@@ -580,7 +587,7 @@ pub fn scan(roots: &[LibraryRoot], prev: &Index, full: bool, threads: usize)
             (Source::Iso, Some(iso)) => !iso.probed,
             // Disc folders are recognised while scanning; only the encryption
             // check is left for later.
-            (Source::Folder, _) => f.kind == Some(DiscKind::DvdVideo) && f.css == Css::Unchecked,
+            (Source::Folder, _) => matches!(f.kind, Some(DiscKind::DvdVideo | DiscKind::Bluray)) && f.css == Css::Unchecked,
             _ => false,
         };
         if probe {
@@ -761,6 +768,8 @@ pub struct Library {
     index_path: PathBuf,
     /// Cached disc structures (structure.rs), one small file per disc.
     structure_dir: PathBuf,
+    /// The 4K Ultra HD discs, by id: known once their structure is read.
+    uhd: Mutex<HashSet<String>>,
     threads: usize,
     state: Mutex<State>,
     catalog: std::sync::RwLock<Arc<Catalog>>,
@@ -814,6 +823,7 @@ impl Library {
             libraries_path,
             index_path,
             structure_dir: data_dir.join("structure"),
+            uhd: Mutex::new(HashSet::new()),
             threads,
             state: Mutex::new(State { index, ..Default::default() }),
             catalog: std::sync::RwLock::new(Arc::new(Catalog::default())),
@@ -1024,7 +1034,8 @@ impl Library {
                 self.problem(
                     format!("css:{}", d.id),
                     d.encrypted,
-                    &format!("\"{}\" is copy-protected (CSS) and can't be played until it's ripped without the protection", d.title),
+                    &format!("\"{}\" is copy-protected ({}) and can't be played until it's ripped without the protection", d.title,
+                        if d.kind == Some(DiscKind::Bluray) { "AACS" } else { "CSS" }),
                     Some(&d.id),
                 );
             }
@@ -1039,6 +1050,24 @@ impl Library {
     /// disc hasn't changed since, else read now and cached. None if the
     /// disc can't be read or isn't a DVD-Video or Blu-ray.
     pub fn structure(&self, cat: &Catalog, d: &Disc) -> Option<String> {
+        let json = self.read_structure(cat, d)?;
+        let uhd = json.contains("\"uhd\":true");
+        let mut known = self.uhd.lock().unwrap();
+        let changed = if uhd { known.insert(d.id.clone()) } else { known.remove(&d.id) };
+        drop(known);
+        if changed {
+            // The shelf shows it: have the clients ask again.
+            self.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Some(json)
+    }
+
+    /// Whether the disc is a 4K Ultra HD Blu-ray (false until it's been read).
+    pub fn is_uhd(&self, id: &str) -> bool {
+        self.uhd.lock().unwrap().contains(id)
+    }
+
+    fn read_structure(&self, cat: &Catalog, d: &Disc) -> Option<String> {
         if !matches!(d.kind, Some(DiscKind::DvdVideo) | Some(DiscKind::Bluray)) {
             return None;
         }
@@ -1079,7 +1108,9 @@ impl Library {
                     self.problem(
                         format!("structure:{}", d.id),
                         !readable,
-                        &format!("Can't read the menus and titles of \"{}\" ({})", d.title, d.rel_path),
+                        &format!("Can't read the menus and titles of \"{}\" ({}). Its index file ({}) is missing or damaged, so the backup is probably incomplete",
+                            d.title, d.rel_path,
+                            if d.kind == Some(DiscKind::Bluray) { "BDMV/index.bdmv" } else { "VIDEO_TS.IFO" }),
                         Some(&d.id),
                     );
                     self.structures_left.fetch_sub(1, Ordering::SeqCst);
@@ -1129,7 +1160,10 @@ impl Library {
                         },
                         Source::Folder => crate::isoprobe::Probe {
                             kind: None, // already known from the scan
-                            encrypted: crate::css::check_folder(&path).ok().flatten(),
+                            encrypted: crate::css::check_folder(&path).ok().flatten().or_else(|| {
+                                // Not a DVD: a Blu-ray folder.
+                                crate::aacs::check(crate::discfs::open(&path, false).ok()?.as_ref())
+                            }),
                         },
                     };
                     results.lock().unwrap().push((t, probe));

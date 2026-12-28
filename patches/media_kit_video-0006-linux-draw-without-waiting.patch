@@ -1,0 +1,34 @@
+diff --git a/linux/texture_gl.cc b/linux/texture_gl.cc
+index b433e7d..5ddf48f 100644
+--- a/linux/texture_gl.cc
++++ b/linux/texture_gl.cc
+@@ -297,9 +297,14 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
+     // Render mpv frame to mpv's texture
+     mpv_opengl_fbo fbo{(gint32)self->fbo, required_width, required_height, 0};
+     int flip_y = 0;
++    // BeamDisc: by default this call waits until the frame is due. It runs on
++    // Flutter's raster thread, so the whole app waited with it, at 35 to 45
++    // frames a second on a 60 Hz screen.
++    int block_for_target_time = 0;
+     mpv_render_param params[] = {
+         {MPV_RENDER_PARAM_OPENGL_FBO, &fbo},
+         {MPV_RENDER_PARAM_FLIP_Y, &flip_y},
++        {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block_for_target_time},
+         {MPV_RENDER_PARAM_INVALID, NULL},
+     };
+     mpv_render_context_render(render_context, params);
+diff --git a/linux/video_output.cc b/linux/video_output.cc
+index 3c6dd95..abe45bb 100644
+--- a/linux/video_output.cc
++++ b/linux/video_output.cc
+@@ -153,6 +153,10 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
+   mpv_set_option_string(self->handle, "video-sync", "audio");
+   // Causes frame drops with `pulse` audio output. (SlotSun/dart_simple_live#42)
+   // mpv_set_option_string(self->handle, "video-timing-offset", "0");
++  // BeamDisc: frames are drawn as soon as mpv hands them over (texture_gl.cc),
++  // which is this long before they are due: about what Flutter then takes to
++  // get one on the screen. mpv's own 0.05 would show them early.
++  mpv_set_option_string(self->handle, "video-timing-offset", "0.025");
+   gboolean hardware_acceleration_supported = FALSE;
+   // Why an output is drawn in S/W, said in the log
+   const gchar* software_reason = "hardware acceleration is off";

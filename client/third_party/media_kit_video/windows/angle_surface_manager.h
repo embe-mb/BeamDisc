@@ -19,6 +19,7 @@
 
 #include <d3d.h>
 #include <d3d11.h>
+#include <dxgi1_3.h>
 #include <wrl.h>
 
 #include "utils.h"
@@ -56,6 +57,9 @@ class ANGLESurfaceManager {
  private:
   void SwapBuffers();
 
+  // Has the graphics driver give back memory it no longer needs.
+  void TrimIfDue();
+
   void Create();
 
   void CleanUp(bool release_context);
@@ -73,6 +77,7 @@ class ANGLESurfaceManager {
 
   // Sync |Draw| & |Read| calls.
   HANDLE mutex_ = nullptr;
+  uint64_t trimmed_at_ = ::GetTickCount64();
   // D3D 11
   ID3D11Device* d3d_11_device_ = nullptr;
   ID3D11DeviceContext* d3d_11_device_context_ = nullptr;

@@ -18,14 +18,15 @@
 //! that return None past the end, counts are capped, and a malformed table
 //! just leaves that part out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 
 use crate::discfs::{DiscFs, Entry};
+use crate::disctext;
 use crate::json::string;
 
 /// Bump when the parser's output changes, so cached entries are redone.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 13;
 
 const MAX_IFO: u64 = 4 << 20;
 const MAX_INDEX: u64 = 1 << 20;
@@ -43,6 +44,10 @@ const INTERACTIVE_CHAIN: f64 = 120.0;
 const SLIDE_SECONDS: f64 = 15.0;
 /// Cells looked at per title when looking for buttons.
 const BUTTON_SAMPLES: usize = 24;
+/// Title sets whose sound is looked at, the longest first.
+const HEARD_SETS: usize = 12;
+/// Where the highlight information starts in a navigation pack.
+pub(crate) const HIGHLIGHT: usize = 0x2D + 0x60;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Class {
@@ -123,8 +128,17 @@ pub struct Track {
     /// Audio: "ac3", "dts", "lpcm"... Subtitles: "dvdsub", "pgs", "text".
     pub codec: String,
     pub channels: u8,
-    /// DVD code extension: "commentary", "visually impaired"...
+    /// What it's for, from the DVD's code extension: "commentary",
+    /// "alternate commentary", "visually impaired"; subtitles: "captions",
+    /// "forced", "large", "children"... Empty for an ordinary track.
     pub note: String,
+    /// Audio: speakers as "5.1", "2.0", "1.0" (empty: not known). From the
+    /// sound itself where it could be read, else from the disc's tables.
+    pub layout: String,
+    /// Audio: two channels that carry surround sound (Dolby Surround).
+    pub surround: bool,
+    /// Audio: made for karaoke.
+    pub karaoke: bool,
     /// DVD: the MPEG-PS stream ids this track can be muxed under, best
     /// first, as players (mpv's "src-id") number them. Audio: one, from its
     /// format and physical stream (AC-3 0x80+n, DTS 0x88+n, LPCM 0xA0+n,
@@ -132,6 +146,28 @@ pub struct Track {
     /// copies of a 16:9 title, or the 4:3 one.
     /// Empty when the title's program chain couldn't be read.
     pub ids: Vec<u16>,
+    /// Blu-ray: the transport stream packets that carry it, and the kind of
+    /// stream as the disc's tables number them.
+    pub pid: u16,
+    pub coding: u8,
+    /// Audio: its format's full name, read from the sound itself ("DTS-HD
+    /// Master Audio"). Only for the film.
+    pub name: &'static str,
+}
+
+/// A Blu-ray title's video, as its playlist describes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BdVideo {
+    pub pid: u16,
+    /// 0x02 MPEG-2, 0x1B AVC, 0x24 HEVC, 0xEA VC-1.
+    pub coding: u8,
+    /// Picture size, then frame rate (four bits each).
+    pub format: u8,
+    /// HEVC: the kind of HDR, then the colours (four bits each).
+    pub range: u8,
+    pub flags: u8,
+    /// A second stream adds Dolby Vision to the first.
+    pub layer: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -153,9 +189,20 @@ pub struct Title {
     /// 4:3). A player sets the screen from this; the video stream's own flag
     /// can disagree with it, and then the disc's declaration is the right one.
     pub wide: Option<bool>,
+    /// DVD: "NTSC" or "PAL", as the title set declares (empty: not known).
+    pub standard: &'static str,
+    /// DVD: closed captions are declared inside the video (NTSC only).
+    pub captions: bool,
+    /// DVD: a widescreen film inside a 4:3 picture, with black bars above and
+    /// below it, as the title set declares.
+    pub letterbox: bool,
+    /// DVD: the chapters' names, first chapter first, where the disc's own
+    /// text gives real ones (an empty string: this one has none).
+    pub chapter_names: Vec<String>,
+    pub video: BdVideo,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Default)]
 pub struct Structure {
     pub kind: &'static str, // "dvd" or "bluray"
     /// DVD: a first-play program runs when the disc starts. Blu-ray: "hdmv",
@@ -165,11 +212,30 @@ pub struct Structure {
     pub top_menu: String,
     /// DVD: menu program chains per title set (index 0 = title set 1).
     pub vts_menus: Vec<u32>,
+    /// Blu-ray: a 4K Ultra HD disc (its tables are version 3).
+    pub uhd: bool,
     /// Blu-ray: index.bdmv titles in order: "hdmv" or "bdj".
     pub bd_titles: Vec<&'static str>,
     pub titles: Vec<Title>,
     /// Blu-ray: playlists shorter than CLIP_SECONDS, counted rather than listed.
     pub short_playlists: u32,
+    /// The disc has a menu to come back to. False for a film put on a disc by
+    /// itself (some of those still carry empty menu tables).
+    pub menu: bool,
+    /// DVD: titles the disc runs before its menu, in order: warnings, logos,
+    /// trailers.
+    pub opening: Vec<u32>,
+    /// DVD: whether anything that plays before the menu can be skipped
+    /// (None: the disc's commands didn't tell).
+    pub skippable: Option<bool>,
+    /// DVD: the regions it plays in, 1 to 8. Empty: all of them.
+    pub regions: Vec<u8>,
+    /// The film: the title the disc's own menu starts, or the best guess.
+    pub main_title: Option<u32>,
+    /// The disc its files would need: "DVD-9", "BD-50"...
+    pub disc: &'static str,
+    /// The film's streams in detail (report.rs).
+    pub report: crate::report::Found,
     /// What each file is for: (name, size, role).
     pub files: Vec<(String, u64, String)>,
 }
@@ -184,13 +250,13 @@ pub fn read(fs: &dyn DiscFs) -> io::Result<Option<Structure>> {
 
 // ---- bounds-checked readers -------------------------------------------------
 
-fn be16(b: &[u8], o: usize) -> Option<u16> {
+pub(crate) fn be16(b: &[u8], o: usize) -> Option<u16> {
     Some(u16::from_be_bytes(b.get(o..o.checked_add(2)?)?.try_into().ok()?))
 }
-fn be32(b: &[u8], o: usize) -> Option<u32> {
+pub(crate) fn be32(b: &[u8], o: usize) -> Option<u32> {
     Some(u32::from_be_bytes(b.get(o..o.checked_add(4)?)?.try_into().ok()?))
 }
-fn u8at(b: &[u8], o: usize) -> Option<u8> {
+pub(crate) fn u8at(b: &[u8], o: usize) -> Option<u8> {
     b.get(o).copied()
 }
 /// A language code: printable ASCII letters only, else empty.
@@ -203,16 +269,82 @@ fn lang(b: Option<&[u8]>) -> String {
 
 // ---- DVD-Video ---------------------------------------------------------------
 
+/// A DVD table file, from its backup copy (.BUP, the same bytes elsewhere on
+/// the disc) when it is missing, cut short or damaged: scratched discs and
+/// some copy protections leave the first one unreadable.
+fn read_ifo(fs: &dyn DiscFs, stem: &str, magic: &[u8; 12]) -> io::Result<Option<Vec<u8>>> {
+    let whole = |b: &Vec<u8>| be32(b, 0x1C).is_some_and(|last| (last as usize + 1).saturating_mul(2048) <= b.len());
+    let mut cut_short = None;
+    for ext in ["IFO", "BUP"] {
+        // A file that can't be read is no better than one that isn't there,
+        // as long as there's another to try.
+        let read = fs.read(&["VIDEO_TS", &format!("{stem}.{ext}")], MAX_IFO);
+        let b = match read {
+            Ok(b) => b.filter(|b| b.get(..12) == Some(magic)),
+            Err(_) if ext == "IFO" => None,
+            Err(e) => return if cut_short.is_some() { Ok(cut_short) } else { Err(e) },
+        };
+        match b {
+            Some(b) if whole(&b) => return Ok(Some(b)),
+            Some(b) if cut_short.is_none() => cut_short = Some(b),
+            _ => {}
+        }
+    }
+    Ok(cut_short)
+}
+
+/// The titles that play others one after another ("Play all"): each covers
+/// at least two other titles of five minutes or more, which make up most of
+/// it. Told by the video they play, not by their lengths.
+fn play_alls(titles: &[(u32, f64, Vec<u64>)]) -> Vec<u32> {
+    titles.iter().filter(|(n, seconds, cells)| {
+        let all: HashSet<u64> = cells.iter().copied().collect();
+        let mut parts: Vec<&(u32, f64, Vec<u64>)> = titles.iter()
+            .filter(|(m, s, c)| m != n && *s >= 300.0 && *s < seconds * 0.9 && !c.is_empty() && c.iter().all(|x| all.contains(x)))
+            .collect();
+        // Titles sharing video with one already counted are the same part.
+        parts.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut used: HashSet<u64> = HashSet::new();
+        let (mut count, mut sum) = (0, 0.0);
+        for (_, s, c) in parts {
+            if c.iter().all(|x| !used.contains(x)) {
+                used.extend(c);
+                (count, sum) = (count + 1, sum + s);
+            }
+        }
+        count >= 2 && sum >= seconds * 0.8
+    }).map(|t| t.0).collect()
+}
+
+/// The best guess at the film: the longest main title, or on a disc of
+/// short pieces the longest of those. A title with no sound and no chapters
+/// beside others that have them is there to mislead copying programs.
+fn guess_film(titles: &[Title]) -> Option<u32> {
+    let pool = |c: Class| titles.iter().filter(move |t| t.class == c);
+    let mut v: Vec<&Title> = pool(Class::Main).collect();
+    if v.is_empty() {
+        v = pool(Class::Extra).chain(pool(Class::Clip)).filter(|t| t.seconds > 0.0).collect();
+    }
+    let real = |t: &Title| !t.audio.is_empty() || t.chapters > 1;
+    let any_real = v.iter().any(|t| real(t));
+    v.into_iter().filter(|t| real(t) || !any_real)
+        // The first of equals: the others are usually copies of it.
+        .reduce(|a, b| if b.seconds > a.seconds + 1.0 { b } else { a })
+        .map(|t| t.n)
+}
+
 fn read_dvd(fs: &dyn DiscFs) -> io::Result<Option<Structure>> {
     let Some(entries) = fs.list(&["VIDEO_TS"])? else { return Ok(None) };
-    let Some(vmg) = fs.read(&["VIDEO_TS", "VIDEO_TS.IFO"], MAX_IFO)? else { return Ok(None) };
-    if vmg.get(..12) != Some(b"DVDVIDEO-VMG") {
-        return Ok(None);
-    }
+    let Some(vmg) = read_ifo(fs, "VIDEO_TS", b"DVDVIDEO-VMG")? else { return Ok(None) };
     let mut s = Structure { kind: "dvd", ..Default::default() };
     s.first_play = if be32(&vmg, 0x84).unwrap_or(0) != 0 { "yes".into() } else { String::new() };
     let vmgm_sector = be32(&vmg, 0xC8).unwrap_or(0) as usize;
     s.top_menu = if vmgm_sector != 0 { menu_count(&vmg, vmgm_sector).to_string() } else { "0".into() };
+    // Bits set for the regions it refuses to play in.
+    let refused = u8at(&vmg, 0x23).unwrap_or(0);
+    if refused != 0 && refused != 0xFF {
+        s.regions = (1..=8).filter(|r| refused & (1 << (r - 1)) == 0).collect();
+    }
     let n_vts = be16(&vmg, 0x3E).unwrap_or(0).min(99) as usize;
 
     // Title search pointers: title number -> title set and its title number there.
@@ -228,12 +360,19 @@ fn read_dvd(fs: &dyn DiscFs) -> io::Result<Option<Structure>> {
         raw.push((i as u32 + 1, angles, ptts as u32, vts, ttn, buttons));
     }
 
+    // The disc's text about itself, on the few that have any.
+    let text = be32(&vmg, 0xD4).unwrap_or(0) as usize * 2048;
+    let mut names = match vmg.get(text..) {
+        Some(b) if text > 0 => disctext::chapter_names(b),
+        _ => HashMap::new(),
+    };
+
     // Each title set's IFO, read once.
     let mut sets: HashMap<u8, Option<Vec<u8>>> = HashMap::new();
     s.vts_menus = vec![0; n_vts];
     for v in 1..=n_vts as u8 {
-        let ifo = fs.read(&["VIDEO_TS", &format!("VTS_{v:02}_0.IFO")], MAX_IFO)?
-            .filter(|b| b.get(..12) == Some(b"DVDVIDEO-VTS"));
+        // One unreadable title set doesn't take the rest of the disc with it.
+        let ifo = read_ifo(fs, &format!("VTS_{v:02}_0"), b"DVDVIDEO-VTS").unwrap_or(None);
         if let Some(b) = &ifo {
             let m = be32(b, 0xD0).unwrap_or(0) as usize;
             s.vts_menus[v as usize - 1] = if m != 0 { menu_count(b, m) } else { 0 };
@@ -243,11 +382,22 @@ fn read_dvd(fs: &dyn DiscFs) -> io::Result<Option<Structure>> {
 
     let mut titles = Vec::new();
     let mut interactive = Vec::new();
+    let mut by_place = HashMap::new();
+    let mut played = Vec::new();
+    let mut cells_of = HashMap::new();
+    // Each title set's longest title, to read its sound from.
+    let mut to_hear: HashMap<u8, (f64, Vec<(u32, u32)>)> = HashMap::new();
     for (n, angles, ptts, vts, ttn, button_flag) in raw {
+        by_place.entry((vts, ttn)).or_insert(n);
         let mut t = Title { n, seconds: 0.0, chapters: ptts, angles, audio: Vec::new(), subs: Vec::new(),
-                            class: Class::Clip, vts, same_as: Vec::new(), wide: None };
+                            class: Class::Clip, vts, same_as: Vec::new(), wide: None, standard: "", captions: false, letterbox: false, chapter_names: Vec::new(), video: BdVideo::default() };
+        // More names than chapters: they belong to something else.
+        t.chapter_names = names.remove(&n).filter(|v| v.len() <= ptts as usize).unwrap_or_default();
         if let Some(Some(ifo)) = sets.get(&vts) {
             t.wide = u8at(ifo, 0x200).map(|b| (b >> 2) & 3 == 3);
+            t.standard = match u8at(ifo, 0x200).map(|b| (b >> 4) & 3) { Some(0) => "NTSC", Some(1) => "PAL", _ => "" };
+            t.letterbox = t.wide == Some(false) && u8at(ifo, 0x201).unwrap_or(0) & 0x04 != 0;
+            t.captions = t.standard == "NTSC" && u8at(ifo, 0x201).unwrap_or(0) & 0xC0 != 0;
             let mut shape = Shape { button_flag, ..Default::default() };
             dvd_title(ifo, ttn, &mut t, &mut shape);
             if shape.maybe_interactive(t.seconds) {
@@ -256,14 +406,62 @@ fn read_dvd(fs: &dyn DiscFs) -> io::Result<Option<Structure>> {
                     interactive.push(n);
                 }
             }
+            if !t.audio.is_empty() && t.seconds > to_hear.get(&vts).map_or(0.0, |h| h.0) {
+                to_hear.insert(vts, (t.seconds, shape.vobus.clone()));
+            }
+            cells_of.insert(n, shape.vobus.clone());
+            played.push((n, t.seconds, shape.vobus.iter().map(|v| (vts as u64) << 32 | v.0 as u64).collect()));
         }
         titles.push(t);
     }
-    // A long game mustn't make the real programme look short beside it.
-    let longest = titles.iter().filter(|t| !interactive.contains(&t.n)).map(|t| t.seconds).fold(0.0, f64::max);
+    // What the sound itself says, which the tables sometimes get wrong.
+    let mut to_hear: Vec<_> = to_hear.into_iter().collect();
+    to_hear.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+    for (vts, (_, cells)) in to_hear.into_iter().take(HEARD_SETS) {
+        let heard = crate::streams::listen(fs, &entries, vts, &cells);
+        for a in titles.iter_mut().filter(|t| t.vts == vts).flat_map(|t| &mut t.audio) {
+            if let Some(h) = a.ids.first().and_then(|id| heard.get(id)) {
+                (a.layout, a.channels, a.surround) = (h.layout(), h.channels(), h.surround);
+            }
+        }
+    }
+    // A long game mustn't make the real programme look short beside it, nor
+    // "Play all" the episodes it plays.
+    let play_all = play_alls(&played);
+    let longest = titles.iter().filter(|t| !interactive.contains(&t.n) && !play_all.contains(&t.n))
+        .map(|t| t.seconds).fold(0.0, f64::max);
     for t in &mut titles {
         t.class = if interactive.contains(&t.n) { Class::Interactive } else { classify(t.seconds, longest) };
     }
+
+    // What the disc does by itself (navigate.rs).
+    let guess = guess_film(&titles);
+    let mut films: Vec<u32> = titles.iter().filter(|t| t.class == Class::Main).map(|t| t.n).collect();
+    if films.is_empty() {
+        films.extend(guess); // a disc of short pieces
+    }
+    let walk = crate::navigate::walk(fs, &entries, &crate::navigate::Tables {
+        vmg: &vmg, sets: &sets, titles: by_place, interactive, films,
+    });
+    s.menu = walk.menu;
+    s.skippable = walk.skippable;
+    // The menu's own choice, unless it is one episode of several: then the
+    // title that plays them all.
+    s.main_title = match walk.film {
+        Some(f) if !play_all.iter().any(|p| titles.iter().any(|t| t.n == *p && t.class == Class::Main)) => Some(f),
+        _ => guess,
+    };
+    // A long reel of trailers before the menu isn't the film.
+    for t in titles.iter_mut().filter(|t| walk.menu && walk.opening.contains(&t.n) && t.class == Class::Main) {
+        t.class = Class::Extra;
+    }
+    // The film of a disc of short pieces that has no menu to pick them from.
+    if !walk.menu {
+        for t in titles.iter_mut().filter(|t| Some(t.n) == s.main_title && t.class == Class::Extra) {
+            t.class = Class::Main;
+        }
+    }
+    s.opening = walk.opening;
 
     // What each file is for.
     let mut files: Vec<&Entry> = entries.iter().filter(|e| !e.is_dir).collect();
@@ -271,8 +469,89 @@ fn read_dvd(fs: &dyn DiscFs) -> io::Result<Option<Structure>> {
     for e in files.into_iter().take(200) {
         s.files.push((e.name.clone(), e.size, dvd_file_role(&e.name, &titles)));
     }
+    s.disc = crate::report::disc_type(false, false, entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum());
+    if let Some(t) = titles.iter_mut().find(|t| Some(t.n) == s.main_title) {
+        let cells = cells_of.remove(&t.n).unwrap_or_default();
+        s.report = report_dvd(fs, &entries, t, &cells);
+    }
     s.titles = titles;
     Ok(Some(s))
+}
+
+/// The film's technical report, and what it knows better than the tables.
+fn report_dvd(fs: &dyn DiscFs, entries: &[Entry], t: &mut Title, cells: &[(u32, u32)]) -> crate::report::Found {
+    // The film's blocks, one after another, are spread over its cells.
+    let blocks = cells.iter().map(|&(a, b)| (b as u64 + 1).saturating_sub(a as u64)).sum();
+    // The video is split over VTS_nn_1.VOB to VTS_nn_9.VOB, counted as one.
+    let mut parts = Vec::new();
+    let mut base = 0u64;
+    for part in 1..=9 {
+        let name = format!("VTS_{:02}_{part}.VOB", t.vts);
+        let Some(e) = entries.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(&name)) else { break };
+        parts.push((name, base, base + e.size / 2048));
+        base += e.size / 2048;
+    }
+    let read = |from: u64, n: u64| -> Vec<u8> {
+        let mut want = Vec::new();
+        let mut before = 0u64;
+        for &(a, b) in cells {
+            let len = (b as u64 + 1).saturating_sub(a as u64);
+            let (lo, hi) = (from.max(before), (from + n).min(before + len));
+            want.extend((lo..hi.max(lo)).map(|x| a as u64 + x - before));
+            before += len;
+        }
+        let mut out = Vec::new();
+        for (name, start, end) in &parts {
+            let here: Vec<u64> = want.iter().filter(|&x| x >= start && x < end).map(|x| x - start).collect();
+            if !here.is_empty() {
+                for b in fs.blocks(&["VIDEO_TS", name], &here).unwrap_or_default().into_iter().flatten() {
+                    out.extend_from_slice(&b);
+                }
+            }
+        }
+        out
+    };
+    let r = crate::report::make(&crate::report::Film { title: t, blocks, bluray: false, uhd: false, read: &read });
+    for (a, x) in t.audio.iter_mut().zip(&r.audio) {
+        a.name = x.as_ref().map_or("", |x| x.name);
+    }
+    r
+}
+
+/// The same for a Blu-ray, whose playlist strings clips together.
+fn report_bluray(fs: &dyn DiscFs, t: &mut Title, items: &[(String, u32, u32)], uhd: bool) -> io::Result<crate::report::Found> {
+    let streams = fs.list(&["BDMV", "STREAM"])?.unwrap_or_default();
+    let mut clips: Vec<(&str, u64)> = Vec::new();
+    for (clip, _, _) in items {
+        let name = format!("{clip}.m2ts");
+        if let Some(e) = streams.iter().find(|e| e.name.eq_ignore_ascii_case(&name)) {
+            if !clips.iter().any(|c| c.0 == e.name) {
+                clips.push((&e.name, e.size / 2048));
+            }
+        }
+    }
+    let read = |from: u64, n: u64| -> Vec<u8> {
+        // From the clip it falls in, and not on into the next: their packets
+        // don't line up.
+        let mut before = 0;
+        for &(name, len) in &clips {
+            if from < before + len {
+                let at = (from - before) / 3 * 3;
+                let want: Vec<u64> = (at..(at + n).min(len)).collect();
+                return fs.blocks(&["BDMV", "STREAM", name], &want).unwrap_or_default().into_iter().flatten().flatten().collect();
+            }
+            before += len;
+        }
+        Vec::new()
+    };
+    let blocks = clips.iter().map(|c| c.1).sum();
+    let r = crate::report::make(&crate::report::Film { title: t, blocks, bluray: true, uhd, read: &read });
+    for (a, x) in t.audio.iter_mut().zip(&r.audio) {
+        if let Some(x) = x {
+            (a.name, a.channels, a.layout) = (x.name, x.channels, crate::report::layout(x));
+        }
+    }
+    Ok(r)
 }
 
 /// How many of a sample of a title's cells have buttons, and how many were
@@ -307,13 +586,12 @@ fn count_buttons(fs: &dyn DiscFs, entries: &[Entry], vts: u8, vobus: &[(u32, u32
 
 /// The number of buttons a navigation pack puts up, or None if the block
 /// isn't one. Its PCI packet: private stream 2, substream 0, then the data.
-fn nav_buttons(b: &[u8]) -> Option<u8> {
+pub(crate) fn nav_buttons(b: &[u8]) -> Option<u8> {
     if b.get(0x26..0x2A)? != [0, 0, 1, 0xBF] || u8at(b, 0x2C)? != 0 {
         return None;
     }
-    const HLI: usize = 0x2D + 0x60; // highlight information
-    let status = be16(b, HLI)? & 3;
-    Some(if status == 0 { 0 } else { u8at(b, HLI + 17)? & 0x3F })
+    let status = be16(b, HIGHLIGHT)? & 3;
+    Some(if status == 0 { 0 } else { u8at(b, HIGHLIGHT + 17)? & 0x3F })
 }
 
 /// Length, chapters' program chains, and languages of title `ttn` in a
@@ -344,7 +622,7 @@ fn dvd_title(ifo: &[u8], ttn: u8, t: &mut Title, shape: &mut Shape) {
         p += 4;
     }
     let n_pgc = be16(ifo, pgcit).unwrap_or(0) as usize;
-    let mut first_pgc = None;
+    let mut title_pgcs = Vec::new();
     for &pgcn in pgcs.iter().take(99) {
         if pgcn == 0 || pgcn as usize > n_pgc {
             continue;
@@ -352,7 +630,7 @@ fn dvd_title(ifo: &[u8], ttn: u8, t: &mut Title, shape: &mut Shape) {
         let Some(off) = be32(ifo, pgcit + 8 + (pgcn as usize - 1) * 8 + 4) else { continue };
         let pgc = pgcit + off as usize;
         t.seconds += pgc_seconds(ifo, pgc).unwrap_or(0.0);
-        first_pgc.get_or_insert(pgc);
+        title_pgcs.push(pgc);
         shape.chains += 1;
         let cells = u8at(ifo, pgc + 3).unwrap_or(0) as usize;
         let table = be16(ifo, pgc + 0xE8).unwrap_or(0) as usize;
@@ -371,12 +649,12 @@ fn dvd_title(ifo: &[u8], ttn: u8, t: &mut Title, shape: &mut Shape) {
     let audio_n = be16(ifo, 0x202).unwrap_or(0).min(8) as usize;
     for k in 0..audio_n {
         let a = 0x204 + k * 8;
+        // The first of the title's chains that has it: a title can be made of
+        // several, and not all of them need to.
         let mut physical = None;
-        if let Some(pgc) = first_pgc {
-            let ctl = be16(ifo, pgc + 0x0C + k * 2).unwrap_or(0);
-            if ctl & 0x8000 == 0 {
-                continue;
-            }
+        if !title_pgcs.is_empty() {
+            let on = |pgc: &usize| be16(ifo, pgc + 0x0C + k * 2).filter(|c| c & 0x8000 != 0);
+            let Some(ctl) = title_pgcs.iter().find_map(on) else { continue };
             physical = Some((ctl >> 8) & 7);
         }
         let (Some(b0), Some(b1)) = (u8at(ifo, a), u8at(ifo, a + 1)) else { break };
@@ -389,20 +667,23 @@ fn dvd_title(ifo: &[u8], ttn: u8, t: &mut Title, shape: &mut Shape) {
             codec: codec.into(),
             channels: (b1 & 7) + 1,
             note: match u8at(ifo, a + 5).unwrap_or(0) {
-                2 => "visually impaired", 3 | 4 => "commentary", _ => "",
+                2 => "visually impaired", 3 => "commentary", 4 => "alternate commentary", _ => "",
             }.into(),
+            layout: match (b1 & 7) + 1 { 6 => "5.1".into(), 7 => "6.1".into(), 8 => "7.1".into(), n => format!("{n}.0") },
+            // Application mode 2, surround: whether it suits a Dolby decoder.
+            surround: b0 & 3 == 2 && u8at(ifo, a + 7).unwrap_or(0) & 8 != 0,
+            karaoke: b0 & 3 == 1,
             ids,
+            ..Default::default()
         });
     }
     let subs_n = be16(ifo, 0x254).unwrap_or(0).min(32) as usize;
     for k in 0..subs_n {
         let a = 0x256 + k * 6;
         let mut ids: Vec<u16> = Vec::new();
-        if let Some(pgc) = first_pgc {
-            let ctl = be32(ifo, pgc + 0x1C + k * 4).unwrap_or(0);
-            if ctl & 0x8000_0000 == 0 {
-                continue;
-            }
+        if !title_pgcs.is_empty() {
+            let on = |pgc: &usize| be32(ifo, pgc + 0x1C + k * 4).filter(|c| c & 0x8000_0000 != 0);
+            let Some(ctl) = title_pgcs.iter().find_map(on) else { continue };
             // Bytes: 4:3, widescreen, letterbox, pan-scan stream numbers.
             let [b43, bwide, blb, bps] = ctl.to_be_bytes();
             // Pan-scan and the 4:3 slot of a 16:9 title are mostly unused and
@@ -422,16 +703,18 @@ fn dvd_title(ifo: &[u8], ttn: u8, t: &mut Title, shape: &mut Shape) {
             codec: "dvdsub".into(),
             channels: 0,
             note: match u8at(ifo, a + 5).unwrap_or(0) {
-                2 | 3 | 4 => "large", 5 | 6 | 7 => "children", 9 => "forced", 13 | 14 | 15 => "commentary", _ => "",
+                2 => "large", 3 => "children", 5 => "captions", 6 => "large captions", 7 => "children's captions",
+                9 => "forced", 13 => "commentary", 14 => "large commentary", 15 => "children's commentary", _ => "",
             }.into(),
             ids,
+            ..Default::default()
         });
     }
 }
 
 /// A PGC's playback time: BCD hh mm ss ff, the top two bits of ff giving
 /// the frame rate (1: 25 fps, 3: 29.97).
-fn pgc_seconds(ifo: &[u8], pgc: usize) -> Option<f64> {
+pub(crate) fn pgc_seconds(ifo: &[u8], pgc: usize) -> Option<f64> {
     let b = ifo.get(pgc + 4..pgc + 8)?;
     let bcd = |x: u8| -> Option<f64> {
         let (h, l) = (x >> 4, x & 15);
@@ -484,11 +767,17 @@ fn dvd_file_role(name: &str, titles: &[Title]) -> String {
 // ---- Blu-ray -----------------------------------------------------------------
 
 fn read_bluray(fs: &dyn DiscFs) -> io::Result<Option<Structure>> {
-    let Some(index) = fs.read(&["BDMV", "index.bdmv"], MAX_INDEX)? else { return Ok(None) };
-    if index.get(..4) != Some(b"INDX") {
-        return Ok(None);
+    // Like a DVD's .BUP files, a Blu-ray keeps copies of its tables in BACKUP.
+    let mut index = None;
+    for path in [&["BDMV", "index.bdmv"][..], &["BDMV", "BACKUP", "index.bdmv"]] {
+        index = fs.read(path, MAX_INDEX).unwrap_or(None).filter(|b| b.get(..4) == Some(b"INDX"));
+        if index.is_some() {
+            break;
+        }
     }
-    let mut s = Structure { kind: "bluray", ..Default::default() };
+    let Some(index) = index else { return Ok(None) };
+    let uhd = index.get(4..8) == Some(b"0300");
+    let mut s = Structure { kind: "bluray", uhd, ..Default::default() };
     let obj = |o: usize| match u8at(&index, o).map(|b| b >> 6) {
         Some(1) => "hdmv",
         Some(2) => "bdj",
@@ -523,26 +812,43 @@ fn read_bluray(fs: &dyn DiscFs) -> io::Result<Option<Structure>> {
     names.truncate(MAX_PLAYLISTS);
     let mut seen: HashMap<Vec<(String, u32, u32)>, usize> = HashMap::new();
     let mut titles: Vec<Title> = Vec::new();
+    let mut parts: Vec<Vec<(String, u32, u32)>> = Vec::new();
     for (num, name) in names {
-        let Some(b) = fs.read(&["BDMV", "PLAYLIST", &name], MAX_MPLS)? else { continue };
-        let Some((t, items)) = mpls(&b, num) else { continue };
+        let read = |path: &[&str]| fs.read(path, MAX_MPLS).unwrap_or(None).and_then(|b| mpls(&b, num));
+        let Some((t, items)) = read(&["BDMV", "PLAYLIST", &name])
+            .or_else(|| read(&["BDMV", "BACKUP", "PLAYLIST", &name])) else { continue };
         if t.seconds < CLIP_SECONDS {
             s.short_playlists += 1;
             continue;
         }
         // Obfuscated discs carry hundreds of copies of one playlist.
         if let Some(&i) = seen.get(&items) {
-            if titles[i].same_as.len() < 16 {
-                titles[i].same_as.push(num);
+            let known = &mut titles[i];
+            let mut other = num;
+            // The same film can be listed again with fewer tracks, for a
+            // sing-along say: the one with the most sound is the film.
+            if t.audio.len() > known.audio.len() {
+                other = known.n;
+                let same_as = std::mem::take(&mut known.same_as);
+                *known = Title { same_as, ..t };
+            }
+            if known.same_as.len() < 16 {
+                known.same_as.push(other);
             }
             continue;
         }
+        parts.push(items.clone());
         seen.insert(items, titles.len());
         titles.push(t);
     }
     let longest = titles.iter().filter(|t| t.class != Class::Loop).map(|t| t.seconds).fold(0.0, f64::max);
     for t in titles.iter_mut().filter(|t| t.class != Class::Loop) {
         t.class = classify(t.seconds, longest);
+    }
+    s.menu = !s.top_menu.is_empty();
+    s.main_title = guess_film(&titles);
+    if let Some(i) = titles.iter().position(|t| Some(t.n) == s.main_title) {
+        s.report = report_bluray(fs, &mut titles[i], &parts[i], uhd)?;
     }
     s.titles = titles;
 
@@ -561,11 +867,12 @@ fn read_bluray(fs: &dyn DiscFs) -> io::Result<Option<Structure>> {
     if let Some((n, sz)) = fs.list(&["BDMV", "JAR"])?.map(|l| (l.len(), 0u64)) {
         s.files.push(("BDMV/JAR".into(), sz, format!("{n} BD-J (Java) menu programs")));
     }
+    s.disc = crate::report::disc_type(true, uhd, s.files.iter().map(|f| f.1).sum());
     Ok(Some(s))
 }
 
 /// One playlist: its summary, and its clip sequence (to spot copies).
-fn mpls(b: &[u8], num: u32) -> Option<(Title, Vec<(String, u32, u32)>)> {
+pub(crate) fn mpls(b: &[u8], num: u32) -> Option<(Title, Vec<(String, u32, u32)>)> {
     if b.get(..4) != Some(b"MPLS") {
         return None;
     }
@@ -576,7 +883,7 @@ fn mpls(b: &[u8], num: u32) -> Option<(Title, Vec<(String, u32, u32)>)> {
     let mut ticks: u64 = 0;
     let mut items = Vec::new();
     let mut t = Title { n: num, seconds: 0.0, chapters: 0, angles: 1, audio: Vec::new(), subs: Vec::new(),
-                        class: Class::Clip, vts: 0, same_as: Vec::new(), wide: None };
+                        class: Class::Clip, vts: 0, same_as: Vec::new(), wide: None, standard: "", captions: false, letterbox: false, chapter_names: Vec::new(), video: BdVideo::default() };
     for i in 0..n_items {
         let len = be16(b, p)? as usize;
         let it = p + 2;
@@ -623,33 +930,61 @@ fn is_loop(items: &[(String, u32, u32)]) -> bool {
     true
 }
 
+/// An Ultra HD disc's picture: its size and its kind of HDR. [layer]: it has
+/// a second video stream that adds Dolby Vision to the first.
+fn hevc_picture(format: u8, range: u8, flags: u8, layer: bool) -> &'static str {
+    let dv = layer || range >> 4 == 2;
+    match (format >> 4 == 8, range >> 4) {
+        (true, _) if dv => "4K, Dolby Vision",
+        (false, _) if dv => "HD, Dolby Vision",
+        (true, 1) if flags & 0x40 != 0 => "4K, HDR10+",
+        (false, 1) if flags & 0x40 != 0 => "HD, HDR10+",
+        (true, 1) => "4K, HDR10",
+        (false, 1) => "HD, HDR10",
+        (true, _) => "4K",
+        (false, _) => "HD",
+    }
+}
+
 /// The stream table of a play item: primary video, audio and PG subtitles.
 fn stn(b: &[u8], at: usize, t: &mut Title) -> Option<()> {
     let (nv, na, npg) = (u8at(b, at + 4)?, u8at(b, at + 5)?, u8at(b, at + 6)?);
     let mut p = at + 16;
-    let next = |p: &mut usize| -> Option<(u8, usize)> {
+    let next = |p: &mut usize| -> Option<(u8, usize, u16)> {
         let entry_len = u8at(b, *p)? as usize;
         let attr = *p + 1 + entry_len;
         let attr_len = u8at(b, attr)? as usize;
+        // Kind 1: in the clip itself, by its packet number.
+        let pid = if u8at(b, *p + 1)? == 1 { be16(b, *p + 2)? } else { 0 };
         *p = attr + 1 + attr_len;
-        Some((u8at(b, attr + 1)?, attr + 1))
+        Some((u8at(b, attr + 1)?, attr + 1, pid))
     };
-    for _ in 0..nv {
-        next(&mut p)?;
+    for i in 0..nv {
+        let (coding, a, pid) = next(&mut p)?;
+        if i == 0 {
+            t.video = BdVideo { pid, coding, format: u8at(b, a + 1)?, range: 0, flags: 0, layer: false };
+        }
+        if i == 0 && coding == 0x24 {
+            t.video.range = u8at(b, a + 2)?;
+            t.video.flags = u8at(b, a + 3).unwrap_or(0);
+            t.video.layer = u8at(b, at + 11).unwrap_or(0) > 0;
+            t.standard = hevc_picture(u8at(b, a + 1)?, u8at(b, a + 2)?, u8at(b, a + 3).unwrap_or(0), u8at(b, at + 11).unwrap_or(0) > 0);
+        }
     }
     for _ in 0..na {
-        let (coding, a) = next(&mut p)?;
+        let (coding, a, pid) = next(&mut p)?;
         let codec = match coding {
-            0x80 => "lpcm", 0x81 | 0x84 | 0xA1 => "ac3", 0x82 | 0x85 | 0x86 | 0xA2 => "dts", 0x83 => "truehd",
+            0x80 => "lpcm", 0x81 => "ac3", 0x84 | 0xA1 => "eac3", 0x82 | 0x85 | 0x86 | 0xA2 => "dts", 0x83 => "truehd",
             _ => "audio",
         };
         let ch = match u8at(b, a + 1).unwrap_or(0) >> 4 { 1 => 1, 3 => 2, 6 => 6, 12 => 8, _ => 0 };
-        t.audio.push(Track { lang: lang(b.get(a + 2..a + 5)), codec: codec.into(), channels: ch, ..Default::default() });
+        let layout = match ch { 1 => "1.0", 2 => "2.0", 6 => "5.1", 8 => "7.1", _ => "" };
+        t.audio.push(Track { lang: lang(b.get(a + 2..a + 5)), codec: codec.into(), channels: ch, layout: layout.into(), pid, coding, ..Default::default() });
     }
     for _ in 0..npg {
-        let (coding, a) = next(&mut p)?;
+        let (coding, a, pid) = next(&mut p)?;
         let (codec, l) = if coding == 0x92 { ("text", a + 2) } else { ("pgs", a + 1) };
-        t.subs.push(Track { lang: lang(b.get(l..l + 3)), codec: codec.into(), ..Default::default() });
+        t.subs.push(Track { lang: lang(b.get(l..l + 3)), codec: codec.into(), pid, coding, ..Default::default() });
     }
     Some(())
 }
@@ -661,6 +996,18 @@ fn tracks_json(v: &[Track]) -> String {
         let mut s = format!("{{\"lang\":{},\"codec\":{}", string(&t.lang), string(&t.codec));
         if t.channels > 0 {
             s += &format!(",\"channels\":{}", t.channels);
+        }
+        if !t.layout.is_empty() {
+            s += &format!(",\"layout\":{}", string(&t.layout));
+        }
+        if !t.name.is_empty() {
+            s += &format!(",\"name\":{}", string(t.name));
+        }
+        if t.surround {
+            s += ",\"surround\":true";
+        }
+        if t.karaoke {
+            s += ",\"karaoke\":true";
         }
         if !t.note.is_empty() {
             s += &format!(",\"note\":{}", string(&t.note));
@@ -685,6 +1032,18 @@ impl Structure {
             if let Some(wide) = t.wide {
                 s += if wide { ",\"aspect\":\"16:9\"" } else { ",\"aspect\":\"4:3\"" };
             }
+            if !t.standard.is_empty() {
+                s += &format!(",\"standard\":\"{}\"", t.standard);
+            }
+            if t.letterbox {
+                s += ",\"letterbox\":true";
+            }
+            if t.captions {
+                s += ",\"captions\":true";
+            }
+            if !t.chapter_names.is_empty() {
+                s += &format!(",\"chapter_names\":[{}]", t.chapter_names.iter().map(|n| string(n)).collect::<Vec<_>>().join(","));
+            }
             if !t.same_as.is_empty() {
                 s += &format!(",\"same_as\":[{}]", t.same_as.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","));
             }
@@ -695,10 +1054,17 @@ impl Structure {
             .collect();
         let bd_titles: Vec<String> = self.bd_titles.iter().map(|k| string(k)).collect();
         format!(
-            "{{\"version\":{VERSION},\"kind\":\"{}\",\"first_play\":{},\"top_menu\":{},\"vts_menus\":[{}],\"bd_titles\":[{}],\"titles\":[{}],\"short_playlists\":{},\"files\":[{}]}}",
-            self.kind, string(&self.first_play), string(&self.top_menu),
+            "{{\"version\":{VERSION},\"kind\":\"{}\",\"uhd\":{},\"first_play\":{},\"top_menu\":{},\"vts_menus\":[{}],\"bd_titles\":[{}],\"menu\":{},\"opening\":[{}],\"skippable\":{},\"regions\":[{}],\"main_title\":{},\"titles\":[{}],\"short_playlists\":{},\"files\":[{}],\"disc\":{},\"lines\":{},\"hdr\":{},\"video\":{},\"report\":[{}]}}",
+            self.kind, self.uhd, string(&self.first_play), string(&self.top_menu),
             self.vts_menus.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","),
-            bd_titles.join(","), titles.join(","), self.short_playlists, files.join(","))
+            bd_titles.join(","), self.menu,
+            self.opening.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","),
+            self.skippable.map_or("null".into(), |b| b.to_string()),
+            self.regions.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","),
+            self.main_title.map_or("null".into(), |n| n.to_string()), titles.join(","), self.short_playlists, files.join(","),
+            string(self.disc), string(&self.report.lines), string(self.report.hdr), string(self.report.video),
+            self.report.sections.iter().map(|(name, lines)| format!("[{},[{}]]", string(name),
+                lines.iter().map(|(k, v)| format!("[{},{}]", string(k), string(v))).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join(","))
     }
 }
 
@@ -796,7 +1162,7 @@ mod tests {
             j.extend_from_slice(&junk);
             let _ = mpls(&j, 1);
             let mut t = Title { n: 0, seconds: 0.0, chapters: 0, angles: 1, audio: vec![], subs: vec![],
-                                class: Class::Clip, vts: 0, same_as: vec![], wide: None };
+                                class: Class::Clip, vts: 0, same_as: vec![], wide: None, standard: "", captions: false, letterbox: false, chapter_names: Vec::new(), video: BdVideo::default() };
             dvd_title(&junk, 1, &mut t, &mut Shape::default());
             let _ = nav_buttons(&junk);
             let _ = menu_count(&junk, 0);
@@ -806,11 +1172,131 @@ mod tests {
     #[test]
     fn file_roles() {
         let t = vec![Title { n: 1, seconds: 6000.0, chapters: 20, angles: 1, audio: vec![], subs: vec![],
-                             class: Class::Main, vts: 1, same_as: vec![], wide: None }];
+                             class: Class::Main, vts: 1, same_as: vec![], wide: None, standard: "", captions: false, letterbox: false, chapter_names: Vec::new(), video: BdVideo::default() }];
         assert_eq!(dvd_file_role("VTS_01_0.VOB", &t), "title set 1 menus");
         assert_eq!(dvd_file_role("vts_01_2.vob", &t), "title set 1 programme, part 2 (title 1)");
         assert_eq!(dvd_file_role("VIDEO_TS.VOB", &t), "title menu video");
         assert_eq!(dvd_file_role("notes.txt", &t), "other");
+    }
+
+    use crate::navigate::fake::{call_title_menu, chain, disc, jump_title, jump_title_menu, menu_pack, Disc};
+
+    /// First play runs a warning and a trailer reel, then the menu, whose
+    /// button plays the second of two cuts of the film.
+    fn odd_disc() -> Disc {
+        disc(
+            chain(0, false, 0, &[jump_title(1)], &[]),
+            &[(0x82, chain(0, true, 0, &[], &[])), (0, chain(0, true, 1, &[], &[]))],
+            [menu_pack(&[jump_title(4), jump_title(3)]), vec![0; 2048]].concat(),
+            &[
+                chain(1, true, 0, &[], &[[0x30, 6, 0, 2, 0, 0xC0, 0, 0]]), // on to menu chain 2
+                chain(70, true, 0, &[], &[call_title_menu()]),
+                chain(95, true, 0, &[], &[call_title_menu()]),
+                chain(90, true, 0, &[], &[call_title_menu()]),
+            ],
+        )
+    }
+
+    #[test]
+    fn the_disc_says_which_title_is_the_film() {
+        let s = read_dvd(&odd_disc()).unwrap().unwrap();
+        // Menu chain 2 has no buttons and ends the opening; the disc's menu
+        // is found all the same.
+        assert!(s.menu);
+        assert_eq!(s.opening, [1]);
+
+        // The same disc going straight from the warning to its menu: the
+        // menu's button wins over the longer cut.
+        let mut d = odd_disc();
+        d.files[0].1[0x400 + 0xEC + 8..][..8].copy_from_slice(&jump_title_menu());
+        let s = read_dvd(&d).unwrap().unwrap();
+        assert_eq!((s.menu, s.main_title), (true, Some(4)));
+    }
+
+    #[test]
+    fn chapter_names_come_from_the_disc_text() {
+        let mut d = odd_disc();
+        let clean = read_dvd(&d).unwrap().unwrap();
+        assert!(clean.titles.iter().all(|t| t.chapter_names.is_empty()));
+        let vmg = &mut d.files[0].1;
+        vmg.resize(vmg.len().next_multiple_of(2048), 0);
+        let at = (vmg.len() / 2048) as u32;
+        vmg[0xD4..0xD8].copy_from_slice(&at.to_be_bytes());
+        // Title 1 has one chapter: a second name there can't be right.
+        vmg.extend(crate::disctext::tests::table(&[(b"en", 1, &[
+            &[(2, b"Reel"), (4, b"One"), (4, b"Two")],
+            &[(2, b"Film"), (4, b"The \"Start\"")],
+        ])]));
+        let s = read_dvd(&d).unwrap().unwrap();
+        assert!(s.titles[0].chapter_names.is_empty());
+        assert_eq!(s.titles[1].chapter_names, ["The \"Start\""]);
+        assert!(s.to_json().contains(r#""chapter_names":["The \"Start\""]"#));
+        assert_eq!((s.menu, s.main_title), (clean.menu, clean.main_title));
+    }
+
+    #[test]
+    fn a_film_with_empty_menu_tables_has_no_menu() {
+        let d = disc(chain(0, false, 0, &[jump_title(1)], &[]), &[(0x82, chain(0, true, 0, &[], &[]))], vec![0; 2048],
+                     &[chain(9, true, 0, &[], &[])]);
+        let s = read_dvd(&d).unwrap().unwrap();
+        assert_eq!((s.menu, s.main_title, s.titles[0].class), (false, Some(1), Class::Main));
+    }
+
+    #[test]
+    fn backup_tables_stand_in_for_damaged_ones() {
+        let good = read_dvd(&odd_disc()).unwrap().unwrap();
+        for damage in 0..3 {
+            let mut d = odd_disc();
+            for i in [0, 2] {
+                let (name, data) = d.files[i].clone();
+                d.files.push((name.replace("IFO", "BUP"), data));
+                match damage {
+                    0 => d.files[i].1.fill(0),
+                    1 => d.files[i].1.truncate(2048),
+                    _ => d.files[i].0 = "gone".into(),
+                }
+            }
+            let s = read_dvd(&d).unwrap().unwrap();
+            assert_eq!((s.titles, s.main_title), (good.titles.clone(), good.main_title));
+        }
+    }
+
+    #[test]
+    fn junk_tables_dont_panic_or_hang() {
+        let base = odd_disc();
+        for seed in 0..400u32 {
+            let mut d = odd_disc();
+            let mut x = seed.wrapping_mul(2654435761) | 1;
+            for f in 0..3 {
+                for _ in 0..12 {
+                    x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let len = base.files[f].1.len();
+                    let at = (x >> 8) as usize % len;
+                    if at >= 12 {
+                        d.files[f].1[at] = (x >> 3) as u8;
+                    }
+                }
+            }
+            let _ = read_dvd(&d);
+        }
+    }
+
+    #[test]
+    fn play_all_titles() {
+        let ep = |n: u32, from: u64| (n, 1300.0, (from..from + 4).collect::<Vec<u64>>());
+        let all = (1, 3900.0, (0..12).collect::<Vec<u64>>());
+        assert_eq!(play_alls(&[all.clone(), ep(2, 0), ep(3, 4), ep(4, 8)]), [1]);
+        // One film with a copy of itself, or with one scene as a title.
+        assert!(play_alls(&[all.clone(), (2, 3900.0, (0..12).collect()), ep(3, 0)]).is_empty());
+    }
+
+    #[test]
+    fn ultra_hd_pictures() {
+        assert_eq!(hevc_picture(0x81, 0x12, 0, false), "4K, HDR10");
+        assert_eq!(hevc_picture(0x81, 0x12, 0x40, false), "4K, HDR10+");
+        assert_eq!(hevc_picture(0x81, 0x12, 0, true), "4K, Dolby Vision");
+        assert_eq!(hevc_picture(0x81, 0x01, 0, false), "4K");
+        assert_eq!(hevc_picture(0x61, 0x12, 0, false), "HD, HDR10");
     }
 
     #[test]

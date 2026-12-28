@@ -1,0 +1,433 @@
+From eeec939a559ee663dc5dd0269250c0ccfac7c949 Mon Sep 17 00:00:00 2001
+From: BeamDisc <noreply@beamdisc>
+Date: Tue, 22 Dec 2026 13:42:59 -0600
+Subject: [PATCH] stream/disc_io: remember what was looked up; hide headers in
+ logs
+
+Disc libraries read the same tables and menu blocks over and over, and each
+step back took a new request (and usually a new connection). Pieces read
+after a jump are now kept (8 MiB at most) and shared between probing a disc
+and opening it, and a connection that only looked something up is moved
+instead of opening another.
+
+http-header-fields can hold a token: its values are no longer logged.
+---
+ input/cmd.c          |  18 ++++
+ player/command.c     |   5 +
+ stream/disc_io.c     | 233 ++++++++++++++++++++++++++++++++++++++++---
+ stream/stream_curl.c |   3 +
+ 4 files changed, 245 insertions(+), 14 deletions(-)
+
+diff --git a/input/cmd.c b/input/cmd.c
+index a9ca48f..732a245 100644
+--- a/input/cmd.c
++++ b/input/cmd.c
+@@ -578,6 +578,19 @@ static int get_arg_count(const struct mp_cmd_def *cmd)
+     return 0;
+ }
+ 
++// Whether argument n is a value for http-header-fields.
++static bool header_secret(struct mp_cmd *cmd, int n)
++{
++    for (int i = 0; i < n; i++) {
++        if (cmd->args[i].type->type != &m_option_type_string)
++            continue;
++        char *s = cmd->args[i].v.s;
++        if (s && strstr(s, "http-header-fields"))
++            return true;
++    }
++    return false;
++}
++
+ void mp_cmd_dump(struct mp_log *log, int msgl, char *header, struct mp_cmd *cmd)
+ {
+     if (!mp_msg_test(log, msgl))
+@@ -593,6 +606,11 @@ void mp_cmd_dump(struct mp_log *log, int msgl, char *header, struct mp_cmd *cmd)
+     for (int n = 0; n < cmd->nargs; n++) {
+         const char *argname = cmd->def->args[MPMIN(n, argc - 1)].name;
+         char *s = m_option_print(cmd->args[n].type, &cmd->args[n].v);
++        // Headers can hold a password or token, and logs get passed around.
++        if (s && header_secret(cmd, n)) {
++            talloc_free(s);
++            s = talloc_strdup(NULL, "<hidden>");
++        }
+         if (n)
+             mp_msg(log, msgl, ", ");
+         struct mpv_node node = {
+diff --git a/player/command.c b/player/command.c
+index a0cd0c3..a97bfd8 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -5149,6 +5149,11 @@ int mp_property_do(const char *name, int action, void *val,
+             break;
+         }
+         char *t = option_type.type ? m_option_print(&option_type, data) : NULL;
++        // Headers can hold a password or token, and logs get passed around.
++        if (t && strstr(name, "http-header-fields")) {
++            talloc_free(t);
++            t = talloc_strdup(NULL, "<hidden>");
++        }
+         MP_VERBOSE(ctx, "Set property: %s%s%s -> %d\n",
+                    name, t ? "=" : "", t ? t : "", r);
+         talloc_free(t);
+diff --git a/stream/disc_io.c b/stream/disc_io.c
+index f00ebd3..4811281 100644
+--- a/stream/disc_io.c
++++ b/stream/disc_io.c
+@@ -34,6 +34,9 @@
+ //  I6  There are at most MAX_CONNS nested streams. Each is checked like the
+ //      first (I5, range support), and must report exactly io->size, so a
+ //      server can't change the image size from one connection to the next.
++//  I7  Only whole blocks that were read without error are remembered, and
++//      only for the same URL, access flags and image size. A block's length
++//      is fixed by its position and io->size, never by the server.
+ 
+ #include <assert.h>
+ #include <inttypes.h>
+@@ -47,6 +50,7 @@
+ #include "common/msg.h"
+ #include "misc/bstr.h"
+ #include "misc/thread_tools.h"
++#include "osdep/timer.h"
+ #include "osdep/threads.h"
+ #include "stream.h"
+ #include "disc_io.h"
+@@ -67,8 +71,24 @@
+ // A connection is reused for a read up to this far ahead of its position;
+ // further away, another connection (or a new request) is cheaper.
+ #define REUSE_WINDOW (1 << 20)
++// A connection that has read less than this since its last jump was only
++// looking something up. It's moved for the next jump: that takes half the
++// round trips of opening another.
++#define LOOKUP_SIZE (512 * 1024)
++
++// The image is fetched in pieces of this size, and pieces read after a jump
++// are remembered (see struct memory).
++#define PIECE (32 * 1024)
++#define MAX_PIECES 256
++// After reading on for this long without a jump, it's the film being played:
++// not worth remembering, and it would push out what is.
++#define MAX_RUN (1 << 20)
++// How long the memory outlives the reader, so that probing a disc, opening it
++// and opening it again share one.
++#define MEMORY_KEEP_SEC 60
+ 
+ static_assert(MAX_IMAGE_SIZE / DISC_IO_BLOCK_SIZE < INT_MAX, "I1");
++static_assert(PIECE % DISC_IO_BLOCK_SIZE == 0 && PIECE <= MAX_CHUNK, "");
+ 
+ #if HAVE_LIBCURL
+ extern const stream_info_t stream_info_curl;
+@@ -78,8 +98,34 @@ extern const stream_info_t stream_info_ffmpeg;
+ struct conn {
+     struct stream *s;
+     uint64_t last_use;
++    uint64_t run;       // bytes read since its last jump
+ };
+ 
++// The pieces of an image that were read after a jump. Disc libraries read the
++// same tables and menu blocks again and again, and going back even a few
++// bytes takes a new request: over a slow connection, opening a disc spent
++// most of its time on repeats.
++struct memory {
++    // Fixed at creation.
++    char *url;
++    int flags;
++    uint64_t size;
++
++    // Guarded by memory_lock.
++    int refs;
++    double closed;      // when refs last fell to 0
++    uint64_t use_count;
++    int num;
++    struct piece {
++        uint64_t index; // position / PIECE
++        uint64_t last_use;
++        uint8_t *data;
++    } pieces[MAX_PIECES];
++};
++
++static mp_static_mutex memory_lock = MP_STATIC_MUTEX_INITIALIZER;
++static struct memory *last_memory; // guarded by memory_lock
++
+ struct disc_io {
+     struct mp_log *log;
+     mp_mutex lock;
+@@ -90,6 +136,10 @@ struct disc_io {
+     int num_conns;
+     uint64_t use_count;
+     uint64_t pos;       // read position of the DVD callbacks
++    uint64_t run_end;   // where the last fetched piece ended
++    uint64_t run;       // bytes fetched up to there without a jump
++    uint8_t *buf;       // PIECE bytes
++    struct memory *memory;
+ 
+     // How to open more connections like the first (I5).
+     struct mpv_global *global;
+@@ -177,6 +227,91 @@ fail:
+     return NULL;
+ }
+ 
++// Get the memory for an image: the last one if it's the same image and still
++// fresh, or else a new one.
++// Without a size, only a fresh one will do: NULL if there's none.
++static struct memory *memory_get(const char *url, int flags, uint64_t size)
++{
++    mp_mutex_lock(&memory_lock);
++    struct memory *m = last_memory;
++    if (m && !m->refs && mp_time_sec() - m->closed > MEMORY_KEEP_SEC) {
++        talloc_free(m);
++        last_memory = NULL;
++        m = NULL;
++    }
++    if (!size && (!m || m->flags != flags || strcmp(m->url, url))) {
++        mp_mutex_unlock(&memory_lock);
++        return NULL;
++    }
++    if (!m || (size && m->size != size) || m->flags != flags || strcmp(m->url, url)) {
++        // One that's in use is freed by its last user.
++        if (m && !m->refs)
++            talloc_free(m);
++        m = last_memory = talloc_zero(NULL, struct memory);
++        m->url = talloc_strdup(m, url);
++        m->flags = flags;
++        m->size = size;
++    }
++    m->refs++;
++    mp_mutex_unlock(&memory_lock);
++    return m;
++}
++
++static void memory_put(struct memory *m)
++{
++    mp_mutex_lock(&memory_lock);
++    m->closed = mp_time_sec();
++    if (!--m->refs && m != last_memory)
++        talloc_free(m);
++    mp_mutex_unlock(&memory_lock);
++}
++
++// Copy len bytes at offset of a piece to buf if the piece is known.
++static bool memory_read(struct memory *m, uint64_t index, void *buf,
++                        size_t offset, size_t len)
++{
++    assert(offset + len <= PIECE);
++    bool found = false;
++    mp_mutex_lock(&memory_lock);
++    for (int n = 0; n < m->num && !found; n++) {
++        struct piece *p = &m->pieces[n];
++        if (p->index == index) {
++            p->last_use = ++m->use_count;
++            memcpy(buf, p->data + offset, len);
++            found = true;
++        }
++    }
++    mp_mutex_unlock(&memory_lock);
++    return found;
++}
++
++// Remember a piece (PIECE bytes at data), in place of the one that went
++// unused the longest if there's no room.
++static void memory_add(struct memory *m, uint64_t index, const uint8_t *data)
++{
++    mp_mutex_lock(&memory_lock);
++    struct piece *p = NULL;
++    for (int n = 0; n < m->num && !p; n++) {
++        if (m->pieces[n].index == index)
++            p = &m->pieces[n]; // another reader was faster
++    }
++    if (!p && m->num < MAX_PIECES) {
++        p = &m->pieces[m->num];
++        p->data = talloc_size(m, PIECE);
++        m->num++;
++    } else if (!p) {
++        p = &m->pieces[0];
++        for (int n = 1; n < m->num; n++) {
++            if (m->pieces[n].last_use < p->last_use)
++                p = &m->pieces[n];
++        }
++    }
++    p->index = index;
++    p->last_use = ++m->use_count;
++    memcpy(p->data, data, PIECE);
++    mp_mutex_unlock(&memory_lock);
++}
++
+ struct disc_io *disc_io_open(struct stream *owner, const char *url, bool quiet)
+ {
+     if (!owner || !disc_io_is_remote(url))
+@@ -202,6 +337,16 @@ struct disc_io *disc_io_open(struct stream *owner, const char *url, bool quiet)
+     io->url = talloc_strdup(io, url);
+     io->flags = STREAM_READ | origin;
+ 
++    // Known from a moment ago (probing, or the same disc opened again): the
++    // first read that isn't remembered connects, and checks the size (I6).
++    io->memory = memory_get(url, io->flags, 0);
++    if (io->memory) {
++        io->size = io->memory->size;
++        io->buf = talloc_zero_size(io, PIECE);
++        mp_mutex_init(&io->lock);
++        return io;
++    }
++
+     int64_t size = -1;
+     struct stream *s = open_conn(io, quiet, &size);
+     if (!s)
+@@ -218,6 +363,8 @@ struct disc_io *disc_io_open(struct stream *owner, const char *url, bool quiet)
+     io->size = size;
+     io->conns[0] = (struct conn){ .s = s };
+     io->num_conns = 1;
++    io->buf = talloc_zero_size(io, PIECE);
++    io->memory = memory_get(url, io->flags, io->size);
+     mp_mutex_init(&io->lock);
+     return io;
+ 
+@@ -232,12 +379,14 @@ void disc_io_close(struct disc_io *io)
+         return;
+     for (int n = 0; n < io->num_conns; n++)
+         free_stream(io->conns[n].s);
++    memory_put(io->memory);
+     mp_mutex_destroy(&io->lock);
+     talloc_free(io);
+ }
+ 
+ // Choose the connection for a read at pos. The caller must hold io->lock.
+-static struct stream *pick_conn(struct disc_io *io, uint64_t pos)
++// Returns NULL if there's none.
++static struct conn *pick_conn(struct disc_io *io, uint64_t pos)
+ {
+     // A connection at or just before pos continues without a new request.
+     int best = -1;
+@@ -253,7 +402,13 @@ static struct stream *pick_conn(struct disc_io *io, uint64_t pos)
+         }
+     }
+ 
+-    // Otherwise, open another connection while there's room (I6); if that
++    // Otherwise, move one that only looked something up.
++    for (int n = 0; best < 0 && n < io->num_conns; n++) {
++        if (io->conns[n].run < LOOKUP_SIZE)
++            best = n;
++    }
++
++    // Or else open another connection while there's room (I6); if that
+     // fails, fall back to reusing the least recently used one.
+     if (best < 0 && io->num_conns < MAX_CONNS) {
+         int64_t size = -1;
+@@ -268,6 +423,8 @@ static struct stream *pick_conn(struct disc_io *io, uint64_t pos)
+         }
+     }
+     if (best < 0) {
++        if (!io->num_conns)
++            return NULL;
+         best = 0;
+         for (int n = 1; n < io->num_conns; n++) {
+             if (io->conns[n].last_use < io->conns[best].last_use)
+@@ -276,25 +433,26 @@ static struct stream *pick_conn(struct disc_io *io, uint64_t pos)
+     }
+ 
+     io->conns[best].last_use = ++io->use_count;
+-    return io->conns[best].s;
++    return &io->conns[best];
+ }
+ 
+-// Read len bytes at pos into buf. The caller must hold io->lock. Returns the
+-// number of bytes read (fewer than len only at the end of the image), or -1.
+-static int64_t pread_locked(struct disc_io *io, void *buf, uint64_t len,
++// Fetch len bytes at pos into buf from the server, all of them or -1. The
++// caller must hold io->lock and have checked that they're in the image (I2).
++static int64_t fetch_locked(struct disc_io *io, void *buf, uint64_t len,
+                             uint64_t pos)
+ {
+-    if (pos > io->size)
+-        return -1;
+-    len = MPMIN(len, io->size - pos); // I2: no overflow, pos <= size
+-    if (!len)
+-        return 0;
+-    if (!buf)
+-        return -1;
++    assert(pos <= io->size && len <= io->size - pos);
+ 
+-    struct stream *s = pick_conn(io, pos);
++    struct conn *conn = pick_conn(io, pos);
++    if (!conn)
++        return -1;
++    struct stream *s = conn->s;
++    int64_t from = stream_tell(s);
++    if (from < 0 || pos < (uint64_t)from || pos - from > REUSE_WINDOW)
++        conn->run = 0;
+     if (!stream_seek(s, pos))
+         return -1;
++    conn->run += len;
+ 
+     uint64_t done = 0;
+     while (done < len) {
+@@ -319,6 +477,53 @@ static int64_t pread_locked(struct disc_io *io, void *buf, uint64_t len,
+     return done;
+ }
+ 
++// Read len bytes at pos into buf. The caller must hold io->lock. Returns the
++// number of bytes read (fewer than len only at the end of the image), or -1.
++static int64_t pread_locked(struct disc_io *io, void *buf, uint64_t len,
++                            uint64_t pos)
++{
++    if (pos > io->size)
++        return -1;
++    len = MPMIN(len, io->size - pos); // I2: no overflow, pos <= size
++    if (!len)
++        return 0;
++    if (!buf)
++        return -1;
++
++    uint64_t done = 0;
++    while (done < len) {
++        uint64_t at = pos + done;
++        uint64_t index = at / PIECE;
++        uint64_t start = index * PIECE;
++        size_t offset = at - start;
++        size_t part = MPMIN(len - done, PIECE - offset);
++        uint8_t *dst = (uint8_t *)buf + done;
++
++        if (!memory_read(io->memory, index, dst, offset, part)) {
++            // Reading on from the last piece goes straight through once it's
++            // clear that it's playback; the rest is fetched as whole pieces.
++            bool jump = at != io->run_end && start != io->run_end;
++            if (jump)
++                io->run = 0;
++            if (!jump && io->run >= MAX_RUN) {
++                if (fetch_locked(io, dst, part, at) < 0)
++                    return -1;
++                io->run_end = at + part;
++            } else {
++                size_t piece = MPMIN(PIECE, io->size - start); // I7
++                if (fetch_locked(io, io->buf, piece, start) < 0)
++                    return -1;
++                memory_add(io->memory, index, io->buf);
++                memcpy(dst, io->buf + offset, part);
++                io->run += piece;
++                io->run_end = start + piece;
++            }
++        }
++        done += part;
++    }
++    return done;
++}
++
+ int disc_io_dvd_seek(struct disc_io *io, uint64_t pos)
+ {
+     if (!io)
+diff --git a/stream/stream_curl.c b/stream/stream_curl.c
+index d1a9370..24d0e96 100644
+--- a/stream/stream_curl.c
++++ b/stream/stream_curl.c
+@@ -691,6 +691,9 @@ static int debug_callback(CURL *handle, curl_infotype type, char *data, size_t s
+     default:                  return 0;
+     }
+     bstr msg = bstr_strip_linebreaks((bstr){data, size});
++    // Logs get passed around: leave out passwords and tokens.
++    if (type == CURLINFO_HEADER_OUT && p->headers)
++        msg = bstr0("<request with custom headers: hidden>");
+     MP_TRACE(p, "%s%.*s\n", prefix, BSTR_P(msg));
+     return 0;
+ }
+-- 
+2.54.0.windows.1
+

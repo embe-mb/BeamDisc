@@ -45,6 +45,7 @@ fi
 if [ ! -d libsrc/libbluray ]; then
   fetch_git libsrc/libbluray https://code.videolan.org/videolan/libbluray.git 9a9f9c7c10c911dcf5bb95548947b5047c72159d
   fetch_git libsrc/libbluray/contrib/libudfread https://code.videolan.org/videolan/libudfread.git 139a2194525f2745b98a98e4d8fa627d07440176
+  apply libsrc/libbluray "$P"/libbluray-*.patch
 fi
 # libplacebo: the Linux build only (Ubuntu 24.04's is too old for mpv 0.42).
 if [ ! -d libsrc/libplacebo ]; then

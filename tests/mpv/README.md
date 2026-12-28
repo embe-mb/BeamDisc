@@ -23,4 +23,11 @@ the scripts inside it with:
 | `test_raw.sh` | Malformed HTTP requests to the server |
 | `reset_repro.*` | The libdvdnav restart bug the libdvdnav patch fixes |
 | `dvdsub_fuzz/` | ASan/UBSan fuzzing of the patched dvdsub decoder; `seeds.bin` holds subtitle packets you extract from your own disc (4-byte length, then the packet) |
+| `bluray_fuzz/files.sh` | ASan/UBSan: randomly damaged playlist, clip, BDJO and movie object files |
+| `bluray_fuzz/discs.sh` | ASan/UBSan: whole discs with randomly damaged menu data and Java programs, played with the bundled Java. Set `KINDS` (`none nav index bdjo jarraw jarres class assets`), `SEEDS`, `T`, `P` |
 | `bench_*.sh` | Library scan speed on a synthetic 20,000-disc library |
+
+`bluray_fuzz/` runs in the `beamdisc-linux-build` image with `/fuzz` (that folder),
+`/bl` (the patched libbluray), `/work` (the volume `beamdisc-linux-work`),
+`/jre` (`build/jre/linux`), `/jars` (`build/jars`), `/out`, and the `BDMV`
+folders of your own discs under `/discs` (`a` and `b` for `discs.sh`).

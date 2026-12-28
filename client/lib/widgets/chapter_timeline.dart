@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -13,6 +16,8 @@ class ChapterTimeline extends StatefulWidget {
     required this.duration,
     required this.chapters,
     required this.onSeek,
+    this.names = const [],
+    this.onHold,
     this.height = 28,
     this.thickness = 4,
     this.color = Colors.white,
@@ -28,6 +33,14 @@ class ChapterTimeline extends StatefulWidget {
   /// Where each chapter starts (the first is usually zero). Empty: one segment.
   final List<Duration> chapters;
   final ValueChanged<Duration> onSeek;
+
+  /// The chapters' names, where the disc gives them (see [nameOf]).
+  final List<String> names;
+
+  /// True when a finger or mouse button goes down on the bar, false when it
+  /// lifts: whatever shows the bar must keep it there in between, moving or
+  /// not.
+  final ValueChanged<bool>? onHold;
 
   /// Height of the touch/hover area; the bar is drawn in its middle.
   final double height;
@@ -53,6 +66,10 @@ class ChapterTimeline extends StatefulWidget {
     return chapters.isEmpty ? -1 : (i < 0 ? 0 : i);
   }
 
+  /// The name of chapter [i] (0-based), or null when the disc gives none.
+  static String? nameOf(List<String> names, int i) =>
+      i >= 0 && i < names.length && names[i].isNotEmpty ? names[i] : null;
+
   static String formatTime(Duration d) {
     final h = d.inHours, m = d.inMinutes % 60, s = d.inSeconds % 60;
     String two(int n) => n.toString().padLeft(2, '0');
@@ -67,6 +84,21 @@ class _ChapterTimelineState extends State<ChapterTimeline> {
   double? _hoverX; // mouse over the bar
   double? _dragX; // finger or mouse button down
   bool _focused = false;
+  bool _held = false;
+
+  void _hold(bool down) {
+    if (down == _held) return;
+    _held = down;
+    widget.onHold?.call(down);
+  }
+
+  @override
+  void dispose() {
+    // Taken away under the finger (the disc went to a menu).
+    final told = widget.onHold;
+    if (_held && told != null) scheduleMicrotask(() => told(false));
+    super.dispose();
+  }
 
   double get _ms => widget.duration.inMilliseconds.toDouble();
 
@@ -94,10 +126,21 @@ class _ChapterTimelineState extends State<ChapterTimeline> {
 
       Widget bar = MouseRegion(
         cursor: SystemMouseCursors.click,
-        onHover: (e) => setState(() => _hoverX = e.localPosition.dx),
+        onHover: (e) {
+          // Android reports a touch as a hover first, and never as leaving:
+          // the tag stayed behind after the finger lifted.
+          if (e.kind != PointerDeviceKind.mouse && e.kind != PointerDeviceKind.stylus) return;
+          setState(() => _hoverX = e.localPosition.dx);
+        },
         onExit: (_) => setState(() => _hoverX = null),
-        child: GestureDetector(
+        child: Listener(
+          onPointerDown: (_) => _hold(true),
+          onPointerUp: (_) => _hold(false),
+          onPointerCancel: (_) => _hold(false),
+          child: GestureDetector(
           behavior: HitTestBehavior.opaque,
+          // The tag shows from the first touch, before the finger moves.
+          onHorizontalDragDown: (e) => setState(() => _dragX = e.localPosition.dx),
           onHorizontalDragStart: (e) => setState(() => _dragX = e.localPosition.dx),
           onHorizontalDragUpdate: (e) => setState(() => _dragX = e.localPosition.dx),
           onHorizontalDragEnd: (_) {
@@ -118,10 +161,11 @@ class _ChapterTimelineState extends State<ChapterTimeline> {
                 color: widget.color,
                 trackColor: widget.trackColor ?? widget.color.withValues(alpha: 0.3),
                 showThumb: active || _dragX != null,
-                highlightX: _hoverX ?? _dragX,
+                highlightX: _dragX ?? _hoverX,
               ),
             ),
           ),
+        ),
         ),
       );
 
@@ -155,28 +199,55 @@ class _ChapterTimelineState extends State<ChapterTimeline> {
   Widget _tag(double x, double width) {
     final t = _timeAt(x, width);
     final ch = ChapterTimeline.chapterAt(widget.chapters, t);
+    final name = ChapterTimeline.nameOf(widget.names, ch);
     final s = widget.tagScale;
-    final label = ch >= 0 ? 'Chapter ${ch + 1}' : null;
-    final tagW = 120.0 * s;
+    final number = ch >= 0 ? 'Chapter ${ch + 1}' : null;
+    final time = ChapterTimeline.formatTime(t);
     return Positioned(
-      left: (x - tagW / 2).clamp(0, width - tagW),
+      left: 0,
+      right: 0,
       bottom: widget.height - 2,
-      width: tagW,
+      height: 80 * s,
       child: IgnorePointer(
-        child: Center(
+        child: CustomSingleChildLayout(
+          delegate: _TagPlace(x),
           child: Container(
+            constraints: BoxConstraints(maxWidth: 280 * s),
             padding: EdgeInsets.symmetric(horizontal: 10 * s, vertical: 5 * s),
             decoration: BoxDecoration(color: const Color(0xE6202020), borderRadius: BorderRadius.circular(6 * s)),
             child: Column(mainAxisSize: MainAxisSize.min, children: [
-              if (label != null)
-                Text(label, style: TextStyle(color: Colors.white, fontSize: 13 * s, fontWeight: FontWeight.w600)),
-              Text(ChapterTimeline.formatTime(t), style: TextStyle(color: Colors.white70, fontSize: 12 * s)),
+              if (name != null || number != null)
+                Text(name ?? number!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: Colors.white, fontSize: 13 * s, fontWeight: FontWeight.w600)),
+              Text(name != null ? '$number · $time' : time,
+                  maxLines: 1, style: TextStyle(color: Colors.white70, fontSize: 12 * s)),
             ]),
           ),
         ),
       ),
     );
   }
+}
+
+/// Sits the tag on the bar, centred on the cursor but never past the ends.
+class _TagPlace extends SingleChildLayoutDelegate {
+  _TagPlace(this.x);
+
+  final double x;
+
+  @override
+  BoxConstraints getConstraintsForChild(BoxConstraints constraints) => constraints.loosen();
+
+  @override
+  Offset getPositionForChild(Size size, Size child) {
+    final room = size.width - child.width;
+    return Offset((x - child.width / 2).clamp(0, room > 0 ? room : 0), size.height - child.height);
+  }
+
+  @override
+  bool shouldRelayout(_TagPlace o) => o.x != x;
 }
 
 class _TimelinePainter extends CustomPainter {

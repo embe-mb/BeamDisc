@@ -1,0 +1,32 @@
+From 83418016a33544b6361dcdf7c9868b412019b148 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Sun, 27 Dec 2026 13:06:53 -0600
+Subject: [PATCH] player: set the number locale instead of refusing to start
+
+Java sets the process's locale from the environment when a Blu-ray's menus
+start it. The next mpv_create() then returned NULL.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ player/main.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/player/main.c b/player/main.c
+index 2fbb19d..9149d89 100644
+--- a/player/main.c
++++ b/player/main.c
+@@ -259,6 +259,11 @@ static bool check_locale(void)
+ 
+ struct MPContext *mp_create(void)
+ {
++    // A library may have changed it since the application set it (Java does,
++    // for a Blu-ray's menus).
++    if (!check_locale())
++        setlocale(LC_NUMERIC, "C");
++
+     if (!check_locale()) {
+         // Normally, we never print anything (except if the "terminal" option
+         // is enabled), so this is an exception.
+-- 
+2.54.0.windows.1
+

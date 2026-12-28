@@ -153,6 +153,10 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
   mpv_set_option_string(self->handle, "video-sync", "audio");
   // Causes frame drops with `pulse` audio output. (SlotSun/dart_simple_live#42)
   // mpv_set_option_string(self->handle, "video-timing-offset", "0");
+  // BeamDisc: frames are drawn as soon as mpv hands them over (texture_gl.cc),
+  // which is this long before they are due: about what Flutter then takes to
+  // get one on the screen. mpv's own 0.05 would show them early.
+  mpv_set_option_string(self->handle, "video-timing-offset", "0.025");
   gboolean hardware_acceleration_supported = FALSE;
   // Why an output is drawn in S/W, said in the log
   const gchar* software_reason = "hardware acceleration is off";
@@ -398,6 +402,9 @@ void video_output_set_size(VideoOutput* self, gint64 width, gint64 height) {
     self->width = CLAMP(width, 0, SW_RENDERING_MAX_WIDTH);
     self->height = CLAMP(height, 0, SW_RENDERING_MAX_HEIGHT);
   }
+  // BeamDisc: a still picture (a disc's menu) has no next frame to pick the
+  // new size up, so ask for one.
+  video_output_request_frame(self);
 }
 
 mpv_render_context* video_output_get_render_context(VideoOutput* self) {

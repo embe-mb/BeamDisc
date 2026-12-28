@@ -10,7 +10,10 @@ import '../metadata/tmdb.dart';
 import '../settings.dart';
 import '../titles.dart';
 import '../tracks.dart';
+import '../posters.dart';
+import '../widgets/poster_dialog.dart';
 import '../widgets/disc_case.dart';
+import '../widgets/tech_badges.dart';
 import 'player.dart';
 
 /// Start a disc. [fast] goes straight to the main film; otherwise the disc
@@ -34,7 +37,7 @@ Future<void> playDisc(BuildContext context, BeamDiscApi api, Disc d,
           resume: resume)));
 }
 
-/// BeamDisc plays decrypted backups. An image still carrying CSS shows its
+/// BeamDisc plays decrypted backups. One still carrying CSS or AACS shows its
 /// menus but can't play its titles, so say so before opening it.
 Future<bool> _confirmEncrypted(BuildContext context, Disc d) async {
   final go = await showDialog<bool>(
@@ -42,7 +45,8 @@ Future<bool> _confirmEncrypted(BuildContext context, Disc d) async {
     builder: (c) => AlertDialog(
       icon: const Icon(Icons.lock_outline),
       title: const Text('This disc is still encrypted'),
-      content: Text('"${d.displayTitle}" was backed up without removing the DVD copy protection (CSS). '
+      content: Text('"${d.displayTitle}" was backed up without removing the '
+          '${d.kind.isBluray ? 'Blu-ray copy protection (AACS)' : 'DVD copy protection (CSS)'}. '
           'BeamDisc plays decrypted backups only: its menus may appear, but the movie and '
           'extras will have no picture or sound.\n\n'
           'Back up the disc again with the protection removed, then rescan.'),
@@ -76,7 +80,7 @@ class DiscPage extends StatefulWidget {
   State<DiscPage> createState() => _DiscPageState();
 }
 
-enum _Action { identify, edit, refresh, clear }
+enum _Action { identify, edit, poster, refresh, clear }
 
 class _DiscPageState extends State<DiscPage> {
   final _structures = <String, DiscStructure?>{};
@@ -196,6 +200,13 @@ class _DiscPageState extends State<DiscPage> {
         _refresh();
       });
 
+  /// The other discs that share [d]'s details and poster: a film's are every
+  /// disc's; a show's, the season's discs'.
+  List<Disc> _alsoFor() => [
+        for (final x in _discs)
+          if (x.id != d.id && (!g.tv || x.set?.season == d.set?.season)) x
+      ];
+
   Future<void> _action(_Action a) async {
     switch (a) {
       case _Action.identify:
@@ -212,14 +223,16 @@ class _DiscPageState extends State<DiscPage> {
         }
         tmdb.close();
       case _Action.edit:
-        // A film's details are every disc's; a show's, the season's discs'.
-        final also = [
-          for (final x in _discs)
-            if (x.id != d.id && (!g.tv || x.set?.season == d.set?.season)) x
-        ];
+        final also = _alsoFor();
         final saved = await showDialog<bool>(
             context: context, builder: (_) => _EditDialog(api: widget.api, disc: d, also: also));
         if (saved == true) _refresh();
+      case _Action.poster:
+        final changed = await showDialog<bool>(
+            context: context,
+            builder: (_) =>
+                PosterDialog(api: widget.api, discs: [d, ..._alsoFor()], canPickFile: widget.ui != UiMode.tv));
+        if (changed == true) _refresh();
       case _Action.refresh:
         final tmdb = await tmdbClient();
         final id = m.tmdb;
@@ -350,14 +363,15 @@ class _DiscPageState extends State<DiscPage> {
         aspectRatio: 2 / 3,
         child: Container(
           decoration: BoxDecoration(
-            color: d.kind == DiscKind.bluray ? const Color(0xFF0B3D91) : const Color(0xFF16181D),
+            color: d.kind.isBluray ? const Color(0xFF0B3D91) : const Color(0xFF16181D),
             borderRadius: BorderRadius.circular(8),
             boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 24, offset: Offset(0, 8))],
           ),
           clipBehavior: Clip.antiAlias,
-          child: m.poster == null
+          child: !m.hasPoster
               ? _blankCover()
-              : Image.network(tmdbImage(m.poster!, size: 'w500'),
+              : Image(
+                  image: posterImage(m, size: 'w500')!,
                   fit: BoxFit.cover,
                   frameBuilder: _fadeIn,
                   errorBuilder: (_, __, ___) => _blankCover()),
@@ -367,7 +381,7 @@ class _DiscPageState extends State<DiscPage> {
   /// The cover until there's a poster: the case's format banner, the disc,
   /// and the title.
   Widget _blankCover() {
-    final blu = d.kind == DiscKind.bluray;
+    final blu = d.kind.isBluray;
     return LayoutBuilder(builder: (context, c) {
       final w = c.maxWidth;
       return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -411,7 +425,7 @@ class _DiscPageState extends State<DiscPage> {
         ),
       const SizedBox(height: 10),
       Wrap(spacing: 14, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
-        _formatBadge(),
+        for (final (kind, encrypted) in g.formats) FormatTag(kind, encrypted: encrypted, size: 13),
         if (g.multi) _setBadge(),
         for (final f in facts) Text(f, style: t.textTheme.titleMedium?.copyWith(color: Colors.white70)),
         if (m.rating != null)
@@ -430,6 +444,10 @@ class _DiscPageState extends State<DiscPage> {
       if (m.genres != null) ...[
         const SizedBox(height: 8),
         Text(m.genres!, style: t.textTheme.bodyMedium?.copyWith(color: Colors.white54)),
+      ],
+      if (_structure case final s?) ...[
+        const SizedBox(height: 16),
+        TechBadges(badgesFor(s, _mainOf(s))),
       ],
       const SizedBox(height: 22),
       _buttons(t),
@@ -462,7 +480,7 @@ class _DiscPageState extends State<DiscPage> {
           Padding(
             padding: const EdgeInsets.only(bottom: 6),
             child: Text.rich(TextSpan(children: [
-              TextSpan(text: '$label  ', style: const TextStyle(color: Colors.white54, fontWeight: FontWeight.w600)),
+              TextSpan(text: '$label  ', style: const TextStyle(color: Colors.white38, fontWeight: FontWeight.w600)),
               TextSpan(text: value, style: const TextStyle(color: Colors.white70)),
             ])),
           ),
@@ -530,6 +548,9 @@ class _DiscPageState extends State<DiscPage> {
               leading: Icon(Icons.search), title: Text('Identify…'), subtitle: Text('Find the film on TMDB'))),
           const PopupMenuItem(value: _Action.edit, child: ListTile(
               leading: Icon(Icons.edit_outlined), title: Text('Edit metadata…'))),
+          const PopupMenuItem(value: _Action.poster, child: ListTile(
+              leading: Icon(Icons.image_outlined), title: Text('Change poster…'),
+              subtitle: Text('Use your own picture'))),
           if (m.tmdb != null)
             const PopupMenuItem(value: _Action.refresh, child: ListTile(
                 leading: Icon(Icons.refresh), title: Text('Refresh from TMDB'))),
@@ -559,21 +580,11 @@ class _DiscPageState extends State<DiscPage> {
             style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700, letterSpacing: 0.5)),
       );
 
-  Widget _formatBadge([DiscKind? kind]) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-        decoration: BoxDecoration(
-          color: (kind ?? g.kind) == DiscKind.bluray ? const Color(0xFF1E6AE0) : const Color(0xFF3A3D46),
-          borderRadius: BorderRadius.circular(4),
-        ),
-        child: Text((kind ?? g.kind).label,
-            style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w800, letterSpacing: 1.5)),
-      );
-
-  /// The longest main title of [s], the film or the longest episode.
+  /// The main feature of [s]: the film, or the longest episode. Null when
+  /// the disc has none (a disc of extras).
   static DiscTitle? _mainOf(DiscStructure? s) {
-    final mains = s?.titles.where((x) => x.cls == TitleClass.main).toList() ?? <DiscTitle>[];
-    mains.sort((a, b) => b.seconds.compareTo(a.seconds));
-    return mains.firstOrNull;
+    final m = s?.mainTitle;
+    return m?.cls == TitleClass.main ? m : null;
   }
 
   /// The title's discs, each with its own play buttons; a show's in a tab
@@ -636,11 +647,7 @@ class _DiscPageState extends State<DiscPage> {
               style: t.textTheme.titleMedium?.copyWith(color: Colors.white, fontWeight: FontWeight.w600)),
         ),
         const SizedBox(width: 10),
-        _formatBadge(x.kind),
-        if (x.encrypted) ...[
-          const SizedBox(width: 8),
-          const Icon(Icons.lock_outline, size: 16, color: Color(0xFFFFB74D)),
-        ],
+        FormatTag(x.kind, encrypted: x.encrypted, size: 12),
       ]),
       const SizedBox(height: 4),
       Text(facts, style: t.textTheme.bodySmall?.copyWith(color: Colors.white54)),
@@ -689,39 +696,52 @@ class _DiscPageState extends State<DiscPage> {
   Widget _discInfo(ThemeData t, bool wide) {
     final d = _sel;
     final s = _structure;
-    final mains = s?.titles.where((x) => x.cls == TitleClass.main).toList() ?? <DiscTitle>[];
-    mains.sort((a, b) => b.seconds.compareTo(a.seconds));
-    final main = mains.firstOrNull;
+    final main = _mainOf(s);
     final extras = s?.titles.where((x) => x.cls == TitleClass.extra).length ?? 0;
     final games = s?.titles.where((x) => x.cls == TitleClass.interactive).length ?? 0;
     final counts = [if (extras > 0) '$extras extras', if (games > 0) '$games interactive'].join(', ');
     String langs(List<DiscTrack> tr) {
-      final names = <String>[];
+      final names = <String>{};
       for (final x in tr) {
-        final n = languageName(x.lang);
-        final note = x.note == 'commentary' ? '$n (commentary)' : n;
-        if (!names.contains(note)) names.add(note);
+        final note = noteLabel(x.note)?.toLowerCase();
+        names.add([
+          if (x.lang.isNotEmpty) languageName(x.lang) else if (x.sound.isEmpty) 'No language given',
+          if (x.sound.isNotEmpty) x.sound,
+          if (note != null) '($note)',
+        ].join(' '));
       }
       return names.isEmpty ? 'None' : names.join(', ');
     }
 
+    final picture = [if (main != null && main.standard.isNotEmpty) main.standard, if (main?.aspect != null) main!.aspect!].join(', ');
+
+    final told = main != null && s!.report.isNotEmpty;
     final rows = <(String, String)>[
       ('Format', switch (d.kind) {
         DiscKind.bluray => 'Blu-ray',
+        DiscKind.uhd => '4K Ultra HD Blu-ray',
         DiscKind.dvdVideo => 'DVD-Video',
         DiscKind.dvdAudio => 'DVD-Audio',
         DiscKind.unknown => 'Unknown',
       }),
       ('Stored as', d.isFolder ? 'Disc folder' : 'ISO image'),
-      if (d.size != null) ('Size', '${(d.size! / 1e9).toStringAsFixed(2)} GB'),
+      if ((d.size ?? s?.bytes ?? 0) case final n when n > 0) ('Size', '${(n / 1e9).toStringAsFixed(2)} GB'),
+      if (s != null && s.disc.isNotEmpty) ('Disc type', s.disc),
       ('Location', d.path),
       if (main != null) ('Main feature', '${_runtime((main.seconds / 60).round())}'
           '${s!.isBluray ? ' · playlist ${main.n.toString().padLeft(5, '0')}' : ' · title ${main.n}'}'),
       if (s != null) ('Titles', '${s.titles.length}${counts.isEmpty ? '' : ' ($counts)'}'),
-      if (main != null) ('Audio', langs(main.audio)),
-      if (main != null) ('Subtitles', langs(main.subs)),
+      // The report below says all this, and more.
+      if (picture.isNotEmpty && !told) ('Picture', picture),
+      if (main != null && !told) ('Audio', langs(main.audio)),
+      if (main != null && !told) ('Subtitles', langs(main.subs)),
+      if (main != null && main.captions) ('Closed captions', 'Yes'),
+      if (s != null && s.regions.isNotEmpty) ('Region', s.regions.join(', ')),
       ('Added', _date(d.added)),
-      if (d.encrypted) ('Protection', 'Still CSS-encrypted: back it up again without the protection'),
+      if (s != null && !s.hasMenu) ('Menu', 'None: the disc only plays'),
+      if (d.encrypted)
+        ('Protection', 'Still encrypted (${d.kind.isBluray ? 'AACS' : 'CSS'}): '
+            'back it up again without the protection'),
     ];
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Text(g.multi ? 'About ${[if (d.seasonLabel != null && d.discLabel != null) d.seasonLabel!, _discName(d, _discs.indexOf(d))].join(' · ')}' : 'Disc',
@@ -732,14 +752,7 @@ class _DiscPageState extends State<DiscPage> {
         padding: const EdgeInsets.all(16),
         decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.05), borderRadius: BorderRadius.circular(10)),
         child: Column(children: [
-          for (final (k, v) in rows)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 5),
-              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                SizedBox(width: wide ? 150 : 110, child: Text(k, style: const TextStyle(color: Colors.white54))),
-                Expanded(child: SelectableText(v, style: const TextStyle(color: Colors.white))),
-              ]),
-            ),
+          for (final (k, v) in rows) _infoRow(k, v, wide ? 150 : 110),
           if (s == null)
             const Padding(
               padding: EdgeInsets.only(top: 6),
@@ -747,7 +760,75 @@ class _DiscPageState extends State<DiscPage> {
             ),
         ]),
       ),
+      if (told) ...[
+        const SizedBox(height: 24),
+        Text('Technical information', style: t.textTheme.titleLarge?.copyWith(color: Colors.white, fontWeight: FontWeight.w600)),
+        const SizedBox(height: 4),
+        Text('The main feature, read from the video and sound themselves.', style: t.textTheme.bodySmall?.copyWith(color: Colors.white54)),
+        const SizedBox(height: 12),
+        for (final (name, lines) in _reportParts(s.report)) _reportPart(d.id, name, lines, wide),
+      ],
     ]);
+  }
+
+  static Widget _infoRow(String k, String v, double w) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 5),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          SizedBox(width: w, child: Text(k, style: const TextStyle(color: Colors.white54))),
+          const SizedBox(width: 8),
+          Expanded(child: SelectableText(v, style: const TextStyle(color: Colors.white))),
+        ]),
+      );
+
+  /// The report's parts with languages by name, and the subtitles, which
+  /// have a line or two each, together in one.
+  static List<(String, List<(String, String)>)> _reportParts(List<(String, List<(String, String)>)> report) {
+    final out = <(String, List<(String, String)>)>[];
+    final text = <(String, String)>[];
+    for (final (name, lines) in report) {
+      final said = [
+        for (final (k, v) in lines) (k, k == 'Language' ? languageName(v) : k == 'Purpose' ? noteLabel(v) ?? v : v),
+      ];
+      if (name.startsWith('Text')) {
+        final of = Map.fromEntries([for (final (k, v) in said) MapEntry(k, v)]);
+        text.add((name == 'Text' ? 'Text #1' : name, [of['Language'] ?? 'No language given', of['Purpose'], of['Format']].nonNulls.join(' · ')));
+      } else {
+        out.add((name, said));
+      }
+    }
+    if (text.isNotEmpty) out.add(('Subtitles', text));
+    return out;
+  }
+
+  Widget _reportPart(String disc, String name, List<(String, String)> lines, bool wide) {
+    String? of(String k) => lines.where((l) => l.$1 == k).firstOrNull?.$2;
+    final summary = switch (name) {
+      'General' => [of('Duration'), of('Overall bit rate')],
+      'Subtitles' => ['${lines.length} track${lines.length == 1 ? '' : 's'}'],
+      'Video' => [of('Format'), of('Format profile'), of('Bit rate')],
+      _ => [of('Language'), of('Commercial name') ?? of('Format'), of('Channel(s)'), of('Bit rate'), of('Purpose')],
+    }.nonNulls.join(' · ');
+    return Container(
+      constraints: const BoxConstraints(maxWidth: 820),
+      margin: const EdgeInsets.only(bottom: 8),
+      child: Material(
+        color: Colors.white.withValues(alpha: 0.05),
+        borderRadius: BorderRadius.circular(10),
+        clipBehavior: Clip.antiAlias,
+        child: ExpansionTile(
+          key: ValueKey('report $disc $name'),
+          initiallyExpanded: name == 'General' || name == 'Video',
+          shape: const Border(),
+          collapsedShape: const Border(),
+          iconColor: Colors.white70,
+          collapsedIconColor: Colors.white54,
+          title: Text(name, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+          subtitle: Text(summary, style: const TextStyle(color: Colors.white54)),
+          childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+          children: [for (final (k, v) in lines) _infoRow(k, v, wide ? 240 : 130)],
+        ),
+      ),
+    );
   }
 
   static String _runtime(int minutes) {

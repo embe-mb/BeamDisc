@@ -1,0 +1,28 @@
+BeamDisc: do without the kernel's page of helpers for processors before ARMv7.
+Android kernels may leave it out, and only reading its version crashes then.
+
+--- a/src/hotspot/cpu/arm/vm_version_arm_32.cpp
++++ b/src/hotspot/cpu/arm/vm_version_arm_32.cpp
+@@ -34,7 +34,12 @@
+ #include "runtime/vm_version.hpp"
+ 
+ int  VM_Version::_stored_pc_adjustment = 4;
++#ifdef __ANDROID__
++// All that Android still runs on, whatever uname() says.
++int  VM_Version::_arm_arch             = 7;
++#else
+ int  VM_Version::_arm_arch             = 5;
++#endif
+ bool VM_Version::_is_initialized       = false;
+ int VM_Version::_kuser_helper_version  = 0;
+ 
+@@ -128,7 +133,9 @@
+   // use proper dmb instruction
+   get_os_cpu_info();
+ 
++#ifndef __ANDROID__
+   _kuser_helper_version = *(int*)KUSER_HELPER_VERSION_ADDR;
++#endif
+   // armv7 has the ldrexd instruction that can be used to implement cx8
+   // armv5 with linux >= 3.1 can use kernel helper routine
+   _supports_cx8 = (supports_ldrexd() || supports_kuser_cmpxchg64());

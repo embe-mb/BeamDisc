@@ -109,20 +109,28 @@ impl std::fmt::Display for AuthError {
 }
 
 /// Where a user stopped in a disc: the title (mpv edition) and seconds into
-/// it, of how long it is; when, in unix seconds.
+/// it, of how long it is; when, in unix seconds. And what they had on: the
+/// streams (ids inside the disc's files) of the sound and the subtitles, where
+/// 0 is subtitles off and None is not known.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Resume {
     pub title: u32,
     pub pos: u32,
     pub dur: u32,
     pub at: i64,
+    pub audio: Option<u16>,
+    pub sub: Option<u16>,
 }
 
 impl Resume {
     /// Checked values from a request: a sane title, a position inside a
     /// title of at most a day.
     pub fn new(title: u32, pos: u32, dur: u32) -> Option<Resume> {
-        (title <= 999 && dur > 0 && dur <= 86_400 && pos <= dur).then(|| Resume { title, pos, dur, at: now() })
+        (title <= 999 && dur > 0 && dur <= 86_400 && pos <= dur).then(|| Resume { title, pos, dur, at: now(), audio: None, sub: None })
+    }
+
+    pub fn with_tracks(self, audio: Option<u16>, sub: Option<u16>) -> Resume {
+        Resume { audio: audio.filter(|a| *a > 0), sub, ..self }
     }
 }
 
@@ -603,11 +611,17 @@ impl Accounts {
             fs::read_to_string(self.resume_file(user)).unwrap_or_default().lines()
                 .filter_map(|l| {
                     let f: Vec<&str> = l.split('\t').collect();
-                    let [d, t, p, du, at] = f[..] else { return None };
+                    // The tracks came later: older lines end after the time.
+                    let (d, t, p, du, at, audio, sub) = match f[..] {
+                        [d, t, p, du, at] => (d, t, p, du, at, "", ""),
+                        [d, t, p, du, at, audio, sub] => (d, t, p, du, at, audio, sub),
+                        _ => return None,
+                    };
                     if d.is_empty() || d.len() > 64 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return None;
                     }
-                    let mut r = Resume::new(t.parse().ok()?, p.parse().ok()?, du.parse().ok()?)?;
+                    let mut r = Resume::new(t.parse().ok()?, p.parse().ok()?, du.parse().ok()?)?
+                        .with_tracks(audio.parse().ok(), sub.parse().ok());
                     r.at = at.parse().ok()?;
                     Some((d.to_string(), r))
                 })
@@ -624,7 +638,9 @@ impl Accounts {
         self.with_resume(user, |r| r.clone())
     }
 
-    /// Remember where the user stopped (None: forget it).
+    /// Remember where the user stopped (None: forget it). Stopping partway
+    /// through a disc marked watched means it's being watched again, so the
+    /// mark goes: otherwise the new position would never be offered.
     pub fn set_resume(&self, user: &str, disc: &str, value: Option<Resume>) -> Result<(), AuthError> {
         if !crate::crypto::unhex(disc).is_some_and(|b| !b.is_empty() && b.len() <= 32) {
             return Err(AuthError::NotFound);
@@ -647,7 +663,11 @@ impl Accounts {
             }
             resume_text(r)
         });
-        write_atomic(&self.resume_file(user), &text).map_err(|_| AuthError::Io)
+        write_atomic(&self.resume_file(user), &text).map_err(|_| AuthError::Io)?;
+        if value.is_some() && self.watched_at(user, disc).is_some() {
+            self.set_watched(user, disc, false)?;
+        }
+        Ok(())
     }
 
     fn save_sessions(&self) -> io::Result<()> {
@@ -664,7 +684,14 @@ impl Accounts {
 
 fn resume_text(r: &HashMap<String, Resume>) -> String {
     let mut lines: Vec<String> =
-        r.iter().map(|(d, v)| format!("{d}\t{}\t{}\t{}\t{}", v.title, v.pos, v.dur, v.at)).collect();
+        r.iter().map(|(d, v)| {
+            let mut l = format!("{d}\t{}\t{}\t{}\t{}", v.title, v.pos, v.dur, v.at);
+            if v.audio.is_some() || v.sub.is_some() {
+                let id = |n: Option<u16>| n.map(|n| n.to_string()).unwrap_or_default();
+                l += &format!("\t{}\t{}", id(v.audio), id(v.sub));
+            }
+            l
+        }).collect();
     lines.sort();
     lines.join("\n")
 }
@@ -803,6 +830,24 @@ mod tests {
         // Watched to the end clears it; so does forgetting the disc.
         a2.set_watched(&u.id, "abcd", true).unwrap();
         assert!(a2.resume_at(&u.id, "abcd").is_none());
+        // Forgetting a position leaves the mark alone.
+        a2.set_resume(&u.id, "abcd", None).unwrap();
+        assert!(a2.watched_at(&u.id, "abcd").is_some());
+        // Watching it again: a new position takes the mark away, for good.
+        a2.set_watched(&u.id, "cafe", true).unwrap();
+        a2.set_resume(&u.id, "abcd", Resume::new(2, 300, 7200)).unwrap();
+        let a3 = Accounts::open(&d);
+        assert!(a3.watched_at(&u.id, "abcd").is_none());
+        assert_eq!(a3.resume_at(&u.id, "abcd").unwrap().pos, 300);
+        assert!(a3.watched_at(&u.id, "cafe").is_some());
+        // The tracks are kept with it, and go with it.
+        for (audio, sub) in [(Some(4352), Some(4608)), (Some(128), Some(0)), (None, Some(0)), (Some(7), None)] {
+            a2.set_resume(&u.id, "abcd", Resume::new(2, 300, 7200).map(|r| r.with_tracks(audio, sub))).unwrap();
+            let r = Accounts::open(&d).resume_at(&u.id, "abcd").unwrap();
+            assert_eq!((r.pos, r.audio, r.sub), (300, audio, sub));
+        }
+        a2.set_watched(&u.id, "abcd", true).unwrap();
+        assert!(Accounts::open(&d).resume_at(&u.id, "abcd").is_none());
         a2.set_resume(&u.id, "beef", Resume::new(0, 1, 2)).unwrap();
         a2.forget_discs(&["beef".to_string()]);
         assert!(Accounts::open(&d).resume_at(&u.id, "beef").is_none());

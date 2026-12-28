@@ -1,0 +1,337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BeamDisc <noreply@beamdisc>
+Date: Tue, 22 Dec 2026 08:48:04 -0600
+Subject: [PATCH] player/video: keep a disc's still in shape when picture
+ options change
+
+Changing --video-aspect-override or --video-crop refreshes a picture that
+has no next frame by seeking to it. A disc's still (most DVD menus) can't be
+read again that way, so a menu arriving just as the option changed kept the
+previous clip's shape or crop. The seek also told the disc to go to another
+menu page.
+
+A menu made of one picture with sound has no decoder left by then, and
+ignored the change altogether.
+
+Don't seek there. Once the still is on screen, work out its parameters again
+and show the same picture with them.
+
+A frame waiting to be shown also kept a crop that was removed meanwhile:
+start from the frame's own crop each time.
+---
+ filters/f_decoder_wrapper.c | 61 +++++++++++++++----------
+ filters/f_decoder_wrapper.h |  8 ++++
+ player/command.c            |  2 +
+ player/core.h               |  5 ++
+ player/playloop.c           |  1 +
+ player/video.c              | 91 +++++++++++++++++++++++++++++++++++++
+ 6 files changed, 144 insertions(+), 24 deletions(-)
+
+diff --git a/filters/f_decoder_wrapper.c b/filters/f_decoder_wrapper.c
+index 4a2a3e4..60ddf4d 100644
+--- a/filters/f_decoder_wrapper.c
++++ b/filters/f_decoder_wrapper.c
+@@ -622,52 +622,41 @@ void mp_decoder_wrapper_set_play_dir(struct mp_decoder_wrapper *d, int dir)
+     thread_unlock(p);
+ }
+ 
+-static void fix_image_params(struct priv *p,
+-                             struct mp_image_params *params,
+-                             bool quiet)
++// The aspect ratio for a frame that came out of the decoder as params.
++// log can be NULL.
++void mp_decoder_apply_aspect(const struct dec_wrapper_opts *opts,
++                             const struct mp_codec_params *c,
++                             struct mp_image_params *params, struct mp_log *log)
+ {
+     struct mp_image_params m = *params;
+-    struct mp_codec_params *c = p->codec;
+-    struct dec_wrapper_opts *opts = p->opts;
+-
+-    if (!quiet)
+-        MP_VERBOSE(p, "Decoder format: %s\n", mp_image_params_to_str(params));
+-    p->dec_format = *params;
+-
+-    if (!quiet && opts->movie_aspect == 0)
+-        MP_WARN(p, "Setting video-aspect-override to 0 is deprecated.\n"
+-                   "Use --video-aspect-override=no --video-aspect-mode=ignore instead.\n");
+-    if (!quiet && opts->movie_aspect == -1)
+-        MP_WARN(p, "Setting video-aspect-override to -1 is deprecated.\n"
+-                   "Use --video-aspect-override=no --video-aspect-mode=container instead.\n");
+ 
+     // While mp_image_params normally always have to have d_w/d_h set, the
+     // decoder signals unknown bitstream aspect ratio with both set to 0.
+     bool use_container = true;
+     if (opts->aspect_method == 1 && m.p_w > 0 && m.p_h > 0 &&
+         opts->movie_aspect != -1) {
+-        if (!quiet)
+-            MP_VERBOSE(p, "Using bitstream aspect ratio.\n");
++        if (log)
++            mp_verbose(log, "Using bitstream aspect ratio.\n");
+         use_container = false;
+     }
+ 
+     if (opts->aspect_method == 3 && opts->movie_aspect != -1) {
+-        if (!quiet)
+-            MP_VERBOSE(p, "Ignoring aspect ratio.\n");
++        if (log)
++            mp_verbose(log, "Ignoring aspect ratio.\n");
+         use_container = false;
+         m.p_w = m.p_h = 1;
+     }
+ 
+     if (use_container && c->par_w > 0 && c->par_h) {
+-        if (!quiet)
+-            MP_VERBOSE(p, "Using container aspect ratio.\n");
++        if (log)
++            mp_verbose(log, "Using container aspect ratio.\n");
+         m.p_w = c->par_w;
+         m.p_h = c->par_h;
+     }
+ 
+     if (opts->movie_aspect >= 0) {
+-        if (!quiet)
+-            MP_VERBOSE(p, "Forcing user-set aspect ratio.\n");
++        if (log)
++            mp_verbose(log, "Forcing user-set aspect ratio.\n");
+         if (opts->movie_aspect == 0) {
+             m.p_w = m.p_h = 1;
+         } else {
+@@ -680,6 +669,30 @@ static void fix_image_params(struct priv *p,
+     if (m.p_w <= 0 || m.p_h <= 0)
+         m.p_w = m.p_h = 1;
+ 
++    *params = m;
++}
++
++static void fix_image_params(struct priv *p,
++                             struct mp_image_params *params,
++                             bool quiet)
++{
++    struct mp_image_params m = *params;
++    struct mp_codec_params *c = p->codec;
++    struct dec_wrapper_opts *opts = p->opts;
++
++    if (!quiet)
++        MP_VERBOSE(p, "Decoder format: %s\n", mp_image_params_to_str(params));
++    p->dec_format = *params;
++
++    if (!quiet && opts->movie_aspect == 0)
++        MP_WARN(p, "Setting video-aspect-override to 0 is deprecated.\n"
++                   "Use --video-aspect-override=no --video-aspect-mode=ignore instead.\n");
++    if (!quiet && opts->movie_aspect == -1)
++        MP_WARN(p, "Setting video-aspect-override to -1 is deprecated.\n"
++                   "Use --video-aspect-override=no --video-aspect-mode=container instead.\n");
++
++    mp_decoder_apply_aspect(opts, c, &m, quiet ? NULL : p->log);
++
+     if (!m.stereo3d)
+         m.stereo3d = p->codec->stereo_mode;
+ 
+diff --git a/filters/f_decoder_wrapper.h b/filters/f_decoder_wrapper.h
+index b39d3f5..a72914e 100644
+--- a/filters/f_decoder_wrapper.h
++++ b/filters/f_decoder_wrapper.h
+@@ -89,6 +89,14 @@ int mp_decoder_wrapper_control(struct mp_decoder_wrapper *d,
+ // Force it to reevaluate output parameters (for overrides like aspect).
+ void mp_decoder_wrapper_reset_params(struct mp_decoder_wrapper *d);
+ 
++// Set the aspect ratio of a frame that came out of the decoder as params, from
++// the stream and the user's options. log can be NULL.
++struct dec_wrapper_opts;
++struct mp_codec_params;
++void mp_decoder_apply_aspect(const struct dec_wrapper_opts *opts,
++                             const struct mp_codec_params *c,
++                             struct mp_image_params *params, struct mp_log *log);
++
+ void mp_decoder_wrapper_get_video_dec_params(struct mp_decoder_wrapper *d,
+                                              struct mp_image_params *p);
+ 
+diff --git a/player/command.c b/player/command.c
+index 85519ba..a0cd0c3 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -8563,6 +8563,8 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+         if (track && track->dec) {
+             mp_decoder_wrapper_reset_params(track->dec);
+             mp_force_video_refresh(mpctx);
++        } else {
++            mpctx->disc_still_refit = true;
+         }
+     }
+ 
+diff --git a/player/core.h b/player/core.h
+index 5579bcc..e281325 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -178,6 +178,9 @@ struct vo_chain {
+     struct mp_pin *filter_src;
+     struct mp_pin *dec_src;
+ 
++    // What the last video decoder gave out, kept after it's gone.
++    struct mp_image_params last_dec_params;
++
+     // - video consists of a single picture, which should be shown only once
+     // - do not sync audio to video in any way
+     bool is_coverart;
+@@ -456,6 +459,7 @@ typedef struct MPContext {
+     struct disc_nav_state *disc_nav;
+     // Demuxer parked on an indefinite still frame (DVD/BD menu).
+     bool disc_nav_still_frame;
++    bool disc_still_refit;  // picture options changed: see video_refit_disc_still()
+     // The disc just jumped (a menu button, a title change): audio and video
+     // running out now is the jump, not the end of the disc.
+     bool disc_nav_jumping;
+@@ -707,6 +711,7 @@ void reinit_video_chain(struct MPContext *mpctx);
+ void reinit_video_chain_src(struct MPContext *mpctx, struct track *track);
+ int reinit_video_filters(struct MPContext *mpctx);
+ void write_video(struct MPContext *mpctx);
++void video_refit_disc_still(struct MPContext *mpctx);
+ void mp_force_video_refresh(struct MPContext *mpctx);
+ void uninit_video_out(struct MPContext *mpctx);
+ void uninit_video_chain(struct MPContext *mpctx);
+diff --git a/player/playloop.c b/player/playloop.c
+index 5b430e4..db50463 100644
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -1347,6 +1347,7 @@ void run_playloop(struct MPContext *mpctx)
+ 
+     fill_audio_out_buffers(mpctx);
+     write_video(mpctx);
++    video_refit_disc_still(mpctx);
+ 
+     handle_lazy_streams(mpctx);
+ 
+diff --git a/player/video.c b/player/video.c
+index 4d32713..3300972 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -242,6 +242,15 @@ static bool vo_chain_init_decoder(struct MPContext *mpctx, struct vo_chain *vo_c
+     return true;
+ }
+ 
++static void keep_dec_params(struct vo_chain *vo_c)
++{
++    struct mp_image_params p = {0};
++    if (vo_c->track && vo_c->track->dec)
++        mp_decoder_wrapper_get_video_dec_params(vo_c->track->dec, &p);
++    if (p.imgfmt)
++        vo_c->last_dec_params = p;
++}
++
+ // Destroy the track's decoder, keeping the filter chain, the VO and the
+ // displayed frame. The chain stays at EOF until reinit_video_decoder().
+ void uninit_video_decoder(struct MPContext *mpctx)
+@@ -249,6 +258,7 @@ void uninit_video_decoder(struct MPContext *mpctx)
+     struct vo_chain *vo_c = mpctx->vo_chain;
+     struct track *track = vo_c->track;
+     mp_assert(track && track->dec);
++    keep_dec_params(vo_c);
+     talloc_free(track->dec->f);
+     track->dec = NULL;
+     vo_c->dec_src = NULL;
+@@ -342,6 +352,14 @@ void mp_force_video_refresh(struct MPContext *mpctx)
+     if (!vo_c)
+         return;
+ 
++    // A disc's still can't be read again, and seeking on a menu goes to
++    // another menu page: the picture on screen is refitted instead. The still
++    // may also be on its way here, decoded with the old options.
++    mpctx->disc_still_refit = true;
++    if (mpctx->disc_nav &&
++        (mpctx->disc_nav_still_frame || mpctx->video_status == STATUS_EOF))
++        return;
++
+     // If not paused, the next frame should come soon enough.
+     if (opts->pause || mpctx->time_frame >= 0.5 ||
+         (vo_c->track && vo_c->track->image) ||
+@@ -1066,6 +1084,12 @@ static void apply_video_crop(struct MPContext *mpctx, struct vo *vo)
+     for (int n = 0; n < mpctx->num_next_frames; n++) {
+         struct m_geometry *gm = &vo->opts->video_crop;
+         struct mp_image_params p = mpctx->next_frames[n]->params;
++        // A frame can wait here through several calls, and keeps the crop of
++        // the last one. Start again from its own, or removing the crop would
++        // leave a waiting still image cut for good.
++        struct mp_image_params *orig = &mpctx->vo_chain->filter->output_params;
++        if (orig->w == p.w && orig->h == p.h)
++            p.crop = orig->crop;
+         if (gm->xy_valid || (gm->wh_valid && (gm->w > 0 || gm->h > 0)))
+         {
+             m_rect_apply(&p.crop, p.w, p.h, gm);
+@@ -1087,6 +1111,73 @@ static void apply_video_crop(struct MPContext *mpctx, struct vo *vo)
+     }
+ }
+ 
++// Show a disc's still again after its aspect ratio or crop was changed. There
++// is no next frame to pick the change up. This is also for a menu made of one
++// picture with sound, whose video decoder is already gone.
++void video_refit_disc_still(struct MPContext *mpctx)
++{
++    struct vo_chain *vo_c = mpctx->vo_chain;
++    if (!mpctx->disc_still_refit || !mpctx->disc_nav || !vo_c ||
++        mpctx->video_status != STATUS_EOF || !vo_c->track)
++        return;
++    struct vo *vo = vo_c->vo;
++    if (!vo->params || !vo_has_frame(vo))
++        return;
++    if (!vo_is_ready_for_frame(vo, -1)) {
++        mp_set_timeout(mpctx, 0.02);
++        return;
++    }
++    mpctx->disc_still_refit = false;
++
++    keep_dec_params(vo_c);
++    struct mp_image_params want = vo_c->last_dec_params;
++    struct mp_image *img = vo_get_current_frame(vo);
++    if (!img || want.w != img->params.w || want.h != img->params.h)
++        goto done;
++    mp_decoder_apply_aspect(mpctx->opts->dec_wrapper, vo_c->track->stream->codec,
++                            &want, NULL);
++
++    struct mp_rect full = want.crop;
++    // (Not vo->opts: the VO's thread updates that copy in its own time.)
++    struct m_geometry *gm = &mpctx->opts->vo->video_crop;
++    if (gm->xy_valid || (gm->wh_valid && (gm->w > 0 || gm->h > 0))) {
++        m_rect_apply(&want.crop, want.w, want.h, gm);
++        if (!mp_image_crop_valid(&want))
++            want.crop = full;
++    }
++    img->params.p_w = want.p_w;
++    img->params.p_h = want.p_h;
++    img->params.crop = want.crop;
++    if (mp_image_params_static_equal(&img->params, vo->params))
++        goto done;
++
++    MP_VERBOSE(mpctx, "refitting the disc's still: %s\n",
++               mp_image_params_to_str(&img->params));
++    if (vo_reconfig2(vo, img) < 0)
++        goto done;
++    struct mp_image_params *chain[] = {&vo_c->filter->input_params,
++                                       &vo_c->filter->output_params};
++    for (int n = 0; n < MP_ARRAY_SIZE(chain); n++) {
++        chain[n]->p_w = want.p_w;
++        chain[n]->p_h = want.p_h;
++    }
++    mp_notify(mpctx, MPV_EVENT_VIDEO_RECONFIG, NULL);
++
++    struct vo_frame dummy = {
++        .pts = mp_time_ns(),
++        .duration = -1,
++        .still = true,
++        .num_frames = 1,
++        .num_vsyncs = 1,
++        .frames = {img},
++    };
++    vo_queue_frame(vo, vo_frame_ref(&dummy));
++    mpctx->osd_force_update = true;
++
++done:
++    talloc_free(img);
++}
++
+ void write_video(struct MPContext *mpctx)
+ {
+     struct MPOpts *opts = mpctx->opts;
+-- 
+2.54.0.windows.1
+

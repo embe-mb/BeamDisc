@@ -50,7 +50,8 @@ int? pickRefresh({required double fps, required int current, required List<int> 
 /// PAL discs 50 (interlaced video is deinterlaced to one picture per field,
 /// and film on a DVD is paced the same way); 24p Blu-rays at 23.976 or 24.
 double discFps({required bool bluray, required int height, double? containerFps}) {
-  if (!bluray) return height == 576 ? 50 : 60000 / 1001;
+  // 288 lines: the half-height PAL picture some DVDs use for extras.
+  if (!bluray) return height == 576 || height == 288 ? 50 : 60000 / 1001;
   final f = containerFps ?? 0;
   if (f <= 0) return 0;
   // Snap to the standard rate it is, fields for the 25 and 30 fps ones.

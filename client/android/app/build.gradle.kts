@@ -30,6 +30,14 @@ android {
         versionName = flutter.versionName
     }
 
+    // Java (for Blu-ray Java menus) opens its libraries as files, so Android
+    // has to unpack them when it installs the app.
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
     buildTypes {
         release {
             // TODO: Add your own signing config for the release build.

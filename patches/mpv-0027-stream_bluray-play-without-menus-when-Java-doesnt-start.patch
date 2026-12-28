@@ -1,0 +1,31 @@
+From 012843193eea1f2d35e4c7796653612a45415d15 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Sun, 27 Dec 2026 11:33:56 -0600
+Subject: [PATCH] stream_bluray: play without menus when Java doesn't start
+
+The error was only waited for after a successful start, and a Java that
+didn't start made opening the disc fail.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ stream/stream_bluray.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index 3b05a91..e29be59 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -1778,7 +1778,9 @@ static int bluray_stream_open_internal(stream_t *s)
+         bd_register_overlay_proc(bd, b, bd_yuv_overlay_cb);
+         if (info->bdj_detected)
+             bd_register_argb_overlay_proc(bd, b, bd_argb_overlay_cb, NULL);
+-        if (!bd_play(bd)) {
++        // If it's Java that doesn't start, BD_EVENT_ERROR follows, and
++        // bluray_stream_fill_buffer goes on without menus.
++        if (!bd_play(bd) && !(info->first_play && info->first_play->bdj)) {
+             MP_ERR(s, "Couldn't start Blu-ray HDMV playback.\n");
+             ret = STREAM_ERROR;
+             goto err;
+-- 
+2.54.0.windows.1
+

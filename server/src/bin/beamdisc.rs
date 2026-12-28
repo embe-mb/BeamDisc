@@ -5,8 +5,14 @@
 //!            the first ones, when the server has none saved yet.
 //!              [--port 18080] [--bind 0.0.0.0] [--data DIR]
 //!              [--rescan-minutes 15] [--threads N] [--name NAME]
+//!              [--no-tray]     Windows: no icon by the clock
+//!              [--at-startup]  Windows: started with Windows, so don't point
+//!                              out the icon (its menu sets this up)
 //!   beamdisc --library ... --bench        time a full and a quick scan, then exit
 //!   beamdisc --library ... --bench-quick  time one quick scan (uses the saved index)
+
+// Windows: no window of its own, just an icon by the clock (tray.rs).
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -25,14 +31,28 @@ struct Config {
     name: String,
     bench: bool,
     bench_quick: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    tray: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    at_startup: bool,
 }
 
 fn usage(msg: &str) -> ! {
     eprintln!("beamdisc: {msg}");
     eprintln!("usage: beamdisc --library [tv:]NAME=PATH [--library ...] [--port 18080] [--bind 0.0.0.0]");
     eprintln!("                  [--data DIR] [--rescan-minutes 15] [--threads N]");
-    eprintln!("                  [--name NAME] [--bench]");
+    eprintln!("                  [--name NAME] [--bench] [--no-tray]");
+    tell(msg);
     std::process::exit(2);
+}
+
+/// Why the server didn't start, where someone who double-clicked it sees it.
+/// Not with --no-tray, where nobody may be there to close the box.
+fn tell(_msg: &str) {
+    #[cfg(windows)]
+    if !std::env::args().any(|a| a == "--no-tray") {
+        beamdisc::tray::error_box(&format!("The server couldn't start.\n\n{_msg}"));
+    }
 }
 
 fn parse_args() -> Config {
@@ -46,6 +66,8 @@ fn parse_args() -> Config {
         name: "BeamDisc".into(),
         bench: false,
         bench_quick: false,
+        tray: true,
+        at_startup: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -78,6 +100,8 @@ fn parse_args() -> Config {
             "--name" => c.name = val(),
             "--bench" => c.bench = true,
             "--bench-quick" => c.bench_quick = true,
+            "--no-tray" => c.tray = false,
+            "--at-startup" => c.at_startup = true,
             _ => usage(&format!("unknown option {a}")),
         }
     }
@@ -93,6 +117,8 @@ fn print_stats(label: &str, s: &ScanStats) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    beamdisc::tray::use_terminal();
     let c = parse_args();
     if let Err(e) = std::fs::create_dir_all(&c.data) {
         usage(&format!("can't create data folder {}: {e}", c.data.display()));
@@ -153,22 +179,37 @@ fn main() {
     }
 
     let meta = beamdisc::meta::MetaStore::open(&c.data.join("meta"));
+    let art = beamdisc::art::ArtStore::open(&c.data.join("art"));
     let plays = beamdisc::events::PlayStats::open(&c.data);
-    let api = Api::new(lib, accounts, c.name, meta, events.clone(), plays);
+    let api = Api::new(lib, accounts, c.name, meta, art, events.clone(), plays,
+                       beamdisc::convert::Converter::new(&c.data));
     let addr = SocketAddr::new(c.bind, c.port);
     println!("listening on http://{addr}/api/v1/");
     // After a restart from the Dashboard the old server may still be letting
     // go of the port for a moment.
     let restarted = std::env::var_os("BEAMDISC_RESTARTED").is_some();
+    #[cfg(windows)]
+    // Not when the port is taken (most likely by a server already running):
+    // that's reported below instead.
+    if c.tray && (restarted || std::net::TcpListener::bind(addr).is_ok()) {
+        beamdisc::tray::start(api.clone(), c.data.clone(), c.bind, c.port, !restarted && !c.at_startup);
+    }
     let t = std::time::Instant::now();
     loop {
-        match beamdisc::http::serve(addr, 256, beamdisc::api::handler(api.clone())) {
+        match beamdisc::http::serve(addr, 256, beamdisc::api::handler(api.clone()), beamdisc::api::body_limit(api.clone())) {
             Err(e) if restarted && e.kind() == std::io::ErrorKind::AddrInUse && t.elapsed() < Duration::from_secs(20) => {
                 std::thread::sleep(Duration::from_millis(250));
             }
             Err(e) => {
                 events.log(beamdisc::events::Level::Error, "server", &format!("Can't listen on {addr}: {e}"), None, None);
                 eprintln!("beamdisc: can't listen on {addr}: {e}");
+                #[cfg(windows)]
+                beamdisc::tray::remove();
+                tell(&if e.kind() == std::io::ErrorKind::AddrInUse {
+                    format!("Port {} is in use. BeamDisc Server may already be running: look for its icon by the clock.", c.port)
+                } else {
+                    format!("It can't listen on {addr}: {e}")
+                });
                 std::process::exit(1);
             }
             Ok(()) => return,

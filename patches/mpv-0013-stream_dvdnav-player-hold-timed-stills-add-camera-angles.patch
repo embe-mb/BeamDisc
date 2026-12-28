@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH] stream_dvdnav, player: hold timed stills, add camera angles
+
+A DVD can hold a picture for a set number of seconds: a warning card, a
+page of a slideshow, a menu that moves on by itself. Only stills without an
+end were held, timed ones were skipped at once. They are now held like the
+endless ones, and the player ends them when their time is up. The time
+counts from the moment the picture is on screen and its sound is over, and
+stops while paused.
+
+Add the properties disc-angles (how many camera angles the playing title
+has) and disc-angle (the one shown, from 1; can be set). Setting it reads
+the disc again from the current position, so the picture changes at once.
+---
+ player/command.c       | 40 ++++++++++++++++++++++++
+ player/discnav.c       | 69 +++++++++++++++++++++++++++++++++++++++++-
+ stream/stream.h        |  4 ++-
+ stream/stream_dvdnav.c | 30 +++++++++---------
+ 4 files changed, 127 insertions(+), 16 deletions(-)
+
+diff --git a/player/command.c b/player/command.c
+index 3ba9e19..85519ba 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -1187,6 +1187,44 @@ static int mp_property_disc_menu_buttons(void *ctx, struct m_property *prop,
+     return m_property_bool_ro(action, arg, st.menu_active && st.menu_has_buttons);
+ }
+ 
++// The camera angle playing (1-based). Setting it reads on from the playback
++// position, or the switch would show only once the buffered data ran out.
++static int mp_property_disc_angle(void *ctx, struct m_property *prop,
++                                  int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    struct stream *s = disc_nav_get_stream(mpctx);
++    struct stream_nav_state st = {0};
++    if (!s || stream_control(s, STREAM_CTRL_GET_NAV_STATE, &st) < 1 || st.num_angles < 1)
++        return M_PROPERTY_UNAVAILABLE;
++    if (action == M_PROPERTY_SET) {
++        int angle = *(int *)arg;
++        if (angle < 1 || angle > st.num_angles)
++            return M_PROPERTY_ERROR;
++        if (angle == st.angle)
++            return M_PROPERTY_OK;
++        if (stream_control(s, STREAM_CTRL_SET_ANGLE, &angle) < 1)
++            return M_PROPERTY_ERROR;
++        if (!st.menu_active && !st.still_active)
++            issue_refresh_seek(mpctx, MPSEEK_EXACT);
++        mp_wakeup_core(mpctx);
++        return M_PROPERTY_OK;
++    }
++    return m_property_int_ro(action, arg, st.angle);
++}
++
++// How many camera angles the playing title has.
++static int mp_property_disc_angles(void *ctx, struct m_property *prop,
++                                   int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    struct stream *s = disc_nav_get_stream(mpctx);
++    struct stream_nav_state st = {0};
++    if (!s || stream_control(s, STREAM_CTRL_GET_NAV_STATE, &st) < 1)
++        return M_PROPERTY_UNAVAILABLE;
++    return m_property_int_ro(action, arg, MPMAX(st.num_angles, 1));
++}
++
+ // What the last discnav mouse-move found under the mouse: "button", "none",
+ // or "unknown" when the disc can't tell (BD-J menus).
+ static int mp_property_disc_menu_pointer(void *ctx, struct m_property *prop,
+@@ -4769,6 +4807,8 @@ static const struct m_property mp_properties_base[] = {
+     {"current-edition", mp_property_current_edition},
+     {"disc-menu-active", mp_property_disc_menu_active},
+     {"disc-menu-pointer", mp_property_disc_menu_pointer},
++    {"disc-angle", mp_property_disc_angle},
++    {"disc-angles", mp_property_disc_angles},
+     {"disc-menu-call-allowed", mp_property_disc_menu_call_allowed},
+     {"disc-menu-buttons", mp_property_disc_menu_buttons},
+     {"chapters", mp_property_chapters},
+diff --git a/player/discnav.c b/player/discnav.c
+index 353440c..1f475ad 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -86,6 +86,18 @@ struct disc_nav_state {
+     uint32_t jump_disc_id;
+     double jump_until;
+ 
++    // A timed still: the jump it follows, seconds left, and when that was
++    // last counted (0: not counting).
++    bool still_counting;
++    uint32_t still_disc_id;
++    double still_left;
++    double still_counted_at;
++    double still_audio_wait;
++
++    // disc-angle, disc-angles: last values notified.
++    int seen_angle;
++    int seen_num_angles;
++
+     // disc-menu-call-allowed, disc-menu-buttons: last values notified.
+     bool menu_call_blocked;
+     bool menu_buttons;
+@@ -528,6 +540,53 @@ static void ensure_menu_sub_selection(struct MPContext *mpctx,
+     }
+ }
+ 
++// Let a timed still go once it was on screen for its time. The disc reader
++// gets there ahead of playback, so the time counts from when the frame is
++// shown, and stops while paused.
++static void update_timed_still(struct MPContext *mpctx, struct stream *s,
++                               struct stream_nav_state *nav, double now)
++{
++    struct disc_nav_state *st = get_state(mpctx);
++    if (!nav->still_active || !nav->still_time) {
++        st->still_counting = false;
++        return;
++    }
++    if (!st->still_counting || st->still_disc_id != nav->discontinuity_id) {
++        st->still_counting = true;
++        st->still_disc_id = nav->discontinuity_id;
++        st->still_left = nav->still_time;
++        st->still_counted_at = 0;
++        st->still_audio_wait = 0;
++    }
++    bool video = !mpctx->vo_chain || mpctx->video_status == STATUS_EOF;
++    bool audio = !mpctx->ao_chain || mpctx->audio_status == STATUS_EOF;
++    if (st->still_counted_at)
++        st->still_left -= now - st->still_counted_at;
++    st->still_counted_at = 0;
++    if (mpctx->paused || mpctx->seek.type || !video)
++        return;
++    // Sound still playing with the picture goes first, but one that never
++    // reports its end can't hold the disc.
++    if (!audio) {
++        if (!st->still_audio_wait)
++            st->still_audio_wait = now + 10;
++        if (now < st->still_audio_wait) {
++            mp_set_timeout(mpctx, 0.1);
++            return;
++        }
++    }
++    st->still_counted_at = now;
++    if (st->still_left > 0) {
++        mp_set_timeout(mpctx, st->still_left);
++        return;
++    }
++    MP_VERBOSE(s, "timed still over (%d s)\n", nav->still_time);
++    st->still_counting = false;
++    struct stream_nav_cmd cmd = {.action = STREAM_NAV_STILL_DONE};
++    stream_control(s, STREAM_CTRL_NAV_CMD, &cmd);
++    stream_control(s, STREAM_CTRL_GET_NAV_STATE, nav);
++}
++
+ void disc_nav_update(struct MPContext *mpctx)
+ {
+     struct stream *s = disc_nav_get_stream(mpctx);
+@@ -536,6 +595,9 @@ void disc_nav_update(struct MPContext *mpctx)
+     struct disc_nav_state *st = get_state(mpctx);
+     struct stream_nav_state nav = {0};
+     bool have = s && stream_control(s, STREAM_CTRL_GET_NAV_STATE, &nav) >= 1;
++    double now = mp_time_sec();
++    if (have)
++        update_timed_still(mpctx, s, &nav, now);
+     bool still = have && nav.still_active;
+     if (s && still != mpctx->disc_nav_still_frame)
+         MP_VERBOSE(s, "still_frame %d->%d\n",
+@@ -545,7 +607,6 @@ void disc_nav_update(struct MPContext *mpctx)
+     // A jump (button activation, title change) or a boundary still being
+     // resynced: hold EOF a while. A disc that really ends right after a jump
+     // only ends this much later.
+-    double now = mp_time_sec();
+     if (have && (nav.discontinuity_id != st->jump_disc_id || nav.drain_pending)) {
+         st->jump_disc_id = nav.discontinuity_id;
+         st->jump_until = now + 5.0;
+@@ -609,6 +670,12 @@ void disc_nav_update(struct MPContext *mpctx)
+         st->menu_call_blocked = nav.menu_call_blocked;
+         mp_notify_property(mpctx, "disc-menu-call-allowed");
+     }
++    if (nav.angle != st->seen_angle || nav.num_angles != st->seen_num_angles) {
++        st->seen_angle = nav.angle;
++        st->seen_num_angles = nav.num_angles;
++        mp_notify_property(mpctx, "disc-angle");
++        mp_notify_property(mpctx, "disc-angles");
++    }
+     bool buttons = nav.menu_active && nav.menu_has_buttons;
+     if (buttons != st->menu_buttons) {
+         st->menu_buttons = buttons;
+diff --git a/stream/stream.h b/stream/stream.h
+index 8d2b863..39ce267 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -151,6 +151,7 @@ enum stream_nav_action {
+     STREAM_NAV_KEY_BLUE,
+     STREAM_NAV_MOUSE_MOVE,     // mouse moved; .x,.y are video-space coords
+     STREAM_NAV_MOUSE_CLICK,    // mouse button activated at .x,.y
++    STREAM_NAV_STILL_DONE,     // DVD: a timed still was shown long enough
+ };
+ 
+ struct stream_nav_cmd {
+@@ -196,7 +197,8 @@ struct stream_nav_state {
+     bool nav_active;         // interactive disc navigation is enabled
+     bool menu_active;        // a selectable menu/highlight is currently visible
+     bool menu_in_title;      // ...and it is a title with buttons (DVD only)
+-    bool still_active;       // holding an indefinite still frame
++    bool still_active;       // holding a still frame
++    int  still_time;         // ...for this many seconds, 0 without end
+     int  src_w, src_h;       // dimensions of the coordinate space mouse uses
+     struct mp_dvdnav_highlight hl; // focused button highlight (DVD only)
+     uint32_t change_id; // Bumped whenever any of the above changes
+diff --git a/stream/stream_dvdnav.c b/stream/stream_dvdnav.c
+index 7abb293..3fef9af 100644
+--- a/stream/stream_dvdnav.c
++++ b/stream/stream_dvdnav.c
+@@ -83,6 +83,7 @@ struct priv {
+     mp_mutex lock;                      // guards the nav/menu state below
+ 
+     bool still_active;                  // fill_buffer() is holding a still
++    int still_time;                     // seconds it lasts, 0 without end
+     bool menu_buttons;                  // the menu's PCI has buttons
+     uint32_t spu_clut[16];              // the PGC's CLUT, as 0xRRGGBB
+     bool spu_clut_valid;
+@@ -573,6 +574,12 @@ static bool do_nav_cmd(stream_t *stream, struct stream_nav_cmd *cmd)
+         return vm_moved(priv, st);
+     case STREAM_NAV_PREV_MENU:
+         return vm_moved(priv, dvdnav_menu_call(priv->dvdnav, DVD_MENU_Escape));
++    case STREAM_NAV_STILL_DONE:
++        if (!priv->still_active || !priv->still_time)
++            return false;
++        st = dvdnav_still_skip(priv->dvdnav);
++        priv->still_active = false;
++        return vm_moved(priv, st);
+     default:
+         break;
+     }
+@@ -948,22 +955,16 @@ static int process_event(stream_t *s, int event, void *buf, int len)
+     }
+     case DVDNAV_STILL_FRAME: {
+         dvdnav_still_event_t *still = buf;
+-        // We only honor indefinite (0xff) stills. Finite stills (studio
+-        // logos / warnings shown for a few seconds before the menu) are
+-        // not hold on screen. This avoids complexities with correctly
+-        // timing the still frames, and there is little use-case for holding
+-        // 10+ seconds on single still frame.
+-        if (still->length != 0xFF) {
+-            MP_VERBOSE(s, "skipping finite still (%d s)\n",
+-                       still->length);
+-            dvdnav_still_skip(dvdnav);
+-            break;
+-        }
+-        // Indefinite still: report EOF to the demuxer so the video decoder
+-        // is drained and the last frame is actually pushed to screen.
++        // Report EOF to the demuxer so the video decoder is drained and the
++        // last frame is actually pushed to screen. A still without end (0xff)
++        // is held until the user navigates. A timed one (warnings, slideshow
++        // pages, menus that move on by themselves) until the player, which
++        // knows when the frame is on screen, says its time has passed.
++        int time = still->length == 0xFF ? 0 : MPMAX(still->length, 1);
+         if (!priv->still_active)
+-            MP_VERBOSE(s, "indefinite still -> EOF, hold last frame\n");
++            MP_VERBOSE(s, "still (%d s, 0: no end) -> EOF, hold last frame\n", time);
+         priv->still_active = true;
++        priv->still_time = time;
+         return 0;
+     }
+     case DVDNAV_WAIT:
+@@ -1466,6 +1467,7 @@ static int control(stream_t *stream, int cmd, void *arg)
+             .menu_active = priv->in_menu,
+             .menu_in_title = priv->in_menu && !in_menu_domain(dvdnav),
+             .still_active = priv->still_active,
++            .still_time = priv->still_active ? priv->still_time : 0,
+             .src_w = priv->src_w,
+             .src_h = priv->src_h,
+             .hl = priv->hl,
+-- 
+2.54.0.windows.1
+

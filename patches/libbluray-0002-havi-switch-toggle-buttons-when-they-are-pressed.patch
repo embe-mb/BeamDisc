@@ -1,0 +1,88 @@
+diff --git a/src/libbluray/bdj/java/org/havi/ui/HActionableHelper.java b/src/libbluray/bdj/java/org/havi/ui/HActionableHelper.java
+index 1e5811b..e3bb224 100644
+--- a/src/libbluray/bdj/java/org/havi/ui/HActionableHelper.java
++++ b/src/libbluray/bdj/java/org/havi/ui/HActionableHelper.java
+@@ -97,9 +97,14 @@ public final class HActionableHelper {
+      * @return The current interaction state (unchanged by action events)
+      */
+     public void processHActionEvent(HActionEvent evt) {
++        processHActionEvent(evt, actionSound);
++    }
++
++    /** The same, with another sound (or none). */
++    void processHActionEvent(HActionEvent evt, HSound sound) {
+         // Play action sound
+-        if (actionSound != null) {
+-            actionSound.play();
++        if (sound != null) {
++            sound.play();
+         }
+ 
+         // Notify action listeners
+@@ -127,9 +132,10 @@ public final class HActionableHelper {
+         }
+ 
+         // Fire action event (cast is safe - this helper is only used by HActionable components)
+-        HActionEvent actionEvent = new HActionEvent(
+-            (HActionInputPreferred) hVisible, HActionEvent.ACTION_PERFORMED, actionCommand);
+-        processHActionEvent(actionEvent);
++        // The component gets it, not this helper: a toggle button (or a button
++        // of the disc's own) has more to do than call its listeners.
++        HActionInputPreferred target = (HActionInputPreferred) hVisible;
++        target.processHActionEvent(new HActionEvent(target, HActionEvent.ACTION_PERFORMED, actionCommand));
+ 
+         return true;
+     }
+diff --git a/src/libbluray/bdj/java/org/havi/ui/HGraphicButton.java b/src/libbluray/bdj/java/org/havi/ui/HGraphicButton.java
+index da9c1e9..85e545f 100644
+--- a/src/libbluray/bdj/java/org/havi/ui/HGraphicButton.java
++++ b/src/libbluray/bdj/java/org/havi/ui/HGraphicButton.java
+@@ -32,7 +32,7 @@ import org.videolan.BDJXletContext;
+ 
+ public class HGraphicButton extends HIcon implements HActionable {
+ 
+-    private HActionableHelper actionHelper;
++    HActionableHelper actionHelper;
+ 
+     public HGraphicButton() {
+         super();
+diff --git a/src/libbluray/bdj/java/org/havi/ui/HToggleButton.java b/src/libbluray/bdj/java/org/havi/ui/HToggleButton.java
+index 953b0d2..e2e3c28 100644
+--- a/src/libbluray/bdj/java/org/havi/ui/HToggleButton.java
++++ b/src/libbluray/bdj/java/org/havi/ui/HToggleButton.java
+@@ -21,6 +21,7 @@ package org.havi.ui;
+ 
+ import java.awt.Image;
+ 
++import org.havi.ui.event.HActionEvent;
+ import org.videolan.BDJXletContext;
+ 
+ public class HToggleButton extends HGraphicButton implements HSwitchable {
+@@ -140,6 +141,27 @@ public class HToggleButton extends HGraphicButton implements HSwitchable {
+         setInteractionState(state ? (old | ACTIONED_STATE_BIT) : (old & ~ACTIONED_STATE_BIT));
+     }
+ 
++    /**
++     * Being actioned turns the button on or off, before its listeners hear of
++     * it. In a group, turning one on turns the others off, and with forced
++     * selection the one that is on stays on.
++     */
++    public void processHActionEvent(HActionEvent evt) {
++        boolean was = getSwitchableState();
++        boolean on = !was || (toggleGroup != null && toggleGroup.getForcedSelection());
++
++        if (toggleGroup != null) {
++            if (on) {
++                toggleGroup.setCurrent(this);
++            } else if (toggleGroup.getCurrent() == this) {
++                toggleGroup.setCurrent(null);
++            }
++        }
++        setSwitchableState(on);
++
++        actionHelper.processHActionEvent(evt, on == was ? null : on ? getActionSound() : unsetActionSound);
++    }
++
+     public void setUnsetActionSound(HSound sound) {
+         unsetActionSound = sound;
+     }

@@ -1,0 +1,147 @@
+From 80285ecde20091dc2473c96d4d519beecc5fc409 Mon Sep 17 00:00:00 2001
+From: BeamDisc <noreply@beamdisc>
+Date: Thu, 24 Dec 2026 10:17:14 -0600
+Subject: [PATCH] stream_bluray: add disc-menus-failed and bluray-open
+
+disc-menus-failed: whether the disc has menus that can't run here, so that a
+player can say so when they are asked for.
+
+bluray-open: whether a Blu-ray is open or still being closed. mpv is idle
+before that is done, and the files of a disc's Java program are only removed
+at the end of it: a player that exits has to wait for it.
+---
+ player/command.c       | 27 +++++++++++++++++++++++++++
+ stream/stream.h        |  4 ++++
+ stream/stream_bluray.c | 14 ++++++++++++++
+ 3 files changed, 45 insertions(+)
+
+diff --git a/player/command.c b/player/command.c
+index a97bfd8..73bc08c 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -1173,6 +1173,31 @@ static int mp_property_disc_menu_call_allowed(void *ctx, struct m_property *prop
+     return m_property_bool_ro(action, arg, !st.menu_call_blocked);
+ }
+ 
++// Whether a Blu-ray is open, or still being closed after playback has stopped.
++static int mp_property_bluray_open(void *ctx, struct m_property *prop,
++                                   int action, void *arg)
++{
++#if HAVE_LIBBLURAY
++    return m_property_bool_ro(action, arg, bluray_open_discs() > 0);
++#else
++    return M_PROPERTY_UNAVAILABLE;
++#endif
++}
++
++// Whether the disc has menus that can't run here (no usable Java).
++static int mp_property_disc_menus_failed(void *ctx, struct m_property *prop,
++                                         int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    struct stream *s = disc_nav_get_stream(mpctx);
++    if (!s)
++        return M_PROPERTY_UNAVAILABLE;
++    struct stream_nav_state st = {0};
++    if (stream_control(s, STREAM_CTRL_GET_NAV_STATE, &st) < 1)
++        return M_PROPERTY_UNAVAILABLE;
++    return m_property_bool_ro(action, arg, st.menus_failed);
++}
++
+ // Whether the menu on screen has buttons (see stream_nav_state).
+ static int mp_property_disc_menu_buttons(void *ctx, struct m_property *prop,
+                                          int action, void *arg)
+@@ -4810,6 +4835,8 @@ static const struct m_property mp_properties_base[] = {
+     {"disc-angle", mp_property_disc_angle},
+     {"disc-angles", mp_property_disc_angles},
+     {"disc-menu-call-allowed", mp_property_disc_menu_call_allowed},
++    {"disc-menus-failed", mp_property_disc_menus_failed},
++    {"bluray-open", mp_property_bluray_open},
+     {"disc-menu-buttons", mp_property_disc_menu_buttons},
+     {"chapters", mp_property_chapters},
+     {"editions", mp_property_editions},
+diff --git a/stream/stream.h b/stream/stream.h
+index 39ce267..542b126 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -193,6 +193,9 @@ struct mp_dvdnav_highlight {
+ };
+ 
+ // Snapshot of the stream's menu state.
++// Number of open Blu-rays, including those still being closed.
++int bluray_open_discs(void);
++
+ struct stream_nav_state {
+     bool nav_active;         // interactive disc navigation is enabled
+     bool menu_active;        // a selectable menu/highlight is currently visible
+@@ -215,6 +218,7 @@ struct stream_nav_state {
+     // The disc forbids jumping to its menus right now (user operation
+     // restrictions, e.g. while a warning screen plays).
+     bool menu_call_blocked;
++    bool menus_failed;       // the disc has menus, but they can't run here
+     // The menu has buttons to press. A DVD can play video from a menu
+     // section (warnings, logos) with none: that is not a menu to the user.
+     bool menu_has_buttons;
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index d7d9258..863c46b 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -24,6 +24,7 @@
+ 
+ #include <string.h>
+ #include <assert.h>
++#include <stdatomic.h>
+ 
+ #include <libbluray/bluray.h>
+ #include <libbluray/meta_data.h>
+@@ -646,6 +647,15 @@ inline static int play_title(struct bluray_priv_s *priv, int title)
+     return bd_select_title(priv->bd, title);
+ }
+ 
++// Blu-rays being open. A stream is closed on a thread of its own, after mpv has
++// gone idle, and only then are the files of a disc's Java program removed.
++static atomic_int open_discs;
++
++int bluray_open_discs(void)
++{
++    return atomic_load(&open_discs);
++}
++
+ static void bluray_stream_close(stream_t *s)
+ {
+     struct bluray_priv_s *priv = s->priv;
+@@ -660,6 +670,7 @@ static void bluray_stream_close(stream_t *s)
+             bd_register_argb_overlay_proc(priv->bd, NULL, NULL, NULL);
+         }
+         bd_close(priv->bd);
++        atomic_fetch_sub(&open_discs, 1);
+     }
+     // After bd_close(): it stops the BD-J threads, so nothing calls into io.
+     disc_io_close(priv->io);
+@@ -1369,6 +1380,7 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+             .angle = b->current_angle + 1,
+             .num_angles = ti ? ti->angle_count : 0,
+             .menu_call_blocked = b->uo_mask & BLURAY_UO_MENU_CALL,
++            .menus_failed = b->bdj_failed,
+         };
+         if (b->hdmv_mode) {
+             // There is no reliable "menu on screen" signal that covers both
+@@ -1580,6 +1592,7 @@ static int bluray_stream_open_internal(stream_t *s)
+         goto err;
+     }
+     b->bd = bd;
++    atomic_fetch_add(&open_discs, 1);
+ 
+     // The Java that runs the disc's menus, instead of looking for one.
+     if (b->opts->java_home && b->opts->java_home[0])
+@@ -1725,6 +1738,7 @@ static int bluray_stream_open_internal(stream_t *s)
+                        "menus. Its BD-J jar (libbluray-j2se-<version>.jar) is "
+                        "most likely missing, set LIBBLURAY_CP to its path.\n");
+         }
++        b->bdj_failed = true;
+         b->hdmv_mode = false;
+         b->cfg_title = BLURAY_DEFAULT_TITLE;
+     }
+-- 
+2.54.0.windows.1
+

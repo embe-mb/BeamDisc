@@ -86,6 +86,20 @@ class InterfacePrefs {
     await p.setString(_kMode, m.name);
   }
 
+  static const _kTitles = 'interface.titlesUnderPosters';
+
+  /// Show each title's name and format under its poster, in place of the
+  /// format banner across the top. Developer aid: BEAMDISC_TITLES=0|1
+  /// overrides it.
+  static Future<bool> titlesUnderPosters() async {
+    final env = devEnv['BEAMDISC_TITLES'];
+    if (env == '0' || env == '1') return env == '1';
+    return (await SharedPreferences.getInstance()).getBool(_kTitles) ?? false;
+  }
+
+  static Future<void> setTitlesUnderPosters(bool v) async =>
+      (await SharedPreferences.getInstance()).setBool(_kTitles, v);
+
   static const _kSize = 'interface.size';
 
   /// Interface size for Desktop and TV: 0 sizes it to the display, else a
@@ -269,7 +283,8 @@ class PlayerPrefs {
 
   static Future<void> setSkipButton(bool v) async => (await SharedPreferences.getInstance()).setBool(_kSkip, v);
 
-  /// Start each film at the volume the last one ended at.
+  /// Start each film at the volume the last one ended at (computers only:
+  /// Android's own volume is used there).
   static Future<bool> rememberVolume() async => (await SharedPreferences.getInstance()).getBool(_kRemember) ?? true;
 
   static Future<void> setRememberVolume(bool v) async =>
@@ -327,4 +342,53 @@ class WindowPrefs {
     final p = await SharedPreferences.getInstance();
     await p.setBool(_kFull, on);
   }
+}
+
+/// A language a disc can be told, with the codes DVD and Blu-ray use.
+enum DiscLanguage {
+  english('English', 'en', 'eng'),
+  arabic('Arabic', 'ar', 'ara'),
+  chinese('Chinese', 'zh', 'zho'),
+  czech('Czech', 'cs', 'ces'),
+  danish('Danish', 'da', 'dan'),
+  dutch('Dutch', 'nl', 'nld'),
+  finnish('Finnish', 'fi', 'fin'),
+  french('French', 'fr', 'fra'),
+  german('German', 'de', 'deu'),
+  greek('Greek', 'el', 'ell'),
+  hebrew('Hebrew', 'he', 'heb'),
+  hindi('Hindi', 'hi', 'hin'),
+  hungarian('Hungarian', 'hu', 'hun'),
+  italian('Italian', 'it', 'ita'),
+  japanese('Japanese', 'ja', 'jpn'),
+  korean('Korean', 'ko', 'kor'),
+  norwegian('Norwegian', 'no', 'nor'),
+  polish('Polish', 'pl', 'pol'),
+  portuguese('Portuguese', 'pt', 'por'),
+  russian('Russian', 'ru', 'rus'),
+  spanish('Spanish', 'es', 'spa'),
+  swedish('Swedish', 'sv', 'swe'),
+  thai('Thai', 'th', 'tha'),
+  turkish('Turkish', 'tr', 'tur');
+
+  const DiscLanguage(this.label, this.dvd, this.bluray);
+  final String label, dvd, bluray;
+
+  static DiscLanguage of(String? code) => values.firstWhere((l) => l.dvd == code, orElse: () => english);
+}
+
+/// The languages a disc is told when it asks its player. Discs made for
+/// several countries start the matching menus, sound and subtitles.
+class LanguagePrefs {
+  static Future<DiscLanguage> _get(String k) async =>
+      DiscLanguage.of((await SharedPreferences.getInstance()).getString('language.$k'));
+  static Future<void> _put(String k, DiscLanguage l) async =>
+      (await SharedPreferences.getInstance()).setString('language.$k', l.dvd);
+
+  static Future<DiscLanguage> menus() => _get('menus');
+  static Future<DiscLanguage> audio() => _get('audio');
+  static Future<DiscLanguage> subtitles() => _get('subtitles');
+  static Future<void> setMenus(DiscLanguage l) => _put('menus', l);
+  static Future<void> setAudio(DiscLanguage l) => _put('audio', l);
+  static Future<void> setSubtitles(DiscLanguage l) => _put('subtitles', l);
 }

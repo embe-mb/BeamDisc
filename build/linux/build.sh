@@ -3,6 +3,7 @@
 #   /src    build/vendor (read-only, from build/fetch_sources.sh): mpv, libdvdnav, libdvdread, libbluray, FFmpeg, SDL sources
 #   /client the Flutter project (read-only; copied before building)
 #   /jars   libbluray's BD-J jars (build/jars, from build/build_bdj_jars.sh)
+#   /jre    the cut-down Java (build/jre/linux, from build/build_jre.sh)
 #   /out    output: beamdisc-linux-x64/ and beamdisc-linux-x64.tar.gz
 set -euo pipefail
 PREFIX=/work/prefix
@@ -116,6 +117,8 @@ for f in "$B"/lib/*.so*; do
   patchelf --set-rpath '$ORIGIN' "$f"
 done
 cp /jars/*.jar "$B/lib/"
+# The cut-down Java for Blu-ray Java menus (build/build_jre.sh).
+cp -r /jre "$B/lib/jre"
 # libdartjni.so comes with an Android-only dependency and needs a Java VM to
 # load; nothing loads it on Linux
 rm -f "$B/lib/libdartjni.so"

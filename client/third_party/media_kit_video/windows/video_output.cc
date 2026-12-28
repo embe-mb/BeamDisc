@@ -275,6 +275,10 @@ void VideoOutput::SetSize(std::optional<int64_t> width,
     } else {
       height_ = std::nullopt;
     }
+    // BeamDisc: a still picture (a disc's menu) has no next frame to pick
+    // the new size up, so draw it again.
+    thread_pool_ref_->Post(std::bind(&VideoOutput::CheckAndResize, this));
+    thread_pool_ref_->Post(std::bind(&VideoOutput::Render, this));
   });
 }
 

@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::accounts::Resume;
 use crate::json::string;
 
 /// Request bodies are at most this big (http.rs enforces it).
@@ -85,12 +86,15 @@ const SUMMARY: &[&str] = &["title", "year", "poster", "source", "edited", "tried
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Meta {
     fields: BTreeMap<&'static str, String>,
+    /// The poster the user chose (a name in art.rs's store), shown instead of
+    /// the film database's. Set by its own requests, so that looking the film
+    /// up again or editing its details leaves it alone.
+    pub cover: Option<String>,
     pub watched: bool,
     /// Unix seconds when it was last marked watched.
     pub watched_at: i64,
-    /// Where this user stopped: (title, seconds, title length). Per user,
-    /// never stored here.
-    pub resume: Option<(u32, u32, u32)>,
+    /// Where this user stopped. Per user, never stored here.
+    pub resume: Option<Resume>,
 }
 
 impl Meta {
@@ -112,18 +116,27 @@ impl Meta {
             };
             parts.push(format!("{}:{val}", string(k)));
         }
+        if let Some(c) = &self.cover {
+            parts.push(format!("\"cover\":{}", string(c)));
+        }
         parts.push(format!("\"watched\":{}", self.watched));
         if self.watched_at > 0 {
             parts.push(format!("\"watched_at\":{}", self.watched_at));
         }
-        if let Some((t, p, d)) = self.resume {
-            parts.push(format!("\"resume\":{{\"title\":{t},\"pos\":{p},\"dur\":{d}}}"));
+        if let Some(r) = self.resume {
+            let mut s = format!("\"title\":{},\"pos\":{},\"dur\":{}", r.title, r.pos, r.dur);
+            for (k, id) in [("audio", r.audio), ("sub", r.sub)] {
+                if let Some(id) = id {
+                    s += &format!(",\"{k}\":{id}");
+                }
+            }
+            parts.push(format!("\"resume\":{{{s}}}"));
         }
         format!("{{{}}}", parts.join(","))
     }
 
     /// Show a user's own watched state and resume position.
-    pub fn for_user(mut self, watched_at: Option<i64>, resume: Option<(u32, u32, u32)>) -> Meta {
+    pub fn for_user(mut self, watched_at: Option<i64>, resume: Option<Resume>) -> Meta {
         self.watched = watched_at.is_some();
         self.watched_at = watched_at.unwrap_or(0);
         self.resume = resume;
@@ -145,6 +158,9 @@ impl Meta {
         for (k, v) in &self.fields {
             s += &format!("{k}={}\n", encode(v));
         }
+        if let Some(c) = &self.cover {
+            s += &format!("cover={c}\n");
+        }
         if self.watched {
             s += &format!("watched=1\nwatched_at={}\n", self.watched_at);
         }
@@ -157,6 +173,7 @@ impl Meta {
             let Some((k, v)) = line.split_once('=') else { continue };
             let Some(v) = decode(v) else { continue };
             match k {
+                "cover" => m.cover = Some(v).filter(|v| crate::art::valid_name(v)),
                 "watched" => m.watched = v == "1",
                 "watched_at" => m.watched_at = v.parse().unwrap_or(0),
                 _ => {
@@ -203,6 +220,10 @@ pub fn parse_form(body: &[u8]) -> Result<BTreeMap<&'static str, String>, Invalid
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         let k = form_decode(k).ok_or(Invalid::Body)?;
         let v = form_decode(v).ok_or(Invalid::Body)?;
+        // Older apps send back every field they were given.
+        if k == "cover" {
+            continue;
+        }
         let Some((key, kind)) = FIELDS.iter().find(|(f, _)| *f == k) else {
             return Err(Invalid::UnknownField(k));
         };
@@ -368,6 +389,16 @@ impl MetaStore {
         self.update(id, |m| m.fields.clear())
     }
 
+    /// The poster the user chose for this disc (None: the film database's).
+    pub fn set_cover(&self, id: &str, cover: Option<String>) -> io::Result<Meta> {
+        self.update(id, |m| m.cover = cover)
+    }
+
+    /// Whether any disc uses this poster.
+    pub fn cover_used(&self, name: &str) -> bool {
+        self.all.lock().unwrap().values().any(|m| m.cover.as_deref() == Some(name))
+    }
+
     /// Delete everything stored for these discs.
     pub fn forget(&self, ids: &[String]) {
         let mut all = self.all.lock().unwrap();
@@ -486,6 +517,25 @@ mod tests {
         s2.clear("abc123").unwrap();
         s2.set_watched("abc123", false).unwrap();
         assert!(!dir.join("abc123.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_chosen_poster_outlives_new_details() {
+        let dir = std::env::temp_dir().join(format!("bd-cover-{}", std::process::id()));
+        let name = format!("{}.jpg", "0a".repeat(16));
+        let s = MetaStore::open(&dir);
+        s.set_cover("ab12", Some(name.clone())).unwrap();
+        // An older app sends the field back with the rest.
+        s.set_fields("ab12", parse_form(format!("title=A&poster=%2Fx.jpg&cover={name}").as_bytes()).unwrap()).unwrap();
+        s.clear("ab12").unwrap();
+        let s = MetaStore::open(&dir);
+        assert_eq!(s.get("ab12").cover.as_deref(), Some(name.as_str()));
+        assert!(s.get("ab12").summary_json().contains(&format!("\"cover\":\"{name}\"")));
+        assert!(s.cover_used(&name));
+        s.set_cover("ab12", None).unwrap();
+        assert!(!s.cover_used(&name));
+        assert_eq!(Meta::from_file("cover=../../x.jpg\n").cover, None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,7 +1,8 @@
 # Third-party software
 
 BeamDisc is licensed under the GNU General Public License, version 3 or
-later (see `LICENSE`). The server is entirely BeamDisc's own code. The
+later (see `LICENSE`). The server is entirely BeamDisc's own code; the
+converter next to it, `beamdisc-ffmpeg`, is FFmpeg (below). The
 client bundles the libraries below; with them, the client as distributed is
 offered under GPL-3.0-or-later.
 
@@ -16,7 +17,7 @@ patches in `patches/`. Each release also carries a source archive.
 | [FFmpeg](https://ffmpeg.org) libavcodec | 9.1 | GPL-3.0-or-later (`--enable-gpl --enable-version3`) | `patches/ffmpeg-0001-*.patch` |
 | [libdvdnav](https://code.videolan.org/videolan/libdvdnav) | commit `8147ccd3` | GPL-2.0-or-later | `patches/libdvdnav-0001-*.patch` |
 | [libdvdread](https://code.videolan.org/videolan/libdvdread) | 7.1.1 | GPL-2.0-or-later | none (built without libdvdcss) |
-| [libbluray](https://code.videolan.org/videolan/libbluray) and its BD-J jars | 1.5.2 | LGPL-2.1-or-later | none |
+| [libbluray](https://code.videolan.org/videolan/libbluray) and its BD-J jars | 1.5.2 | LGPL-2.1-or-later | `patches/libbluray-*.patch` |
 | [libudfread](https://code.videolan.org/videolan/libudfread) (inside libbluray) | commit `139a2194` | LGPL-2.1-or-later | none |
 | [libplacebo](https://code.videolan.org/videolan/libplacebo) (Linux build) | 7.387.0 | LGPL-2.1-or-later | none |
 | [SDL](https://libsdl.org) (Linux build, gamepads) | 3.4.22 | Zlib | none |
@@ -26,6 +27,37 @@ patches in `patches/`. Each release also carries a source archive.
 | [libass](https://github.com/libass/libass) (Android build) | 0.17.4 | ISC | none |
 | [media_kit_video](https://github.com/media-kit/media-kit) (Flutter plugin, in `client/third_party`) | 2.0.1 | MIT | `patches/media_kit_video-0001-*.patch` (media-kit pull request #1466), `patches/media_kit_video-0002-*.patch` |
 | [media_kit_libs_android_video](https://github.com/media-kit/media-kit) (Flutter plugin, in `client/third_party`) | 1.3.8 | MIT | takes BeamDisc's libmpv instead of downloading the stock one |
+
+## The server's converter
+
+`beamdisc-ffmpeg` is a small build of [FFmpeg](https://ffmpeg.org) 9.1, made by
+`build/ffmpeg/build.sh` without any GPL parts: LGPL-2.1-or-later. It is a
+separate program that the server runs to convert Blu-rays. It is built with
+[nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) 13.0.19.0 (MIT)
+and uses the graphics driver's own encoder. Its source is in the release's
+third-party source archive.
+
+## Java
+
+The Windows and Linux clients carry a cut-down Java 21 for Blu-ray Java
+menus: parts of [Eclipse Temurin](https://adoptium.net) 21.0.13.1+2, put
+together unchanged by `build/build_jre.sh`. OpenJDK is licensed under
+GPL-2.0 with the Classpath Exception; its notices and those of the libraries
+inside it are in the client's `jre/legal` folder (`lib/jre/legal` on Linux).
+Each release carries its source.
+
+The Android clients carry a cut-down OpenJDK 21.0.13.1 for the same
+use, under the same license, built by `build/android/java` with the patches
+there. Many of them come from
+[Termux](https://github.com/termux/termux-packages), under OpenJDK's own
+license. Its notices are in the APK's `assets/java.zip`, under `java/legal`.
+
+## Shader
+
+The scaling shaders in `client/assets/shaders`, for the "Best" DVD picture
+quality, are from [mpv-prescalers](https://github.com/bjin/mpv-prescalers)
+(commit `b3f0a59d68f33b7162051ea5970a5169558f0ea2`), LGPL-3.0-or-later,
+unmodified. Their license is next to them.
 
 `patches/libdvdcss-0001-*.patch` is a fix offered upstream. BeamDisc does not
 ship libdvdcss.
@@ -193,6 +225,14 @@ libdvdnav, libdvdread, libbluray, libplacebo, SDL. Taken from Ubuntu 24.04
 (MIT), ICU (Unicode-3.0), libjpeg-turbo (IJG, BSD-3-Clause, Zlib), Little CMS
 (MIT), libunibreak (Zlib), libxml2 (MIT). The Flutter engine (BSD-3-Clause)
 and the media_kit plugins (MIT) are listed in the app.
+
+## Format names
+
+DVD, Blu-ray, Ultra HD Blu-ray, Dolby, Dolby Digital, Dolby TrueHD, Dolby
+Atmos, Dolby Vision, DTS, DTS-HD, DTS:X, HDR10+ and similar names are
+trademarks of their owners. BeamDisc uses them only as words, to say what a
+disc holds. It isn't made, licensed or endorsed by any of them, and its
+badges are its own design, not their logos.
 
 ## Android client: bundled libraries
 

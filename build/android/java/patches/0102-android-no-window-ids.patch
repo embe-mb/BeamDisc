@@ -1,0 +1,38 @@
+BeamDisc: java.awt classes load without the window library.
+
+--- /dev/null
++++ b/src/java.desktop/unix/native/libawt_headless/awt/android_ids.c
+@@ -0,0 +1,33 @@
++/* What the window library would look up for its own use when a java.awt class
++   loads. There is none on Android, so there is nothing to do. */
++#ifdef __ANDROID__
++#include <jni.h>
++#define IDS(c) JNIEXPORT void JNICALL Java_java_awt_##c##_initIDs(JNIEnv *e, jclass k) { }
++IDS(AWTEvent)
++IDS(Button)
++IDS(Checkbox)
++IDS(Component)
++IDS(Container)
++IDS(Cursor)
++IDS(Dialog)
++IDS(Event)
++IDS(FileDialog)
++IDS(Frame)
++IDS(Insets)
++IDS(KeyboardFocusManager)
++IDS(MenuComponent)
++IDS(MenuItem)
++IDS(Menu)
++IDS(ScrollPane)
++IDS(Scrollbar)
++IDS(TextArea)
++IDS(TextField)
++IDS(TrayIcon)
++IDS(Window)
++IDS(event_InputEvent)
++IDS(event_KeyEvent)
++JNIEXPORT void JNICALL Java_java_awt_AWTEvent_nativeSetSource(JNIEnv *e, jobject o, jobject p) { }
++JNIEXPORT void JNICALL Java_java_awt_Cursor_finalizeImpl(JNIEnv *e, jclass k, jlong p) { }
++JNIEXPORT void JNICALL Java_sun_awt_SunToolkit_closeSplashScreen(JNIEnv *e, jclass k) { }
++JNIEXPORT void JNICALL Java_sun_awt_UNIXToolkit_nativeSync(JNIEnv *e, jobject o) { }
++#endif

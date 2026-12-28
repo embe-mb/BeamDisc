@@ -58,7 +58,39 @@ void ANGLESurfaceManager::Draw(std::function<void()> callback) {
   callback();
   SwapBuffers();
   MakeCurrent(false);
+  TrimIfDue();
   ::ReleaseMutex(mutex_);
+}
+
+// BeamDisc: NVIDIA's driver keeps a record of about 650 bytes for each thing
+// drawn, some 450 a second during a film, and seldom frees them by itself: a
+// film took several hundred MB more by its end. |Trim| makes it free them.
+void ANGLESurfaceManager::TrimIfDue() {
+  constexpr uint64_t every = 60000;  // ms
+  if (::GetTickCount64() - trimmed_at_ < every) {
+    return;
+  }
+  trimmed_at_ = ::GetTickCount64();
+  auto trim = [](ID3D11Device* device) {
+    Microsoft::WRL::ComPtr<IDXGIDevice3> dxgi_device;
+    if (device != nullptr && SUCCEEDED(device->QueryInterface(
+                                 IID_PPV_ARGS(&dxgi_device)))) {
+      dxgi_device->Trim();
+    }
+  };
+  trim(d3d_11_device_);
+  // ANGLE draws with a device of its own.
+  auto query_display = reinterpret_cast<PFNEGLQUERYDISPLAYATTRIBEXTPROC>(
+      eglGetProcAddress("eglQueryDisplayAttribEXT"));
+  auto query_device = reinterpret_cast<PFNEGLQUERYDEVICEATTRIBEXTPROC>(
+      eglGetProcAddress("eglQueryDeviceAttribEXT"));
+  EGLAttrib egl_device = 0, device = 0;
+  if (query_display != nullptr && query_device != nullptr &&
+      query_display(display_, EGL_DEVICE_EXT, &egl_device) &&
+      query_device(reinterpret_cast<EGLDeviceEXT>(egl_device),
+                   EGL_D3D11_DEVICE_ANGLE, &device)) {
+    trim(reinterpret_cast<ID3D11Device*>(device));
+  }
 }
 
 void ANGLESurfaceManager::Read() {

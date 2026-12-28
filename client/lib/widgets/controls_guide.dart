@@ -342,16 +342,18 @@ class _GuidePainter extends CustomPainter {
       _Callout(const [Offset(408, 160)], const Offset(330, 70), 'Back 10 seconds', AxisDirection.left),
       _Callout(const [Offset(396, 190)], const Offset(330, 135), 'Previous chapter', AxisDirection.left),
       _Callout(const [Offset(406, 252), Offset(470, 336)], const Offset(330, 270), dpadText, AxisDirection.left),
-      _Callout(const [Offset(512, 226)], const Offset(480, 110), 'Root menu', AxisDirection.up),
+      _Callout(const [Offset(512, 226)], const Offset(480, 110), 'Pop-up menu (Blu-ray)\nRoot menu (DVD)', AxisDirection.up),
       _Callout(const [Offset(588, 226)], const Offset(625, 110), _tv ? 'BeamDisc menu' : 'Show the controls',
           AxisDirection.up),
       _Callout(const [Offset(692, 160)], const Offset(770, 70), 'Forward 10 seconds\nAlso skips warnings and trailers',
           AxisDirection.right),
       _Callout(const [Offset(704, 190)], const Offset(770, 140), 'Next chapter\nAlso skips warnings and trailers',
           AxisDirection.right),
-      _Callout([face + const Offset(10, -37)], const Offset(770, 210), 'Top menu', AxisDirection.right),
+      _Callout([face + const Offset(10, -37)], const Offset(770, 210),
+          _tv ? 'Show or hide the timeline' : 'Show or hide the controls', AxisDirection.right),
       _Callout([face + const Offset(41, 0)], const Offset(770, 270),
-          _tv ? 'Back\nOpens the BeamDisc menu during the film' : 'Back\nShows the controls', AxisDirection.right),
+          _tv ? 'Back\nCloses the disc\'s pop-up · BeamDisc menu' : 'Back\nCloses the disc\'s pop-up · controls',
+          AxisDirection.right),
       _Callout([face + const Offset(10, 37)], const Offset(770, 340),
           _tv ? 'OK\nSelects in menus · BeamDisc menu during the film' : 'OK\nSelects in menus · play / pause',
           AxisDirection.right),
@@ -401,7 +403,8 @@ class _GuidePainter extends CustomPainter {
     return [
       _Callout(const [Offset(500, 150)], const Offset(420, 130), arrows, AxisDirection.left),
       _Callout(const [Offset(499, 228)], const Offset(420, 228),
-          _tv ? 'Back\nOpens the BeamDisc menu during the film' : 'Back\nShows the controls', AxisDirection.left),
+          _tv ? 'Back\nCloses the disc\'s pop-up · BeamDisc menu' : 'Back\nCloses the disc\'s pop-up · controls',
+          AxisDirection.left),
       _Callout(const [Offset(499, 278)], const Offset(420, 290), 'Back 10 seconds', AxisDirection.left),
       _Callout(const [Offset(499, 324)], const Offset(420, 350), 'Previous chapter', AxisDirection.left),
       _Callout(const [Offset(517, 482), Offset(539, 482), Offset(561, 482), Offset(583, 482)], const Offset(420, 470),
@@ -415,7 +418,8 @@ class _GuidePainter extends CustomPainter {
       _Callout(const [Offset(601, 278)], const Offset(680, 295), 'Forward 10 seconds\nAlso skips warnings', AxisDirection.right),
       _Callout(const [Offset(550, 293)], const Offset(680, 345), 'Play / pause', AxisDirection.right),
       _Callout(const [Offset(601, 324)], const Offset(680, 390), 'Next chapter\nAlso skips warnings', AxisDirection.right),
-      _Callout(const [Offset(600, 410)], const Offset(680, 440), 'Volume', AxisDirection.right),
+      _Callout(const [Offset(600, 410)], const Offset(680, 440),
+          Platform.isAndroid ? "Volume\nAndroid's own, for the speaker in use" : 'Volume', AxisDirection.right),
     ];
   }
 
@@ -493,7 +497,11 @@ class _GuidePainter extends CustomPainter {
         : 'Mouse\nClick disc menu buttons\nClick: skip warnings*';
     return [
       _Callout([top('Esc')], const Offset(200, 120),
-          _tv ? 'Esc\nBeamDisc menu' : _desktop ? 'Esc\nControls · leave fullscreen' : 'Esc\nShow the controls',
+          _tv
+              ? 'Esc\nClose pop-up\nBeamDisc menu'
+              : _desktop
+                  ? 'Esc\nClose pop-up\nLeave fullscreen'
+                  : 'Esc\nClose pop-up\nControls',
           AxisDirection.up),
       if (_tv) _Callout([top('Tab')], const Offset(60, 290), 'Tab\nBeamDisc menu', AxisDirection.up),
       _Callout([top('T')], const Offset(384, 160), 'T\nTop menu', AxisDirection.up),

@@ -1,0 +1,29 @@
+diff --git a/src/libbluray/bdj/bdj.c b/src/libbluray/bdj/bdj.c
+--- a/src/libbluray/bdj/bdj.c
++++ b/src/libbluray/bdj/bdj.c
+@@ -35,6 +35,7 @@
+ 
+ 
+ #include <jni.h>
++#include <locale.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -1117,7 +1118,17 @@
+     }
+ #endif
+ 
++    /* Java sets the whole process's locale from the environment. Give the
++     * application its number format back: it may depend on "." in numbers. */
++    const char *numeric = setlocale(LC_NUMERIC, NULL);
++    char *old_numeric = numeric ? str_dup(numeric) : NULL;
++
+     result = JNI_CreateJavaVM_fp(jvm, (void**) env, &args);
++
++    if (old_numeric) {
++        setlocale(LC_NUMERIC, old_numeric);
++        X_FREE(old_numeric);
++    }
+ 
+     while (--n >= 0) {
+         X_FREE(option[n].optionString);

@@ -1,0 +1,91 @@
+From d2a8c70b779be0fac9a341ac77aa350a5cc3d1bf Mon Sep 17 00:00:00 2001
+From: BeamDisc <noreply@beamdisc>
+Date: Thu, 24 Dec 2026 06:36:43 +0000
+Subject: [PATCH] stream_bluray: add --bluray-java-home, play on without a
+ disc's Java program
+
+When the Java program of a disc can't run, play its main title without
+menus instead of ending.
+---
+ options/options.h      |  1 +
+ stream/stream_bluray.c | 17 ++++++++++++++++-
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/options/options.h b/options/options.h
+index 4b5cddb..4ab557a 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -169,6 +169,7 @@ struct mp_bluray_opts {
+     int region;
+     int uo_restriction;
+     char *audio_lang, *sub_lang, *menu_lang;
++    char *java_home;
+ };
+ 
+ struct dvda_opts {
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index f22da16..d7d9258 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -93,6 +93,7 @@ const struct m_sub_options stream_bluray_conf = {
+         {"audio-lang", OPT_STRING(audio_lang)},
+         {"sub-lang", OPT_STRING(sub_lang)},
+         {"menu-lang", OPT_STRING(menu_lang)},
++        {"java-home", OPT_STRING(java_home), .flags = M_OPT_FILE},
+         {0},
+     },
+     .size = sizeof(struct mp_bluray_opts),
+@@ -133,6 +134,7 @@ struct bluray_priv_s {
+     int current_title;
+     int current_playlist;
+     int current_playitem;
++    bool bdj_failed;            // Java couldn't run: playing without menus
+     bool bdj_title;             // the running title is BD-J (overlay_lock)
+ 
+     // Cached map from filtered title index (0..num_titles-1) to mpls_id.
+@@ -738,6 +740,13 @@ static int bluray_stream_fill_buffer(stream_t *s, void *buf, int len)
+             stalled = n == 0;
+             break;
+         case BD_EVENT_ERROR:
++            // The disc's Java program can't run: play the film without it.
++            if (ev.param == BD_ERROR_BDJ && !b->bdj_failed) {
++                b->bdj_failed = true;
++                MP_WARN(s, "The disc's Java menus can't run. Playing without menus.\n");
++                if (play_title(b, bd_get_main_title(b->bd)))
++                    break;
++            }
+             MP_ERR(s, "Blu-ray navigation error (%u).\n", ev.param);
+             return -1;
+         case BD_EVENT_READ_ERROR:
+@@ -1051,7 +1060,7 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+         const uint32_t title = *((unsigned int*)arg);
+         // demux_disc appends a synthetic "Disc Menu" edition at index num_titles.
+         if (title == b->num_titles) {
+-            if (!b->hdmv_mode || !bd_menu_call(b->bd, -1))
++            if (!b->hdmv_mode || b->bdj_failed || !bd_menu_call(b->bd, -1))
+                 return STREAM_UNSUPPORTED;
+             return STREAM_OK;
+         }
+@@ -1273,6 +1282,8 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+         case STREAM_NAV_MENU_ROOT:
+         case STREAM_NAV_MENU_TITLE:
+             // BD doesn't distinguish "title menu", both map to disc root.
++            if (b->bdj_failed)
++                return STREAM_UNSUPPORTED;
+             bd_menu_call(b->bd, -1);
+             break;
+         case STREAM_NAV_MENU_POPUP:
+@@ -1570,6 +1581,10 @@ static int bluray_stream_open_internal(stream_t *s)
+     }
+     b->bd = bd;
+ 
++    // The Java that runs the disc's menus, instead of looking for one.
++    if (b->opts->java_home && b->opts->java_home[0])
++        bd_set_player_setting_str(bd, BLURAY_PLAYER_JAVA_HOME, b->opts->java_home);
++
+     if (b->opts->region) {
+         // libbluray defaults this to region B.
+         if (!bd_set_player_setting(bd, BLURAY_PLAYER_SETTING_REGION_CODE,
+-- 
+2.54.0.windows.1
+

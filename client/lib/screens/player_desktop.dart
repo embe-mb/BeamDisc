@@ -19,7 +19,6 @@ extension _DesktopUi on _PlayerScreenState {
           child: _picture(onTap: _tap, onDoubleTap: _menu ? null : _toggleFullscreen),
         ),
       ),
-      if (_loading) _spinner(),
       if (_fatal != null) _errorBanner(),
       // The title only over the programme in fullscreen: never over a
       // disc's menus or what plays before them.
@@ -92,7 +91,9 @@ extension _DesktopUi on _PlayerScreenState {
                     position: _pos,
                     duration: _dur,
                     chapters: _chapterStarts,
+                    names: _chapterNames,
                     onSeek: _seekTo,
+                    onHold: _holdTimeline,
                     height: 24,
                     thickness: 4,
                     color: _accent,
@@ -105,7 +106,12 @@ extension _DesktopUi on _PlayerScreenState {
                       textAlign: TextAlign.right, style: const TextStyle(color: Colors.white70, fontSize: 12)),
                 ),
               ]),
-              Row(children: [
+              // A window the size of a 4:3 disc is narrow: what the buttons
+              // need comes first, then the volume, then the texts.
+              LayoutBuilder(builder: (context, c) {
+                final extra = (_hasAngles ? 44 : 0) + (_canConvert ? 44 : 0);
+                final texts = c.maxWidth >= 860 + extra, slider = c.maxWidth >= 660 + extra;
+                return Row(children: [
                 _dBtn(_playing ? Icons.pause : Icons.play_arrow, _playing ? 'Pause (Space)' : 'Play (Space)',
                     _togglePause,
                     size: 26),
@@ -118,21 +124,30 @@ extension _DesktopUi on _PlayerScreenState {
                 _sep(),
                 // DVD: Top menu = the disc's title menu, Root menu = the menu
                 // of what's playing. Blu-ray has only the top menu.
-                _dBtn(Icons.home_outlined, 'Top menu (T)', () => _menuCall(_isBluray ? 'menu' : 'title-menu')),
+                if (!_filmAlone) _dBtn(Icons.home_outlined, 'Top menu (T)', () => _menuCall(_isBluray ? 'menu' : 'title-menu')),
                 if (!_isBluray) _dBtn(Icons.menu_book, 'Root menu (M)', () => _menuCall('menu')),
-                if (_isBluray) _dBtn(Icons.picture_in_picture_alt, 'Pop-up menu (P)', () => _nav('popup')),
+                if (_isBluray && !_filmAlone) _dBtn(Icons.picture_in_picture_alt, 'Pop-up menu (P)', () => _nav('popup')),
                 _sep(),
-                _titlePicker(iconSize: 20),
                 _audioPicker(iconSize: 20),
                 _subPicker(iconSize: 20),
-                const Spacer(),
-                if (_chapterText.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 12),
-                    child: Text(_chapterText, style: const TextStyle(color: Colors.white60, fontSize: 12)),
-                  ),
+                if (_hasAngles) _anglePicker(iconSize: 20),
+                if (_canConvert) _qualityPicker(iconSize: 20),
+                // The text takes what room is left: a chapter's name can be long.
+                Expanded(
+                  child: texts && _chapterText.isNotEmpty
+                      ? Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: Text(_chapterText,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.right,
+                              style: const TextStyle(color: Colors.white60, fontSize: 12)),
+                        )
+                      : const SizedBox(),
+                ),
                 _dBtn(_muted || _volume == 0 ? Icons.volume_off : Icons.volume_up, _muted ? 'Unmute' : 'Mute',
                     _toggleMute),
+                if (slider)
                 SizedBox(
                   width: 110,
                   child: SliderTheme(
@@ -148,13 +163,15 @@ extension _DesktopUi on _PlayerScreenState {
                   ),
                 ),
                 const SizedBox(width: 10),
+                if (texts)
                 SizedBox(
                   width: 36,
                   child: Text('${_volume.round()}%', style: const TextStyle(color: Colors.white60, fontSize: 11)),
                 ),
                 _dBtn(_fullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
                     _fullscreen ? 'Exit fullscreen (F)' : 'Fullscreen (F)', _toggleFullscreen),
-              ]),
+                ]);
+              }),
             ]),
           ),
         ),

@@ -93,8 +93,8 @@ class ShelfView {
     final m = g.meta;
     if (watch == WatchFilter.watched && !g.watched) return false;
     if (watch == WatchFilter.unwatched && g.watched) return false;
-    if (format == FormatFilter.dvd && !g.discs.any((d) => d.kind != DiscKind.bluray)) return false;
-    if (format == FormatFilter.bluray && !g.discs.any((d) => d.kind == DiscKind.bluray)) return false;
+    if (format == FormatFilter.dvd && !g.discs.any((d) => !d.kind.isBluray)) return false;
+    if (format == FormatFilter.bluray && !g.discs.any((d) => d.kind.isBluray)) return false;
     if (type == TypeFilter.films && g.tv) return false;
     if (type == TypeFilter.series && !g.tv) return false;
     if (missingInfo && m.known) return false;

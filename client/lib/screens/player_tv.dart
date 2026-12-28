@@ -24,11 +24,15 @@ extension _TvUi on _PlayerScreenState {
         return _did(() => _tvPanel == _TvPanel.sidebar ? _tvClose() : _tvOpen(_TvPanel.sidebar));
       }
       if (k == LogicalKeyboardKey.mediaPlayPause) return _did(_togglePause);
+      if (k == LogicalKeyboardKey.gameButtonY) return _did(_tvClose);
       // Arrows and OK belong to the panel's buttons.
       return KeyEventResult.ignored;
     }
 
     if (_isBackKey(k) || _isMenuKey(k)) return _did(() => _tvOpen(_TvPanel.sidebar));
+    if (k == LogicalKeyboardKey.gameButtonY) {
+      return _did(() => _tvOpen(_programme ? _TvPanel.transport : _TvPanel.sidebar));
+    }
 
     if (_menu) {
       if (_dirs.containsKey(k)) return _did(() => _nav(_dirs[k]!));
@@ -93,7 +97,7 @@ extension _TvUi on _PlayerScreenState {
   /// The transport hides after a few idle seconds; the side menu stays.
   void _tvKeepOpen() {
     _tvHide?.cancel();
-    if (_tvPanel == _TvPanel.transport) _tvHide = Timer(const Duration(seconds: 6), _tvClose);
+    if (_tvPanel == _TvPanel.transport && !_onTimeline) _tvHide = Timer(const Duration(seconds: 6), _tvClose);
   }
 
   void _tvFocusFirst() {
@@ -107,7 +111,6 @@ extension _TvUi on _PlayerScreenState {
   Widget _buildTv() {
     return Stack(children: [
       Positioned.fill(child: _picture(onTap: _tap)),
-      if (_loading) _spinner(),
       if (_fatal != null) _errorBanner(),
       if (_onMenu && _tvPanel == _TvPanel.none)
         _fade(
@@ -194,11 +197,15 @@ extension _TvUi on _PlayerScreenState {
                     ),
                     _TvButton(icon: Icons.forward_10, label: 'Forward 10 s', onPressed: () => _seek(10)),
                     _TvButton(icon: Icons.skip_next, label: 'Next chapter', onPressed: () => _chapterStep(1)),
+                    // On Android the remote's volume buttons work the
+                    // device's own volume: no second one here.
                     Expanded(
-                      child: Align(
-                        alignment: Alignment.centerRight,
-                        child: _TvVolume(volume: _volume, muted: _muted, onChanged: _setVolume),
-                      ),
+                      child: Platform.isAndroid
+                          ? const SizedBox()
+                          : Align(
+                              alignment: Alignment.centerRight,
+                              child: _TvVolume(volume: _volume, muted: _muted, onChanged: _setVolume),
+                            ),
                     ),
                   ]),
                 ]),
@@ -285,12 +292,12 @@ extension _TvUi on _PlayerScreenState {
         ]);
     return Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
       Wrap(spacing: 18, runSpacing: 4, children: [
-        if (audio != null) item(Icons.audiotrack, _audioLabel(audio)),
+        if (audio != null) item(Icons.audiotrack, _audioLine(audio)),
         item(Icons.subtitles_outlined, sub == null ? 'Off' : _subLabel(sub)),
       ]),
       if (_chapterText.isNotEmpty) ...[
         const SizedBox(height: 4),
-        Text(_chapterText, style: style.copyWith(color: Colors.white70)),
+        Text(_chapterText, maxLines: 1, overflow: TextOverflow.ellipsis, style: style.copyWith(color: Colors.white70)),
       ],
     ]);
   }
@@ -331,7 +338,7 @@ extension _TvUi on _PlayerScreenState {
           for (var i = 0; i < _chapterStarts.length; i++)
             _TvTile(
               label: 'Chapter ${i + 1}',
-              detail: _fmt(_chapterStarts[i]),
+              detail: [ChapterTimeline.nameOf(_chapterNames, i), _fmt(_chapterStarts[i])].nonNulls.join(' · '),
               checked: i == _chapter,
               focusNode: i == _chapter ? _tvCheckedFocus : null,
               onPressed: () => _tvDo(() => _goToChapter(i)),
@@ -343,6 +350,7 @@ extension _TvUi on _PlayerScreenState {
           for (final t in _audioTracks)
             _TvTile(
               label: _audioLabel(t),
+              detail: t.detail.isEmpty ? null : t.detail,
               checked: _audioSelected(t),
               focusNode: _audioSelected(t) ? _tvCheckedFocus : null,
               onPressed: () => _tvDo(() => _pickAudio(t)),
@@ -359,15 +367,27 @@ extension _TvUi on _PlayerScreenState {
               onPressed: () => _tvDo(() => _pickSubtitle(t)),
             ),
         ];
-      case 'titles':
+      case 'angle':
         items = [
-          _tvHeader('Titles'),
-          for (final t in _titles)
+          _tvHeader('Camera Angle'),
+          for (var a = 1; a <= _angles; a++)
             _TvTile(
-                label: t.name,
-                checked: t.id == _title,
-                focusNode: t.id == _title ? _tvCheckedFocus : null,
-                onPressed: () => _tvDo(() => _playTitle(t.id))),
+              label: 'Angle $a',
+              checked: a == _angle,
+              focusNode: a == _angle ? _tvCheckedFocus : null,
+              onPressed: () => _tvDo(() => _pickAngle(a)),
+            ),
+        ];
+      case 'quality':
+        items = [
+          _tvHeader('Quality'),
+          for (final r in _qualities)
+            _TvTile(
+              label: rateLabel(r),
+              checked: r == _conversion?.rate,
+              focusNode: r == _conversion?.rate ? _tvCheckedFocus : null,
+              onPressed: () => _tvDo(() => _pickQuality(r)),
+            ),
         ];
       default:
         final audio = _audioTracks.where(_audioSelected).firstOrNull;
@@ -376,7 +396,7 @@ extension _TvUi on _PlayerScreenState {
           _TvTile(icon: Icons.play_arrow, flipIcon: true, label: 'Exit Menu', onPressed: _tvClose),
           // DVD remotes: Top Menu = the disc's title menu, Menu = the root
           // menu of what's playing. Blu-ray: Top Menu and Pop-up Menu.
-          _TvTile(
+          if (!_filmAlone) _TvTile(
             icon: Icons.home_outlined,
             label: 'Top Menu',
             onPressed: () => _tvDo(() => _menuCall(_isBluray ? 'menu' : 'title-menu')),
@@ -390,7 +410,7 @@ extension _TvUi on _PlayerScreenState {
             ),
           // Blu-ray's pop-up menu has no other way in. (The DVD "Chapter
           // Menu" went: the Chapters list does that job.)
-          if (_isBluray)
+          if (_isBluray && !_filmAlone)
             _TvTile(
               icon: Icons.picture_in_picture_alt,
               label: 'Pop-up Menu',
@@ -409,7 +429,7 @@ extension _TvUi on _PlayerScreenState {
             _TvTile(
               icon: Icons.audiotrack_outlined,
               label: 'Audio Track',
-              detail: audio == null ? null : _audioLabel(audio),
+              detail: audio == null ? null : _audioLine(audio),
               more: true,
               focusNode: _tvRow('audio'),
               onPressed: () => _tvSub('audio'),
@@ -423,13 +443,24 @@ extension _TvUi on _PlayerScreenState {
               focusNode: _tvRow('subs'),
               onPressed: () => _tvSub('subs'),
             ),
-          if (_titles.length > 1)
+          if (_hasAngles)
             _TvTile(
-                icon: Icons.movie_filter_outlined,
-                label: 'Titles',
-                more: true,
-                focusNode: _tvRow('titles'),
-                onPressed: () => _tvSub('titles')),
+              icon: Icons.switch_video_outlined,
+              label: 'Camera Angle',
+              detail: 'Angle $_angle of $_angles',
+              more: true,
+              focusNode: _tvRow('angle'),
+              onPressed: () => _tvSub('angle'),
+            ),
+          if (_canConvert)
+            _TvTile(
+              icon: Icons.high_quality_outlined,
+              label: 'Quality',
+              detail: rateLabel(_conversion?.rate),
+              more: true,
+              focusNode: _tvRow('quality'),
+              onPressed: () => _tvSub('quality'),
+            ),
           _TvTile(icon: Icons.eject, label: 'Exit Movie', onPressed: () => Navigator.of(context).pop()),
         ];
     }

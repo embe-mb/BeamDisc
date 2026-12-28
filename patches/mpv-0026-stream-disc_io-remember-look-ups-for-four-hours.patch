@@ -1,0 +1,33 @@
+From 5a204124a8d429e028446b50bca620ae95792d28 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Sat, 26 Dec 2026 02:01:37 -0600
+Subject: [PATCH] stream/disc_io: remember look-ups for four hours
+
+Coming back to a disc after watching its film from another source read all
+of its tables again.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ stream/disc_io.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/stream/disc_io.c b/stream/disc_io.c
+index ca0bd72..088b6d5 100644
+--- a/stream/disc_io.c
++++ b/stream/disc_io.c
+@@ -93,8 +93,10 @@
+ // not worth remembering, and it would push out what is.
+ #define MAX_RUN (1 << 20)
+ // How long the memory outlives the reader, so that probing a disc, opening it
+-// and opening it again share one.
+-#define MEMORY_KEEP_SEC 60
++// and opening it again share one. Long enough to watch a film from another
++// source in between and come back to the disc: it takes 8 MB at most, and
++// there's only ever one.
++#define MEMORY_KEEP_SEC (4 * 60 * 60)
+ 
+ // Read-ahead: the most that is held (small, as stopping the film wastes what
+ // was loaded, and remote connections may be metered), how much is read at
+-- 
+2.54.0.windows.1
+

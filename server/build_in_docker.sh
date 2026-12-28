@@ -18,7 +18,9 @@ MSYS_NO_PATHCONV=1 docker run --rm \
       apt-get update -qq >/dev/null && apt-get install -y -qq gcc-mingw-w64-x86-64 >/dev/null
     fi
     rustup target add x86_64-pc-windows-gnu >/dev/null 2>&1
-    cargo build --release --target x86_64-pc-windows-gnu --target-dir /target-win 2>&1 | grep -E "^(warning|error)" -A5 || true
+    cargo build --release --target x86_64-pc-windows-gnu --target-dir /target-win >/tmp/build.log 2>&1 && ok=1 || ok=0
+    grep -E "^(warning|error)" -A5 /tmp/build.log || true
+    [ $ok = 1 ] || { echo "BUILD FAILED"; exit 1; }
     mkdir -p dist
     cp /target-win/x86_64-pc-windows-gnu/release/beamdisc.exe dist/beamdisc.exe.new
     cp /target-win/x86_64-pc-windows-gnu/release/discinfo.exe dist/discinfo.exe
@@ -28,7 +30,9 @@ MSYS_NO_PATHCONV=1 docker run --rm \
       apt-get update -qq >/dev/null && apt-get install -y -qq musl-tools >/dev/null
     fi
     rustup target add x86_64-unknown-linux-musl >/dev/null 2>&1
-    cargo build --release --target x86_64-unknown-linux-musl --target-dir /target 2>&1 | grep -E "^(warning|error)" -A5 || true
+    cargo build --release --target x86_64-unknown-linux-musl --target-dir /target >/tmp/build.log 2>&1 && ok=1 || ok=0
+    grep -E "^(warning|error)" -A5 /tmp/build.log || true
+    [ $ok = 1 ] || { echo "BUILD FAILED"; exit 1; }
     cp /target/x86_64-unknown-linux-musl/release/beamdisc dist/beamdisc-linux-x64
     cp /target/x86_64-unknown-linux-musl/release/discinfo dist/discinfo-linux-x64
     echo "built dist/beamdisc-linux-x64"
