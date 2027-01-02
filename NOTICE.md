@@ -19,6 +19,10 @@ patches in `patches/`. Each release also carries a source archive.
 | [libdvdread](https://code.videolan.org/videolan/libdvdread) | 7.1.1 | GPL-2.0-or-later | none (built without libdvdcss) |
 | [libbluray](https://code.videolan.org/videolan/libbluray) and its BD-J jars | 1.5.2 | LGPL-2.1-or-later | `patches/libbluray-*.patch` |
 | [libudfread](https://code.videolan.org/videolan/libudfread) (inside libbluray) | commit `139a2194` | LGPL-2.1-or-later | none |
+| [edge264-mvc](https://github.com/jens-duttke/edge264-mvc) (inside libmpv, 3D Blu-rays) | commit `825f8a5a` | BSD-3-Clause (text below) | none |
+| [QuickJS-NG](https://github.com/quickjs-ng/quickjs) (HD DVD menus) | 0.19.0 | MIT (text below) | none |
+| [PDFium](https://pdfium.googlesource.com/pdfium) (PDFs on DVDs), as built by [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) | chromium/8244 | BSD-3-Clause and Apache-2.0, with further libraries (all texts in `client/assets/licenses/pdfium.txt`) | none |
+| [pdfrx](https://github.com/espresso3389/pdfrx) (Flutter plugin) | 3.9.2 | MIT | none |
 | [libplacebo](https://code.videolan.org/videolan/libplacebo) (Linux build) | 7.387.0 | LGPL-2.1-or-later | none |
 | [SDL](https://libsdl.org) (Linux build, gamepads) | 3.4.22 | Zlib | none |
 | [FreeType](https://freetype.org) (Android build) | 2.13.3 | FTL or GPL-2.0-or-later (used under GPL-2.0-or-later) | none |
@@ -61,6 +65,23 @@ unmodified. Their license is next to them.
 
 `patches/libdvdcss-0001-*.patch` is a fix offered upstream. BeamDisc does not
 ship libdvdcss.
+
+## Caption fonts
+
+The client's closed captions can be shown in these fonts, all under the SIL
+Open Font License 1.1. They are unchanged, from the Google Fonts repository;
+each licence is beside its font in `client/assets/fonts` and on the app's
+licenses page: Cousine, Courier Prime, PT Serif, PT Sans, Comic Neue, Damion,
+Alegreya Sans SC.
+
+The language flags in `client/assets/flags` are from flag-icons (https://github.com/lipis/flag-icons),
+under the MIT license in `client/assets/flags/LICENSE`.
+
+## TheDiscDB
+
+When it's turned on, names of extras and tracks come from TheDiscDB
+(https://thediscdb.com), whose data is under the MIT license
+(https://github.com/TheDiscDb/data). None of it is included in BeamDisc.
 
 ## Dart and Flutter packages
 
@@ -214,8 +235,10 @@ Generated with `build/win/notice.sh`. MSYS2 packages come from
 | vk_swiftshader.dll | SwiftShader (media_kit) | | Apache-2.0 |
 | vulkan-1.dll | MSYS2 vulkan-loader | 1~1.4.363.0-1 | Apache-2.0 |
 | xvidcore.dll | MSYS2 xvidcore | 1.3.7-5 | GPL |
-| zlib.dll | zlib (media_kit) | | Zlib |
 | zlib1.dll | MSYS2 zlib | 1.4-2 | Zlib |
+| msvcp140.dll | Microsoft Visual C++ runtime | | Microsoft redistributable |
+| vcruntime140.dll | Microsoft Visual C++ runtime | | Microsoft redistributable |
+| vcruntime140_1.dll | Microsoft Visual C++ runtime | | Microsoft redistributable |
 
 ## Linux client: bundled libraries
 
@@ -234,12 +257,55 @@ trademarks of their owners. BeamDisc uses them only as words, to say what a
 disc holds. It isn't made, licensed or endorsed by any of them, and its
 badges are its own design, not their logos.
 
+## QuickJS-NG's license
+
+The MIT License (MIT)
+ 
+Copyright (c) 2017-2026 Fabrice Bellard
+Copyright (c) 2017-2024 Charlie Gordon
+Copyright (c) 2023-2026 Ben Noordhuis
+Copyright (c) 2023-2026 Saúl Ibarra Corretgé
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+## edge264-mvc's license
+
+```
+Copyright (c) 2013-2014, Celticom / TVLabs
+Copyright (c) 2014-2026 Thibault Raffaillac <traf@kth.se>
+Copyright (c) 2026 Jens Duttke
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 ## Android client: bundled libraries
 
 `libmpv.so` is one library with everything below linked in, built from
 source by `build/android/build.sh`: mpv, FFmpeg (9.1, GPL-3.0-or-later,
 with MediaCodec), libdvdnav, libdvdread, libbluray (without BD-J),
-libudfread, libplacebo, FreeType, FriBidi, HarfBuzz, libass, and LLVM's
+libudfread, edge264-mvc, libplacebo, FreeType, FriBidi, HarfBuzz, libass, and LLVM's
 libc++ (Apache-2.0 WITH LLVM-exception) from the Android NDK.
 `libmediakitandroidhelper.so` (media_kit's JNI helper, MIT) is taken
 unchanged from media_kit's libmpv-android-video-build v1.1.7 release. The

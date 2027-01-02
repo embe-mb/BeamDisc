@@ -226,6 +226,42 @@ last lines of a picture still use the C code.
 The other causes were in the client (`client/lib/android_video.dart` and
 `_moveTo` in `client/lib/screens/player.dart`).
 
+## ffmpeg-0003: closed captions on DVDs that start with the even field
+
+**Symptom.** With closed captions chosen, some DVDs showed none, though the
+track was in the list.
+
+**Cause.** A DVD keeps captions for both fields of the picture, and nearly
+always only the odd one has any. FFmpeg's caption decoder settled on the field
+of the very first pair of bytes, even an empty one. On discs whose blocks start
+with the even field, that is padding, so every real caption was skipped.
+
+**Fix.** The field is chosen by the first valid caption code or text.
+
+**Tested** on such a disc: no captions before, and they show in time after.
+
+## ffmpeg-0005: converting subtitles that fade
+
+Only in the server's converter. An HD DVD's subtitles are DVD subpictures,
+which it turns into DVB subtitles. `ffmpeg` asked the decoder for the later
+states of a changing subpicture (ffmpeg-0001) only at the end of the file, so
+one that fades in vanished after its first step. It now asks after every
+subpicture. One without an end time stays up until the next, instead of being
+cleared as soon as it was drawn.
+
+Tested on discs whose subtitles fade in and out, and on ones whose don't.
+
+## ffmpeg-0004: faster VC-1 on phones
+
+**Symptom.** Phones have no video chip support for VC-1, so films in it are
+decoded by the processor, and part of that work was plain C code.
+
+**Fix.** The luma motion compensation is written in NEON for 64-bit ARM.
+
+**Tested.** The decoded pictures of two films are identical with and without
+it. On a phone's fast cores one of them decodes about 8% faster; the other is
+unchanged.
+
 ## mpv-0005: a disc jump is not the end of the file
 
 **Symptom.** After picking an item on a Blu-ray menu (e.g. a language menu),
@@ -465,6 +501,19 @@ was held up: 35 to 45 frames a second on a 60 Hz screen while a film played
 Windows plugin's already did, and mpv hands each frame over 25 ms before it's
 due, about what Flutter needs to show it.
 
+## media_kit_video-0008: Linux draws video on a thread of its own
+
+0006 drew each picture on Flutter's raster thread, 25 ms before it was due. On
+a small graphics chip one picture with the neural scaler takes about that long,
+so pictures reached the screen a refresh early or late: visible stutter with no
+dropped frames. Now mpv draws on its own thread into one of three textures,
+and Flutter gets a picture once it's finished and due. Large draws go to the
+chip in strips, two at a time, because the desktop's own drawing can't
+overtake what has already been handed over. Needs mpv-0029.
+
+Measured on a handheld PC at 60 Hz with a film DVD at Best: pictures held for
+the wrong number of refreshes went from 25-29% to 2-7%.
+
 ## media_kit_video-0007: have the Windows graphics driver give memory back
 
 NVIDIA's Direct3D driver keeps a record of about 650 bytes for each thing
@@ -700,3 +749,296 @@ Blu-ray's Java menus the application read and wrote numbers in the user's own
 format: opening another disc crashed it, and where decimals are written with a
 comma the video shaders were broken (a plain blue picture). libbluray now puts
 the number locale back once Java has started.
+
+## mpv-0029: hand over the next frame early
+
+`--video-timing-offset` can't make mpv hand over a frame before the one before
+it is due. `--video-release-offset` lets go of that one earlier, for an
+application that takes frames ahead of time and shows them itself.
+
+## mpv-0030: a film that follows a single still
+
+mpv takes a video with one lone picture at time 0 for an image, and keeps to
+that. A DVD can open on such a still and go straight on to the film, which then
+played without a clock: no position, no resume, no skipping from where you are.
+The mark is now dropped when the disc jumps on.
+
+## libdvdnav-0004: play on without a damaged NAV packet
+
+A DVD's film is cut into short units that each begin with a NAV packet. When one
+was unreadable, libdvdnav gave up, and playback jumped to the end of the film.
+The picture and sound after it are usually intact, so they are now handed out as
+they come until the next good NAV packet or the end of the cell. It still gives
+up after 32 MB without one, and in a part with several camera angles.
+
+## mpv-0031: forced subtitles while subtitles are off
+
+A Blu-ray can mark single subtitles as forced: a sign or a few words in another
+language, to be shown even with subtitles off. While the disc's menus are in
+charge and it has subtitles off, mpv now keeps the disc's chosen subtitle stream
+and shows only those marked (`--sub-forced-events-only`). Choosing a subtitle
+track shows them all again. Tested with a small made-up disc.
+
+## libbluray-0006: the size of 4K video for Java menus
+
+A missing `break` meant that a disc's Java program asking for the size of a
+3840x2160 video was told there was none.
+
+## mpv-0032 and libbluray-0007: picture-in-picture
+
+A Blu-ray can carry a second, small video with its own sound in the same stream
+as the film. `disc-pip` turns it on and off, the disc's own menus can do so too,
+and `disc-pip-available` tells whether the playing title has one.
+
+- The small video is decoded in software and drawn as an overlay below the
+  subtitles and menus. The film's own decoding doesn't change.
+- libbluray read the position, size and "dark is see-through" level from the
+  playlist but had no call to get them: `bd_get_pip_placements()`.
+- Its sound is mixed into the film's, which goes down while there is some.
+- Turning it on reads again from the current position, since what is buffered
+  came without it.
+
+Not covered: small videos that the disc keeps in a separate file, and a place
+or size that a Java program sets by itself. Tested with one disc.
+
+### mpv-0033 and libbluray-0008: a disc's own picture-in-picture switch
+
+- **libbluray-0008** splits the Java `PiPControl` from the `AsynchronousPiPControl`. They were
+  one object, and a disc that wants the first but not the second found neither, so its own
+  picture-in-picture switch did nothing.
+- **mpv-0033** stops a small badge that a disc's Java program keeps over the film from counting as a
+  menu. The film was treated as a menu for as long as it played: no player controls, chapters or
+  subtitles. An overlay is a badge if all that shows of it fits a box of 5% of the picture and a
+  main title longer than 20 minutes is playing. `disc-badge` tells the player about it.
+- Tested on a disc with both: its menu's switch and its badge turn the video on and off.
+
+### mpv-0034: telling when there is something to see
+
+- With picture-in-picture off, the small video's packets are now still read, and one picture per
+  group is decoded to see whether it is more than black. `disc-pip-showing` tells the player, which
+  can then offer it.
+- `disc-badge-box` is where a disc's own badge is, in parts of the picture, so that it can be tapped.
+
+## mpv-0035 and libbluray-0009: text subtitles
+
+A Blu-ray can carry subtitles as text, each language in a small file of its own, with fonts from the
+disc. All of them have the same stream number, so mpv listed a single track that showed nothing.
+
+- **libbluray-0009** adds `bd_get_text_subtitle()`: the lines of one clip as ASS events with the
+  disc's own font, size, colours, outline and place, and the font files. libbluray's own drawing of
+  them has no smooth edges and no outline.
+- **mpv-0035** lists each as a track and delivers its lines as the film gets to them. The size,
+  position and colour settings for picture subtitles apply to these as well, and so do lines that a
+  disc marks as always shown.
+- The text and fonts come from the disc and aren't trusted: characters that ASS would take for
+  commands are escaped. Both parsers were run on randomly damaged input under ASan and UBSan.
+
+Not covered: text that isn't UTF-8 or UTF-16, text written from top to bottom or right to left by
+the disc's own layout setting, and changes of position or colour during a line. Tested with one disc.
+
+## mpv-0036 and libbluray-0010: camera angles, and images in Java menus
+
+- Choosing another angle did nothing on a disc where the angles are only at some scenes.
+  **mpv-0036** tells libbluray before the seek that follows, and **libbluray-0010** takes the new
+  angle up at the next clip if the current one has no place left to change.
+- A Java menu could hang while loading, now and then. libbluray reported some images as broken right
+  after they had loaded, if the disc's program checked them a moment later. Also in libbluray-0010.
+
+## mpv-0037 and libbluray-0011: the film in a small frame of a Java menu
+
+A menu opened over the film can shrink the film into a frame on its page. libbluray only remembered
+the size, so the film stayed as it was and a corner of it showed in the frame.
+
+- **libbluray-0011** adds `bd_register_video_area_proc()`, which tells the player the place on the
+  screen and the part of the video to show there. The values come from the disc and are limited.
+- **mpv-0037** draws the video there. The menu and the subtitles stay in place. It ends with the
+  disc's player or title.
+
+Tested with one disc.
+
+## mpv-0043 and libbluray-0014: menus made of stills
+
+Some Blu-ray pages are slideshows: a held picture for each choice, and buttons that have no pictures
+of their own. Such a page opened on the wrong picture and then took no keys.
+
+- **libbluray-0014** lets invisible buttons take keys, and ends a still where the next picture
+  starts. A picture that began exactly at the still's OUT time was shown instead of it, and its
+  buttons were loaded too.
+- **mpv-0043** counts such a page as a menu, and shows the next still when moving forward as well.
+
+Invisible buttons have no known size, so the mouse can't point at them: use the arrow keys and
+Enter.
+
+## mpv-0042 and libbluray-0013: the mouse in Blu-ray menus
+
+A Java menu usually listens only to the arrow keys, so the mouse did nothing there.
+
+- **libbluray-0013** presses an arrow key and looks at which part of the menu changed. That is where the
+  highlight went. It remembers the places, steers the highlight to the mouse and presses Enter only when
+  the highlight is under the click. A page that changes a lot is learned afresh. Keys pressed by the
+  viewer stop it at once. A menu with mouse support of its own gets the mouse events instead.
+- In other menus a button can be just a line under a word that is part of the video. The word now counts too.
+- **mpv-0042** reports a button under the mouse in Java menus, once it has been found.
+
+Tested on Windows with two Java menus and two others.
+
+## mpv-0041: the small video in step with the film
+
+Picture-in-picture looked slower than it is. Its pictures were swapped whenever the player woke up,
+up to 50 ms before the film's frame was drawn: some were never seen, others stayed too long. The
+pictures around the current time now wait where the overlays are drawn, and each frame of the film
+gets the one for its time. A small video with more pictures than the film (30 against 24 a second)
+gets redraws in between. For those the film's frames are taken later than usual, since nothing can be
+redrawn from when one is taken until it's shown.
+
+Tested on Windows by logging what was drawn for ten seconds: 24 a second on a Blu-ray and 30 on an
+HD DVD, none left out.
+
+## mpv-0040: a small video over the film, where the app wants it
+
+An HD DVD can carry a second, small video beside the film, and the disc's own program says when and
+where to show it. BeamDisc runs that program itself, so mpv has to be told: `disc-pip-place` takes
+"x y scale crop_x crop_y crop_w crop_h opacity" on a screen of 1920x1080 and shows the file's second
+video there, in step with the film and below its subtitles. Empty shows none, and it ends with the
+file. Numbers are checked and limited. It uses what mpv-0032 does for Blu-rays.
+
+Tested with one disc, whose second video is H.264. The second video's own sound isn't mixed in.
+
+## mpv-0039: text subtitles without a font after a seek
+
+A Blu-ray's text subtitles bring their own font, sent with the first line. A seek soon after they
+were chosen threw that line away, and the font with it: without a system font to fall back on, as
+on Android, no text was drawn. The font now goes with the first line after each seek too; the
+decoder already leaves out a font it has.
+
+## mpv-0038 and libbluray-0012: Blu-ray 3D
+
+A 3D Blu-ray has the film as usual, and what differs for the second eye (H.264 MVC) in a stream of
+its own, in other files. FFmpeg can't decode that part.
+
+- **libbluray-0012** finds those files through the playlist and gives the second eye's part of a
+  picture by its decoding time, reading beside the playback. Sizes from the disc are checked and
+  limited.
+- **mpv-0038** puts that part behind the film's in each packet, so seeking and caching stay in
+  step, and decodes both with [edge264-mvc](https://github.com/jens-duttke/edge264-mvc) on the
+  processor. `--disc-3d` is `no` (the default), `sbs`, `tab`, `sbs-full` or `red-cyan`,
+  `--disc-3d-swap` swaps the eyes, and `disc-3d-available` tells whether what plays is in 3D.
+  Menus and subtitles are drawn once for each eye, without a depth of their own, and a menu can be
+  pointed at in either. With 3D off, nothing of this is read or decoded.
+
+Tested with one disc: the film's pictures were identical to FFmpeg's. The 3D effect wasn't checked
+on a 3D screen.
+
+## mpv-0044: warnings stored as one picture
+
+Some Blu-rays keep each warning as a playlist with a single picture in it: ten
+seconds long, but only one frame to read. That frame was read at once, and the
+disc went straight on to the next screen, so several flashed by. The disc's
+program is now held at the end of such a playlist (one that needs under 4 Mbit/s
+for its length) until its time is over. Pausing pauses the wait too, and a
+skip or any key the disc gets ends it. A new property, `disc-still`, is true
+meanwhile, so that a player doesn't take the wait for loading.
+
+Tested: four warnings in a row on such a disc each stay for the length the
+disc gives (10, 10, 5 and 10 seconds), skipping and pausing in one, and the
+menus of other discs.
+
+## mpv-0045: where a disc's program saves
+
+Blu-ray Java programs can save bookmarks, settings and scores. libbluray keeps
+these in one folder for everyone on the computer. `bluray-saves-dir` names
+another, in which `ada` (the program's own files) and `buda` (what belongs to
+the disc) are made. BeamDisc gives each profile its own and keeps it in step
+with the server. The sandbox is as before: a disc's program can only reach
+these two folders and the disc.
+
+## mpv-0046: the right names for a disc's tracks
+
+A track kept the language of the first clip that was opened, often a menu or a
+trailer. In the film the same stream can be another language, so a list could
+name one subtitle wrongly. The details are asked for again whenever another
+title starts.
+
+## mpv-0047: timed stills inside playlists
+
+A playlist can also hold its last picture for a set time. Those were passed
+over at once too, which is how warnings flashed by. They now stay for the
+length the disc gives. Pausing and skipping work as with mpv-0044.
+
+## libbluray-0015: the mouse in more menus
+
+The first version of the mouse support (libbluray-0013) got lost in menus with
+lists that slide, boxes that open beside a list, or descriptions that change
+with every step.
+
+- The picture is held while the search is on, so nothing is seen flickering.
+- An arrow that opened another part of the menu is taken back.
+- A click on a word in a list that slides is followed to where the word went.
+- In menus without Java, helper buttons nobody can see and pieces of the
+  background no longer take the mouse.
+
+A disc's program doesn't say where its buttons are: most draw them on their
+own, with names removed from the program. So they are found by watching what
+the arrow keys change. The first move on a new page can take two or three
+seconds; after that it is quick.
+
+Tested with five Java menus and one other.
+
+## mpv-0048: a DVD's forced subtitles
+
+With subtitles off, a player still shows what a disc marks as forced, such as
+signs or lines in another language. There are two ways a DVD does that:
+pictures marked inside an ordinary track, or a track of its own for a dubbed
+language, where nothing is marked and all of it is meant. Both are shown now.
+
+Tested on two DVDs with a track of its own. No disc with marked pictures
+inside an ordinary track was found among 60, so that way is untested.
+
+## mpv-0049: the sounds of a menu
+
+A Blu-ray can have short sounds for moving and choosing in its menus. They're
+in a file of their own, and nothing played them. The property `disc-sound` now
+hands each one out as a WAV file when the disc asks for it, for the app to
+play over whatever else is heard. Lengths are limited, and the data is the
+disc's own PCM.
+
+## mpv-0050: the sound of an HD DVD's small video
+
+It's a stream of its own next to the film's. It is mixed in the same way as a
+Blu-ray's (mpv-0032), only while the small video can be seen. Recorded from
+the speakers, it matches the stream played alone, in time to about 10 ms.
+
+## ffmpeg-0006 and mpv-0051: Super Video CD subtitles
+
+Subtitles on a Super Video CD ("Overlay Graphics and Text") are small pictures
+in a stream of their own, up to four languages. FFmpeg didn't know them: the
+demuxer now puts their parts together, and a new decoder draws them.
+
+The format was never published, so this follows the descriptions people made
+from discs. They disagree on the order of the two colour values; the order
+used here is a DVD's (Cr, then Cb). If a real disc's subtitles have red and
+blue swapped, that's why.
+
+No disc with such subtitles was at hand. It was tested with one made for it:
+34 subtitles in two languages come out pixel for pixel as they went in, at the
+right time and place. 40 damaged copies of it were read without a crash.
+Sizes are limited to the picture's, and a missing part drops the subtitle.
+The subtitles of China Video Discs are another format, which isn't supported.
+
+## mpv-0052: switching tracks after a seek
+
+Turning on subtitles on an HD DVD or a Video CD after a seek showed nothing
+until the film had passed what was already loaded. mpv reads that part again
+when a track is switched, but gave up on it when two frames of sound had the
+same time, which is common in these files after a seek. It no longer does.
+
+## media_kit-0002: screenshots on 32-bit devices
+
+`Player.screenshot` always failed on 32-bit Android: the bindings declared
+C's `size_t` as 64 bits, so the picture's length was read together with what
+follows it in memory and refused as out of range. It is now as large as the
+device makes it. The command's argument list was also given too little
+memory and no null pointer at its end, which the call requires.
+
+Tested on a 32-bit build in the Android emulator: a DVD's jacket picture,
+which is read this way, now shows.

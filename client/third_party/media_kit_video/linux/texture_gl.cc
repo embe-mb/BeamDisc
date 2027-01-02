@@ -88,85 +88,403 @@ static void texture_gl_delete_pending_names() {
   g_mutex_unlock(&texture_gl_pending_mutex);
 }
 
+// BeamDisc: mpv draws on a thread of its own, into one of three textures, and
+// Flutter is given a picture once the graphics chip has finished it and it is
+// due. Drawn on Flutter's raster thread, a picture that took the chip long
+// (Settings > Picture > Best) reached the screen a refresh late, others in
+// time: a quarter of a film's pictures stayed for too long or too short, with
+// none counted as dropped.
+typedef struct {
+  // Render thread
+  guint32 fbo;
+  guint32 texture;
+  EGLImageKHR image;  // Shares |texture| with Flutter's context
+  gint32 width;
+  gint32 height;
+  guint32 serial;     // Which |image| this is
+  // Raster thread
+  guint32 name;       // Flutter's texture of |image|
+  guint32 name_serial;
+} TextureGLBuffer;
+
+#define TEXTURE_GL_BUFFERS 3
+// How long before a picture is due Flutter gets it: about what it then takes
+// to reach the screen.
+#define TEXTURE_GL_LEAD_NS (G_GINT64_CONSTANT(25) * 1000000)
+// To spare between a picture's drawing and that
+#define TEXTURE_GL_SPARE_NS (G_GINT64_CONSTANT(4) * 1000000)
+// Pixels in a strip, and the most strips a draw is cut into
+#define TEXTURE_GL_STRIP (64 * 1024)
+#define TEXTURE_GL_MAX_STRIPS 30
+// Never hold a picture longer than this, whatever its time says
+#define TEXTURE_GL_MAX_WAIT_NS (G_GINT64_CONSTANT(100) * 1000000)
+
 struct _TextureGL {
   FlTextureGL parent_instance;
-  guint32 name;              // Flutter's texture name
-  EGLContext name_context;   // The EGL context |name| was made in
-  guint32 fbo;               // mpv's FBO
-  guint32 mpv_texture;       // mpv's texture
-  EGLImageKHR egl_image;     // EGLImage for sharing between contexts
-  guint32 current_width;
-  guint32 current_height;
-  // BeamDisc: the picture size a redraw was last asked for (see below)
-  gint32 recheck_width;
-  gint32 recheck_height;
+  TextureGLBuffer buffers[TEXTURE_GL_BUFFERS];
+  EGLContext name_context;  // The EGL context the names were made in
+  guint32 empty_name;       // 1x1, before the first picture
+  gint32 shown_width;       // The size Flutter was last told
+  gint32 shown_height;
+  guint32 next_serial;
+  // Guarded by |mutex|
+  GMutex mutex;
+  GCond cond;
+  int front;       // Flutter's
+  int ready;       // The newest finished one, or a used one (|fresh| FALSE)
+  int back;        // The render thread's
+  gboolean fresh;
+  gboolean wanted;
+  gboolean stop;
+  GThread* thread;
   VideoOutput* video_output;
 };
 
 G_DEFINE_TYPE(TextureGL, texture_gl, fl_texture_gl_get_type())
 
 static void texture_gl_init(TextureGL* self) {
-  self->name = 0;
+  for (int i = 0; i < TEXTURE_GL_BUFFERS; i++) {
+    self->buffers[i] = TextureGLBuffer{};
+    self->buffers[i].image = EGL_NO_IMAGE_KHR;
+  }
   self->name_context = EGL_NO_CONTEXT;
-  self->fbo = 0;
-  self->mpv_texture = 0;
-  self->egl_image = EGL_NO_IMAGE_KHR;
-  self->current_width = 1;
-  self->current_height = 1;
-  self->recheck_width = 0;
-  self->recheck_height = 0;
+  self->empty_name = 0;
+  self->shown_width = 1;
+  self->shown_height = 1;
+  self->next_serial = 1;
+  self->front = 0;
+  self->ready = 1;
+  self->back = 2;
+  self->fresh = FALSE;
+  self->wanted = FALSE;
+  self->stop = FALSE;
+  self->thread = NULL;
   self->video_output = NULL;
+  g_mutex_init(&self->mutex);
+  g_cond_init(&self->cond);
+}
+
+static void texture_gl_free_buffer(EGLDisplay display, TextureGLBuffer* b) {
+  if (b->image != EGL_NO_IMAGE_KHR) {
+    eglDestroyImageKHR(display, b->image);
+    b->image = EGL_NO_IMAGE_KHR;
+  }
+  if (b->texture != 0) {
+    glDeleteTextures(1, &b->texture);
+    b->texture = 0;
+  }
+  if (b->fbo != 0) {
+    glDeleteFramebuffers(1, &b->fbo);
+    b->fbo = 0;
+  }
+  b->width = b->height = 0;
+}
+
+static void texture_gl_make_buffer(TextureGL* self,
+                                   EGLDisplay display,
+                                   EGLContext context,
+                                   TextureGLBuffer* b,
+                                   gint32 width,
+                                   gint32 height) {
+  texture_gl_free_buffer(display, b);
+  glGenFramebuffers(1, &b->fbo);
+  glBindFramebuffer(GL_FRAMEBUFFER, b->fbo);
+  glGenTextures(1, &b->texture);
+  glBindTexture(GL_TEXTURE_2D, b->texture);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA,
+               GL_UNSIGNED_BYTE, NULL);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                         b->texture, 0);
+  EGLint attributes[] = {EGL_NONE};
+  b->image = eglCreateImageKHR(display, context, EGL_GL_TEXTURE_2D_KHR,
+                               (EGLClientBuffer)(guintptr)b->texture,
+                               attributes);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  b->width = width;
+  b->height = height;
+  b->serial = self->next_serial++;
+}
+
+// The graphics chip can't put a draw aside for a more urgent one. The scalers
+// of Settings > Picture > Best keep a small one busy for several milliseconds
+// a draw, and the desktop, waiting behind them, missed refreshes. So each large
+// draw is given to it in strips. The kernel takes work in the order it came, so
+// only two strips are handed over at a time: the desktop's turn can come after
+// any of them.
+static thread_local GLsync texture_gl_strips[2] = {NULL, NULL};
+static thread_local gboolean texture_gl_fences = FALSE;
+
+void texture_gl_draw_arrays(guint32 mode, gint32 first, gint32 count) {
+  GLint box[4] = {0, 0, 0, 0};
+  gboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+  glGetIntegerv(scissor ? GL_SCISSOR_BOX : GL_VIEWPORT, box);
+  gint64 area = (gint64)box[2] * box[3];
+  int strips = (int)CLAMP(area / TEXTURE_GL_STRIP, 1, TEXTURE_GL_MAX_STRIPS);
+  if (strips == 1 || !texture_gl_fences) {
+    glDrawArrays(mode, first, count);
+    return;
+  }
+  if (!scissor) {
+    glEnable(GL_SCISSOR_TEST);
+  }
+  for (int i = 0; i < strips; i++) {
+    GLint from = (GLint)((gint64)box[3] * i / strips);
+    GLint to = (GLint)((gint64)box[3] * (i + 1) / strips);
+    glScissor(box[0], box[1] + from, box[2], to - from);
+    glDrawArrays(mode, first, count);
+    GLsync before = texture_gl_strips[0];
+    texture_gl_strips[0] = texture_gl_strips[1];
+    texture_gl_strips[1] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
+    if (before != NULL) {
+      glClientWaitSync(before, 0, G_GUINT64_CONSTANT(100000000));
+      glDeleteSync(before);
+    }
+  }
+  glScissor(box[0], box[1], box[2], box[3]);
+  if (!scissor) {
+    glDisable(GL_SCISSOR_TEST);
+  }
+}
+
+// Until the graphics chip has finished what this context gave it
+static void texture_gl_wait_finished() {
+  for (int i = 0; i < 2; i++) {
+    if (texture_gl_strips[i] != NULL) {
+      glDeleteSync(texture_gl_strips[i]);
+      texture_gl_strips[i] = NULL;
+    }
+  }
+  GLsync fence = texture_gl_fences
+                     ? glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
+                     : NULL;
+  if (fence == NULL) {
+    glFinish();
+    return;
+  }
+  glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT,
+                   G_GUINT64_CONSTANT(500000000));
+  glDeleteSync(fence);
+}
+
+// Waits until |time| (mpv's clock), if a new picture is still that far off.
+// |mutex| is held.
+static void texture_gl_wait_until(TextureGL* self,
+                                  mpv_handle* handle,
+                                  gint64 time) {
+  gint64 wait = time - mpv_get_time_ns(handle);
+  if (wait <= 0) {
+    return;
+  }
+  gint64 until =
+      g_get_monotonic_time() + MIN(wait, TEXTURE_GL_MAX_WAIT_NS) / 1000;
+  while (!self->stop && g_cond_wait_until(&self->cond, &self->mutex, until)) {
+  }
+}
+
+static gpointer texture_gl_render_thread(gpointer data) {
+  TextureGL* self = (TextureGL*)data;
+  VideoOutput* video_output = self->video_output;
+  EGLDisplay display = video_output_get_egl_display(video_output);
+  EGLContext context = video_output_get_egl_context(video_output);
+  mpv_render_context* render_context =
+      video_output_get_render_context(video_output);
+  mpv_handle* handle = video_output_get_handle(video_output);
+  eglBindAPI(EGL_OPENGL_ES_API);
+  if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) {
+    g_printerr("media_kit: TextureGL: no EGL context for drawing: 0x%x\n",
+               eglGetError());
+    return NULL;
+  }
+  texture_gl_fences = epoxy_gl_version() >= 30;
+  // The picture size a redraw was last asked for (see below)
+  gint32 recheck_width = 0, recheck_height = 0;
+  // How long a picture takes to draw
+  gint64 cost = 0;
+
+  g_mutex_lock(&self->mutex);
+  while (!self->stop) {
+    if (!self->wanted) {
+      g_cond_wait(&self->cond, &self->mutex);
+      continue;
+    }
+    self->wanted = FALSE;
+    TextureGLBuffer* b = &self->buffers[self->back];
+    g_mutex_unlock(&self->mutex);
+
+    gint32 width = (gint32)video_output_get_width(video_output);
+    gint32 height = (gint32)video_output_get_height(video_output);
+    gboolean drawn = FALSE;
+    gint64 due = 0;
+    if (width > 0 && height > 0) {
+      if (b->width != width || b->height != height) {
+        texture_gl_make_buffer(self, display, context, b, width, height);
+      }
+      mpv_render_frame_info info{0, 0};
+      mpv_render_context_get_info(
+          render_context,
+          mpv_render_param{MPV_RENDER_PARAM_NEXT_FRAME_INFO, &info});
+      // A redraw (paused, a new size) is shown at once
+      if ((info.flags & MPV_RENDER_FRAME_INFO_PRESENT) &&
+          !(info.flags & MPV_RENDER_FRAME_INFO_REDRAW)) {
+        due = info.target_time;
+        // As late as it can be: the graphics chip does one thing at a time,
+        // and right after the last picture was handed over it's Flutter's and
+        // the desktop's turn to put that one on the screen.
+        g_mutex_lock(&self->mutex);
+        texture_gl_wait_until(self, handle,
+                              due - TEXTURE_GL_LEAD_NS - cost -
+                                  TEXTURE_GL_SPARE_NS);
+        gboolean stop = self->stop;
+        g_mutex_unlock(&self->mutex);
+        if (stop) {
+          g_mutex_lock(&self->mutex);
+          break;
+        }
+      }
+      gint64 start = mpv_get_time_ns(handle);
+      glBindFramebuffer(GL_FRAMEBUFFER, b->fbo);
+      mpv_opengl_fbo fbo{(gint32)b->fbo, width, height, 0};
+      int flip_y = 0;
+      int block_for_target_time = 0;
+      mpv_render_param params[] = {
+          {MPV_RENDER_PARAM_OPENGL_FBO, &fbo},
+          {MPV_RENDER_PARAM_FLIP_Y, &flip_y},
+          {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block_for_target_time},
+          {MPV_RENDER_PARAM_INVALID, NULL},
+      };
+      mpv_render_context_render(render_context, params);
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      texture_gl_wait_finished();
+      // The longest of late: a picture that takes longer raises it at once
+      cost = MAX(mpv_get_time_ns(handle) - start, cost - cost / 32);
+      drawn = TRUE;
+    }
+
+    g_mutex_lock(&self->mutex);
+    if (!drawn) {
+      continue;
+    }
+    if (due > 0) {
+      texture_gl_wait_until(self, handle, due - TEXTURE_GL_LEAD_NS);
+    }
+    if (self->stop) {
+      break;
+    }
+    int finished = self->back;
+    self->back = self->ready;
+    self->ready = finished;
+    self->fresh = TRUE;
+    g_mutex_unlock(&self->mutex);
+    video_output_mark_frame(video_output);
+
+    // mpv can report a new picture size just after this frame was drawn at
+    // the old one. A moving picture puts that right with its next frame; a
+    // still one (a disc's menu) has none, so a 4:3 menu after a 16:9 film
+    // stayed in the film's texture, shrunk inside black bars. Check again,
+    // and if the size is now wrong draw once more: once per change.
+    gint32 now_width = (gint32)video_output_get_width(video_output);
+    gint32 now_height = (gint32)video_output_get_height(video_output);
+    gboolean again = FALSE;
+    if (now_width > 0 && now_height > 0 &&
+        (now_width != width || now_height != height)) {
+      again = now_width != recheck_width || now_height != recheck_height;
+      recheck_width = now_width;
+      recheck_height = now_height;
+    } else {
+      recheck_width = recheck_height = 0;
+    }
+    g_mutex_lock(&self->mutex);
+    self->wanted |= again;
+  }
+  g_mutex_unlock(&self->mutex);
+  eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+  eglReleaseThread();
+  return NULL;
+}
+
+void texture_gl_start(TextureGL* self) {
+  if (self->thread == NULL) {
+    self->thread =
+        g_thread_new("mpv-render", texture_gl_render_thread, self);
+  }
+}
+
+void texture_gl_stop(TextureGL* self) {
+  if (self->thread == NULL) {
+    return;
+  }
+  g_mutex_lock(&self->mutex);
+  self->stop = TRUE;
+  g_cond_signal(&self->cond);
+  g_mutex_unlock(&self->mutex);
+  g_thread_join(self->thread);
+  self->thread = NULL;
+}
+
+void texture_gl_draw(TextureGL* self) {
+  g_mutex_lock(&self->mutex);
+  self->wanted = TRUE;
+  g_cond_signal(&self->cond);
+  g_mutex_unlock(&self->mutex);
 }
 
 static void texture_gl_dispose(GObject* object) {
   TextureGL* self = TEXTURE_GL(object);
   VideoOutput* video_output = self->video_output;
-  
-  // Clean up Flutter's texture (in Flutter's context)
-  texture_gl_delete_name(self->name_context, self->name);
-  self->name = 0;
-  
-  // Clean up EGLImage
-  if (self->egl_image != EGL_NO_IMAGE_KHR && video_output != NULL) {
-    EGLDisplay egl_display = video_output_get_egl_display(video_output);
-    eglDestroyImageKHR(egl_display, self->egl_image);
-    self->egl_image = EGL_NO_IMAGE_KHR;
+  texture_gl_stop(self);
+
+  // Flutter's textures (in Flutter's context)
+  texture_gl_delete_name(self->name_context, self->empty_name);
+  self->empty_name = 0;
+  for (int i = 0; i < TEXTURE_GL_BUFFERS; i++) {
+    texture_gl_delete_name(self->name_context, self->buffers[i].name);
+    self->buffers[i].name = 0;
   }
-  
-  // Clean up mpv's OpenGL resources (in mpv's isolated context)
-  if (video_output != NULL && (self->mpv_texture != 0 || self->fbo != 0)) {
-    EGLDisplay egl_display = video_output_get_egl_display(video_output);
-    EGLContext egl_context = video_output_get_egl_context(video_output);
-    
-    if (egl_context != EGL_NO_CONTEXT) {
-      // Whatever this thread had current (GDK's GL context on the platform
-      // thread) is put aside, then comes back
-      IsolatedEglSaved saved;
-      EGLint error = EGL_SUCCESS;
-      if (isolated_egl_enter(egl_display, egl_context, &saved, &error)) {
-        if (self->mpv_texture != 0) {
-          glDeleteTextures(1, &self->mpv_texture);
-        }
-        if (self->fbo != 0) {
-          glDeleteFramebuffers(1, &self->fbo);
-        }
-      }
-      isolated_egl_leave(egl_display, &saved);
+
+  // mpv's (in its isolated context). Whatever this thread had current (GDK's
+  // GL context on the platform thread) is put aside, then comes back.
+  // Without the isolated context, they went with it (eglDestroyContext).
+  if (video_output != NULL) {
+    EGLDisplay display = video_output_get_egl_display(video_output);
+    EGLContext context = video_output_get_egl_context(video_output);
+    IsolatedEglSaved saved;
+    EGLint error = EGL_SUCCESS;
+    gboolean entered = FALSE;
+    if (context != EGL_NO_CONTEXT) {
+      entered = isolated_egl_enter(display, context, &saved, &error);
     }
-    // Without the isolated context, they went with it (eglDestroyContext)
-    self->mpv_texture = 0;
-    self->fbo = 0;
+    for (int i = 0; i < TEXTURE_GL_BUFFERS; i++) {
+      TextureGLBuffer* b = &self->buffers[i];
+      if (!entered) {
+        b->texture = b->fbo = 0;
+      }
+      texture_gl_free_buffer(display, b);
+    }
+    if (context != EGL_NO_CONTEXT) {
+      isolated_egl_leave(display, &saved);
+    }
   }
-  
-  self->current_width = 1;
-  self->current_height = 1;
   self->video_output = NULL;
   G_OBJECT_CLASS(texture_gl_parent_class)->dispose(object);
+}
+
+static void texture_gl_finalize(GObject* object) {
+  TextureGL* self = TEXTURE_GL(object);
+  g_mutex_clear(&self->mutex);
+  g_cond_clear(&self->cond);
+  G_OBJECT_CLASS(texture_gl_parent_class)->finalize(object);
 }
 
 static void texture_gl_class_init(TextureGLClass* klass) {
   FL_TEXTURE_GL_CLASS(klass)->populate = texture_gl_populate_texture;
   G_OBJECT_CLASS(klass)->dispose = texture_gl_dispose;
+  G_OBJECT_CLASS(klass)->finalize = texture_gl_finalize;
 }
 
 TextureGL* texture_gl_new(VideoOutput* video_output) {
@@ -183,178 +501,59 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
                                      guint32* height,
                                      GError** error) {
   TextureGL* self = TEXTURE_GL(texture);
-  VideoOutput* video_output = self->video_output;
   // Names of disposed textures made in this context
   texture_gl_delete_pending_names();
-  
-  gint32 required_width = (guint32)video_output_get_width(video_output);
-  gint32 required_height = (guint32)video_output_get_height(video_output);
-  
-  if (required_width > 0 && required_height > 0) {
-    gboolean first_frame = self->name == 0 || self->fbo == 0 || self->mpv_texture == 0;
-    gboolean resize = self->current_width != required_width ||
-                      self->current_height != required_height;
-    
-    if (first_frame || resize) {
-      // Save Flutter's current EGL context
-      EGLDisplay flutter_display = eglGetCurrentDisplay();
-      EGLContext flutter_context = eglGetCurrentContext();
-      EGLSurface flutter_draw = eglGetCurrentSurface(EGL_DRAW);
-      EGLSurface flutter_read = eglGetCurrentSurface(EGL_READ);
-      
-      EGLDisplay egl_display = video_output_get_egl_display(video_output);
-      EGLContext egl_context = video_output_get_egl_context(video_output);
-      
-      // Switch to mpv's isolated context to create/resize mpv's texture and FBO
-      eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_context);
-      
-      // Free previous resources in mpv's context
-      if (!first_frame) {
-        glDeleteTextures(1, &self->mpv_texture);
-        glDeleteFramebuffers(1, &self->fbo);
-        if (self->egl_image != EGL_NO_IMAGE_KHR) {
-          eglDestroyImageKHR(egl_display, self->egl_image);
-        }
-      }
-      
-      // Create mpv's FBO and texture
-      glGenFramebuffers(1, &self->fbo);
-      glBindFramebuffer(GL_FRAMEBUFFER, self->fbo);
-      
-      glGenTextures(1, &self->mpv_texture);
-      glBindTexture(GL_TEXTURE_2D, self->mpv_texture);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, required_width, required_height,
-                   0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-      
-      // Attach mpv's texture to FBO
-      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                             GL_TEXTURE_2D, self->mpv_texture, 0);
-      
-      // Create EGLImage from mpv's texture
-      EGLint egl_image_attribs[] = { EGL_NONE };
-      self->egl_image = eglCreateImageKHR(
-          egl_display,
-          egl_context,
-          EGL_GL_TEXTURE_2D_KHR,
-          (EGLClientBuffer)(guintptr)self->mpv_texture,
-          egl_image_attribs);
-      
-      glBindFramebuffer(GL_FRAMEBUFFER, 0);
-      glBindTexture(GL_TEXTURE_2D, 0);
-      
-      // Flush to ensure mpv's texture is ready
-      glFlush();
-      
-      // Switch back to Flutter's context to create/update Flutter's texture
-      eglMakeCurrent(flutter_display, flutter_draw, flutter_read, flutter_context);
-      
-      // Free previous Flutter texture (the 1x1 one made before the first
-      // frame too)
-      if (self->name != 0) {
-        glDeleteTextures(1, &self->name);
-      }
-      
-      // Create Flutter's texture from EGLImage
-      glGenTextures(1, &self->name);
-      self->name_context = eglGetCurrentContext();
-      glBindTexture(GL_TEXTURE_2D, self->name);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-      glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, self->egl_image);
-      glBindTexture(GL_TEXTURE_2D, 0);
-      
-      self->current_width = required_width;
-      self->current_height = required_height;
-      
-      // Notify Flutter about dimension change
-      video_output_notify_texture_update(video_output);
-      
-      // Flutter's context is already current, so we're ready to render
-    }
-    
-    // Save Flutter's current context
-    EGLDisplay flutter_display = eglGetCurrentDisplay();
-    EGLContext flutter_context = eglGetCurrentContext();
-    EGLSurface flutter_draw = eglGetCurrentSurface(EGL_DRAW);
-    EGLSurface flutter_read = eglGetCurrentSurface(EGL_READ);
-    
-    EGLDisplay egl_display = video_output_get_egl_display(video_output);
-    EGLContext egl_context = video_output_get_egl_context(video_output);
-    mpv_render_context* render_context = video_output_get_render_context(video_output);
-    
-    // Switch to mpv's isolated context for rendering
-    eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_context);
-    
-    // Bind mpv's FBO
-    glBindFramebuffer(GL_FRAMEBUFFER, self->fbo);
-    
-    // Render mpv frame to mpv's texture
-    mpv_opengl_fbo fbo{(gint32)self->fbo, required_width, required_height, 0};
-    int flip_y = 0;
-    // BeamDisc: by default this call waits until the frame is due. It runs on
-    // Flutter's raster thread, so the whole app waited with it, at 35 to 45
-    // frames a second on a 60 Hz screen.
-    int block_for_target_time = 0;
-    mpv_render_param params[] = {
-        {MPV_RENDER_PARAM_OPENGL_FBO, &fbo},
-        {MPV_RENDER_PARAM_FLIP_Y, &flip_y},
-        {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block_for_target_time},
-        {MPV_RENDER_PARAM_INVALID, NULL},
-    };
-    mpv_render_context_render(render_context, params);
-    
-    // Unbind FBO
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    
-    // Flush to ensure rendering is complete
-    glFlush();
-    
-    // Restore Flutter's context
-    eglMakeCurrent(flutter_display, flutter_draw, flutter_read, flutter_context);
+  self->name_context = eglGetCurrentContext();
 
-    // BeamDisc: mpv can report a new picture size just after this frame was
-    // drawn at the old one. A moving picture put that right with its next
-    // frame; a still one (a disc's menu) has none, so a 4:3 menu after a
-    // 16:9 film stayed in the film's texture, shrunk inside black bars.
-    // Check again, and if the size is now wrong ask for one more frame,
-    // which resizes and redraws: once per change.
-    gint32 now_width = (gint32)video_output_get_width(video_output);
-    gint32 now_height = (gint32)video_output_get_height(video_output);
-    if (now_width > 0 && now_height > 0 &&
-        (now_width != required_width || now_height != required_height)) {
-      if (now_width != self->recheck_width ||
-          now_height != self->recheck_height) {
-        self->recheck_width = now_width;
-        self->recheck_height = now_height;
-        video_output_request_frame(video_output);
-      }
-    } else {
-      self->recheck_width = self->recheck_height = 0;
-    }
+  g_mutex_lock(&self->mutex);
+  if (self->fresh) {
+    int shown = self->front;
+    self->front = self->ready;
+    self->ready = shown;
+    self->fresh = FALSE;
   }
-  
+  // From here on this thread's own, until the next call
+  TextureGLBuffer* b = &self->buffers[self->front];
+  g_mutex_unlock(&self->mutex);
+
   *target = GL_TEXTURE_2D;
-  *name = self->name;
-  *width = self->current_width;
-  *height = self->current_height;
-  
-  if (self->name == 0) {
-    // First frame not yet available - create dummy texture in Flutter's context
-    glGenTextures(1, &self->name);
-    self->name_context = eglGetCurrentContext();
-    glBindTexture(GL_TEXTURE_2D, self->name);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    *name = self->name;
+  if (b->image == EGL_NO_IMAGE_KHR) {
+    // No picture yet
+    if (self->empty_name == 0) {
+      glGenTextures(1, &self->empty_name);
+      glBindTexture(GL_TEXTURE_2D, self->empty_name);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA,
+                   GL_UNSIGNED_BYTE, NULL);
+      glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    *name = self->empty_name;
     *width = 1;
     *height = 1;
+    return TRUE;
   }
-  
+
+  if (b->name == 0 || b->name_serial != b->serial) {
+    if (b->name != 0) {
+      glDeleteTextures(1, &b->name);
+    }
+    glGenTextures(1, &b->name);
+    glBindTexture(GL_TEXTURE_2D, b->name);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, b->image);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    b->name_serial = b->serial;
+  }
+  *name = b->name;
+  *width = b->width;
+  *height = b->height;
+  if (self->shown_width != b->width || self->shown_height != b->height) {
+    self->shown_width = b->width;
+    self->shown_height = b->height;
+    // Notify Flutter about dimension change
+    video_output_notify_texture_update(self->video_output);
+  }
   return TRUE;
 }

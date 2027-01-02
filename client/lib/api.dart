@@ -7,8 +7,13 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'converted.dart';
+import 'disc_names.dart';
 import 'disc_structure.dart';
+import 'hddvd/files.dart';
+import 'metadata/title_guess.dart';
+import 'vcd_menu.dart';
 
+export 'disc_names.dart' show DiscNames;
 export 'disc_structure.dart';
 
 enum DiscKind {
@@ -18,6 +23,12 @@ enum DiscKind {
 
   /// A Blu-ray with 4K video. The server lists it as a Blu-ray, with a mark.
   uhd('4K UHD'),
+
+  /// Its films, one after another, are one MPEG file from the server.
+  vcd('VIDEO CD'),
+
+  /// Each of its titles is one MPEG file from the server.
+  hddvd('HD DVD'),
   unknown('DISC');
 
   const DiscKind(this.label);
@@ -29,6 +40,8 @@ enum DiscKind {
         dvdAudio => 'DVD-Audio',
         bluray => 'Blu-ray',
         uhd => '4K UHD',
+        vcd => 'VCD',
+        hddvd => 'HD DVD',
         unknown => 'Disc',
       };
 
@@ -39,6 +52,8 @@ enum DiscKind {
         'dvd-video' => dvdVideo,
         'dvd-audio' => dvdAudio,
         'bluray' => uhd ? DiscKind.uhd : bluray,
+        'vcd' => vcd,
+        'hddvd' => hddvd,
         _ => unknown,
       };
 }
@@ -64,6 +79,26 @@ class ResumePoint {
     return ResumePoint(j['title'] as int, Duration(seconds: j['pos'] as int), Duration(seconds: j['dur'] as int),
         audio: id('audio'), sub: id('sub'));
   }
+}
+
+/// The pictures of a title a user can replace with their own.
+enum Picture {
+  poster('poster', 'cover'),
+
+  /// A whole show's, where [poster] is one season's.
+  showPoster('show-poster', 'own_show_poster'),
+  logo('logo', 'own_logo'),
+  discArt('disc-art', 'own_disc_art');
+
+  const Picture(this.path, this.field);
+
+  /// The picture of this kind kept beside the disc, if there is one.
+  String get localField => 'local_$_kind';
+  String get _kind => field == 'cover' ? field : field.substring(4);
+
+  /// In the server's addresses, and in the metadata it sends.
+  final String path;
+  final String field;
 }
 
 /// What is known about the film on a disc (server: meta.rs). The disc list
@@ -97,10 +132,28 @@ class DiscMeta {
   String? get seasonName => _s('season_name');
   String? get imdb => _s('imdb');
   String? get poster => _s('poster');
+  /// The series' own poster, when [poster] is the season's.
+  String? get showPoster => _s('show_poster');
+
   /// The user's own poster (a picture the server keeps), shown instead.
   String? get cover => _s('cover');
-  bool get hasPoster => cover != null || poster != null;
+  bool get hasPoster => cover != null || local(Picture.poster) != null || poster != null;
   String? get backdrop => _s('backdrop');
+  /// The film's name as its posters draw it: on TMDB, or else fanart.tv.
+  String? get logo => _s('logo');
+  String? get fanartLogo => _s('fanart_logo');
+
+  /// A picture of the disc itself, on fanart.tv.
+  String? get discArt => _s('disc_art');
+
+  /// The user's own picture in place of the usual one, if they chose one.
+  String? own(Picture p) => _s(p.field);
+
+  /// The picture in the disc's own folder, shown unless the user chose one.
+  String? local(Picture p) => _s(p.localField);
+
+  /// How far logos and disc art have been looked for (matcher.dart).
+  int get artwork => fields['artwork'] is int ? fields['artwork'] as int : 0;
   String? get source => _s('source');
 
   /// The edition the information was looked up for ("ja-JP").
@@ -118,7 +171,7 @@ class DiscMeta {
   /// The fields as the server takes them back (PUT .../meta).
   Map<String, String> toForm() => {
         for (final e in fields.entries)
-          if (e.key != 'watched' && e.key != 'watched_at' && e.key != 'resume' && e.key != 'cover' && e.value != null)
+          if (e.key != 'watched' && e.key != 'watched_at' && e.key != 'resume' && !Picture.values.any((p) => p.field == e.key || p.localField == e.key) && e.value != null)
             e.key: e.value is bool ? (e.value == true ? '1' : '0') : '${e.value}',
       };
 
@@ -162,8 +215,20 @@ class Disc {
   /// The film or show it belongs to (its folder) and its place there.
   final DiscSet? set;
 
-  /// The film's title if known, else the film's or show's folder name.
-  String get displayTitle => meta.title ?? set?.name ?? title;
+  /// The film's title if known, else one made from the film's or show's
+  /// folder name.
+  String get displayTitle => meta.title ?? tidyName(set?.name ?? title);
+
+  /// The title, and which of its discs this is: "Some Show · Season 1 · Disc 2".
+  /// Only by number: a disc without one would show its file's name here.
+  String get playingTitle => [displayTitle, playingPart].nonNulls.join(' · ');
+
+  /// Which part of its title this is, "Season 1 · Disc 2", or null if it's
+  /// all of it.
+  String? get playingPart {
+    final parts = [seasonLabel, if (set?.disc case final n?) 'Disc $n'].nonNulls;
+    return parts.isEmpty ? null : parts.join(' · ');
+  }
 
   /// What the disc is called within its title: "Disc 2", or its own name
   /// ("Bonus Features"); null for the only disc of a film kept right in the
@@ -286,6 +351,32 @@ class FolderListing {
   final List<String> dirs;
 }
 
+/// What a disc holds beside the film (the server's extras.rs).
+enum ExtraKind {
+  /// A Blu-ray's picture for the player's menu.
+  picture('picture'),
+  theme('ps3-theme'),
+
+  /// A DVD's: a video still.
+  jacket('jacket'),
+
+  // In a DVD's DVD-ROM part.
+  image('image'),
+  document('document'),
+  video('video');
+
+  const ExtraKind(this.code);
+  final String code;
+  bool get isFile => this == image || this == document || this == video;
+}
+
+class DiscExtra {
+  const DiscExtra(this.kind, this.name, this.url, {this.folder = '', this.size = 0});
+  final ExtraKind kind;
+  final String name, url, folder;
+  final int size;
+}
+
 class ApiException implements Exception {
   ApiException(this.message, [this.status]);
   final String message;
@@ -369,6 +460,49 @@ class BeamDiscApi {
   /// The URL mpv plays. The server only accepts ids it issued, so this
   /// can't name anything outside the libraries.
   String imageUrl(Disc d) => base.resolve(d.image).toString();
+
+  /// The files an HD DVD's menus are made of; null when the server doesn't
+  /// have them.
+  Future<HdFiles?> hdDvdFiles(Disc d) async {
+    final at = 'api/v1/discs/${Uri.encodeComponent(d.id)}/adv/';
+    final j = await _request('GET', '${at}list.json');
+    if (j is! Map<String, dynamic>) return null;
+    return HdFiles.fromJson(j, (i, from, n) async {
+      final req = await _http.getUrl(base.resolve('$at$i'));
+      authHeaders.forEach(req.headers.set);
+      if (n <= 0) return Uint8List(0);
+      req.headers.set('Range', 'bytes=$from-${from + n - 1}');
+      final res = await req.close().timeout(const Duration(seconds: 30));
+      final b = await res.fold(BytesBuilder(copy: false), (b, p) => b..add(p));
+      if (res.statusCode != 206) throw ApiException('Server error ${res.statusCode}', res.statusCode);
+      return b.takeBytes();
+    });
+  }
+
+  /// A title of an HD DVD, and its chapters.
+  String hdDvdTitleUrl(Disc d, int n) => base.resolve('/api/v1/discs/${d.id}/title/$n.evo').toString();
+  String hdDvdChaptersUrl(Disc d, int n) => base.resolve('/api/v1/discs/${d.id}/title/$n.txt').toString();
+
+  /// Something a Video CD's menus play, by its number.
+  String vcdItemUrl(Disc d, int item) => base.resolve('/api/v1/discs/${d.id}/item/$item.mpg').toString();
+
+  /// A Video CD's menus (null: it has nothing to choose, or they're damaged).
+  Future<VcdProgram?> vcdMenu(Disc d) async {
+    try {
+      final j = await _request('GET', 'api/v1/discs/${Uri.encodeComponent(d.id)}/menu.json');
+      final p = VcdProgram.fromJson(j as Map<String, dynamic>);
+      return p.steps.containsKey(p.start) && p.hasMenu ? p : null;
+    } on ApiException {
+      return null;
+    } on TypeError {
+      return null;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  /// A Video CD's chapters, as mpv reads them.
+  String chaptersUrl(Disc d) => base.resolve('/api/v1/discs/${d.id}/chapters.txt').toString();
 
   Future<Object?> _request(String method, String path, {Map<String, String>? form, Uint8List? data}) async {
     try {
@@ -522,6 +656,14 @@ class BeamDiscApi {
     }
   }
 
+  /// Replace the user's own names for what's on the disc, or ([found]) those
+  /// TheDiscDB gave; [listed]: whether it has the disc.
+  Future<DiscNames> saveNames(Disc d, Map<String, String> names, {bool found = false, bool listed = false}) async {
+    final q = found ? 'of=found&listed=${listed ? 1 : 0}' : 'of=own';
+    return DiscNames.fromJson(await _request('PUT', 'api/v1/discs/${Uri.encodeComponent(d.id)}/names?$q', form: names)) ??
+        const DiscNames();
+  }
+
   /// Whether the server can convert Blu-rays for slow connections (null: it
   /// can't, or is an older one).
   Future<ConvertAbility?> convertAbility() async {
@@ -568,19 +710,41 @@ class BeamDiscApi {
 
   /// Replace the disc's metadata with [fields] (watched state stays).
   Future<DiscMeta> saveMeta(Disc d, Map<String, String> fields) async {
-    final m = DiscMeta.fromJson(await _request('PUT', _metaPath(d), form: fields));
+    dynamic j;
+    final form = {...fields};
+    while (j == null) {
+      try {
+        j = await _request('PUT', _metaPath(d), form: form);
+      } on ApiException catch (e) {
+        // An older server refuses what it doesn't know, one field at a time.
+        const newer = ['show_poster', 'logo', 'fanart_logo', 'disc_art', 'artwork'];
+        final odd = e.status == 400 && e.message.contains('unknown field')
+            ? newer.where((k) => form.containsKey(k) && e.message.contains('"$k"')).firstOrNull
+            : null;
+        if (odd == null) rethrow;
+        form.remove(odd);
+      }
+    }
+    final m = DiscMeta.fromJson(j);
     d.meta = m;
     _metaEvents.add(d);
     return m;
   }
 
+  /// Replace the logo and disc art found for a disc, and nothing else.
+  Future<void> saveArtwork(Disc d, Map<String, String> fields) async {
+    d.meta = DiscMeta.fromJson(await _request('PUT', '${_metaPath(d)}?only=artwork', form: fields));
+    _metaEvents.add(d);
+  }
+
   String artUrl(String name) => base.resolve('api/v1/art/${Uri.encodeComponent(name)}').toString();
 
-  /// Make [picture] the poster of these discs. It's sent once.
-  Future<void> savePoster(List<Disc> discs, Uint8List picture) async {
+  /// Make [picture] the poster (or logo, or disc art) of these discs. It's
+  /// sent once.
+  Future<void> savePicture(Picture kind, List<Disc> discs, Uint8List picture) async {
     String? name;
     for (final d in discs) {
-      final path = 'api/v1/discs/${Uri.encodeComponent(d.id)}/poster';
+      final path = 'api/v1/discs/${Uri.encodeComponent(d.id)}/${kind.path}';
       try {
         d.meta = DiscMeta.fromJson(name == null
             ? await _request('PUT', path, data: picture)
@@ -588,19 +752,19 @@ class BeamDiscApi {
       } on ApiException catch (e) {
         throw _oldServer(e);
       }
-      name ??= d.meta.cover;
+      name ??= d.meta.own(kind);
       _metaEvents.add(d);
     }
   }
 
-  /// Back to the film database's poster.
-  Future<void> clearPoster(Disc d) async {
-    d.meta = DiscMeta.fromJson(await _request('DELETE', 'api/v1/discs/${Uri.encodeComponent(d.id)}/poster'));
+  /// Back to the usual picture.
+  Future<void> clearPicture(Picture kind, Disc d) async {
+    d.meta = DiscMeta.fromJson(await _request('DELETE', 'api/v1/discs/${Uri.encodeComponent(d.id)}/${kind.path}'));
     _metaEvents.add(d);
   }
 
   static ApiException _oldServer(ApiException e) => e.status == 404 && e.message == 'not found'
-      ? ApiException('Your BeamDisc server is too old for this. Update it to change posters.', 404)
+      ? ApiException('Your BeamDisc server is too old for this. Update it to change this picture.', 404)
       : e;
 
   Future<DiscMeta> clearMeta(Disc d) async {
@@ -683,6 +847,43 @@ class BeamDiscApi {
   Future<void> stopPlaying(Disc d) async {
     await _request('DELETE', 'api/v1/discs/${Uri.encodeComponent(d.id)}/playing');
   }
+
+  Future<Uint8List> _bytes(String path, int most) async {
+    final req = await _http.getUrl(base.resolve(path));
+    authHeaders.forEach(req.headers.set);
+    final res = await req.close().timeout(const Duration(seconds: 30));
+    final b = BytesBuilder(copy: false);
+    await for (final p in res) {
+      b.add(p);
+      if (b.length > most) throw ApiException('The answer is too long');
+    }
+    if (res.statusCode != 200) throw ApiException('Server error ${res.statusCode}', res.statusCode);
+    return b.takeBytes();
+  }
+
+  /// What Blu-ray programs saved for this profile, packed (disc_saves.dart).
+  Future<Uint8List> saves() => _bytes('api/v1/saves', 20 << 20);
+  Future<void> putSaves(Uint8List changes) async => _request('PUT', 'api/v1/saves', data: changes);
+
+  /// The pictures and themes a disc holds for a player's own menu. An older
+  /// server doesn't know them: none then.
+  Future<List<DiscExtra>> extras(Disc d) async {
+    try {
+      final at = 'api/v1/discs/${Uri.encodeComponent(d.id)}/extras';
+      final j = await _request('GET', at) as Map<String, dynamic>;
+      return [
+        for (final (i, e) in (j['extras'] as List).cast<Map<String, dynamic>>().indexed)
+          // (A kind from a newer server isn't shown.)
+          if (ExtraKind.values.where((k) => k.code == e['kind']).firstOrNull case final kind?)
+            DiscExtra(kind, e['name'] as String, base.resolve('$at/$i').toString(),
+                folder: e['folder'] as String? ?? '', size: e['size'] as int? ?? 0),
+      ];
+    } on ApiException {
+      return const [];
+    }
+  }
+
+  Future<Uint8List> extra(DiscExtra e) => _bytes(e.url, 50 << 20);
 
   final _reported = <String, DateTime>{};
 

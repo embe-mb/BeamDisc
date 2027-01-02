@@ -88,6 +88,8 @@ void video_output_set_texture_update_callback(
  */
 void video_output_set_size(VideoOutput* self, gint64 width, gint64 height);
 
+mpv_handle* video_output_get_handle(VideoOutput* self);
+
 mpv_render_context* video_output_get_render_context(VideoOutput* self);
 
 GdkGLContext* video_output_get_gdk_gl_context(VideoOutput* self);
@@ -109,9 +111,15 @@ gint64 video_output_get_texture_id(VideoOutput* self);
 void video_output_notify_texture_update(VideoOutput* self);
 
 /**
- * @brief BeamDisc: asks Flutter for another frame of the video's texture
- * (hardware path), as mpv's own update callback does. Any thread.
+ * @brief BeamDisc: draws the picture again (hardware path), as mpv's own update
+ * callback does. Any thread.
  */
 void video_output_request_frame(VideoOutput* self);
+
+/**
+ * @brief BeamDisc: tells Flutter that a finished picture is waiting. Any
+ * thread.
+ */
+void video_output_mark_frame(VideoOutput* self);
 
 #endif  // VIDEO_OUTPUT_H_

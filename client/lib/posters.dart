@@ -9,22 +9,61 @@ import 'dart:ui' as ui;
 import 'package:flutter/widgets.dart';
 
 import 'api.dart';
+import 'metadata/fanart.dart';
 import 'metadata/tmdb.dart';
+import 'titles.dart';
 
 /// The poster to show for [m], or null if it has none. [size] is the film
 /// database's name for the width wanted.
 ImageProvider? posterImage(DiscMeta m, {required String size, int? cacheWidth}) {
+  if (_ownPicture(m, Picture.poster, cacheWidth ?? 800) case final own?) return own;
+  return m.poster == null
+      ? null
+      : ResizeImage.resizeIfNeeded(cacheWidth, null, NetworkImage(tmdbImage(m.poster!, size: size)));
+}
+
+/// A whole show's poster; until it's known, its season's.
+ImageProvider? showPosterImage(DiscMeta m, {required String size, int? cacheWidth}) =>
+    _ownPicture(m, Picture.showPoster, cacheWidth ?? 800) ??
+    (m.showPoster == null
+        ? posterImage(m, size: size, cacheWidth: cacheWidth)
+        : ResizeImage.resizeIfNeeded(cacheWidth, null, NetworkImage(tmdbImage(m.showPoster!, size: size))));
+
+/// The poster for [g]: a show's own, or the film's or season's.
+ImageProvider? titlePoster(TitleGroup g, {required String size, int? cacheWidth}) => g.wholeShow
+    ? showPosterImage(g.showPosterDisc.meta, size: size, cacheWidth: cacheWidth)
+    : posterImage(g.meta, size: size, cacheWidth: cacheWidth);
+
+/// The film's logo, or null if it has none.
+ImageProvider? logoImage(DiscMeta m) =>
+    _ownPicture(m, Picture.logo, 800) ??
+    (m.logo != null
+        ? NetworkImage(tmdbImage(m.logo!, size: 'w500'))
+        : m.fanartLogo != null
+            ? NetworkImage(fanartImage(m.fanartLogo!))
+            : null);
+
+/// The picture of the disc itself, or null if it has none.
+ImageProvider? discArtImage(DiscMeta m) =>
+    _ownPicture(m, Picture.discArt, 800) ??
+    (m.discArt == null ? null : ResizeImage(NetworkImage(fanartImage(m.discArt!)), width: 640));
+
+/// The picture shown now for [m].
+ImageProvider? shownPicture(Picture p, DiscMeta m) => switch (p) {
+      Picture.poster => posterImage(m, size: 'w500'),
+      Picture.showPoster => showPosterImage(m, size: 'w500'),
+      Picture.logo => logoImage(m),
+      Picture.discArt => discArtImage(m),
+    };
+
+/// A picture the user chose, or one kept beside the disc. It can be much larger than its place on
+/// screen, so it's read [width] dots wide.
+ImageProvider? _ownPicture(DiscMeta m, Picture p, int width) {
+  final name = m.own(p) ?? m.local(p);
   final api = BeamDiscApi.current;
-  final cover = m.cover;
-  final ImageProvider? image;
-  if (cover != null && api != null) {
-    image = NetworkImage(api.artUrl(cover), headers: api.authHeaders);
-    // The user's picture can be much larger than its place on screen.
-    cacheWidth ??= 800;
-  } else {
-    image = m.poster == null ? null : NetworkImage(tmdbImage(m.poster!, size: size));
-  }
-  return image == null ? null : ResizeImage.resizeIfNeeded(cacheWidth, null, image);
+  return name == null || api == null
+      ? null
+      : ResizeImage(NetworkImage(api.artUrl(name), headers: api.authHeaders), width: width);
 }
 
 class PosterException implements Exception {

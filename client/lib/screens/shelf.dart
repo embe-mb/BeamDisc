@@ -2,12 +2,14 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../input/arrow_focus.dart';
 import '../activity.dart';
 import '../api.dart';
 import '../dev_env.dart';
 import '../metadata/matcher.dart';
 import '../settings.dart';
 import '../shelf_view.dart';
+import '../system_insets.dart';
 import '../titles.dart';
 import '../widgets/disc_case.dart';
 import 'accounts.dart';
@@ -47,6 +49,7 @@ class _ShelfScreenState extends State<ShelfScreen> {
   bool _captions = false; // titles under the posters (Settings › Interface)
   bool _searching = false;
   final _searchText = TextEditingController();
+  final _searchFocus = FocusNode();
   late final ServerActivity _activity = ServerActivity(widget.api)..onDiscsChanged = _load;
   StreamSubscription<Disc>? _metaSub;
   late final AutoMatcher _matcher = AutoMatcher(widget.api, onChanged: (_) {});
@@ -80,7 +83,17 @@ class _ShelfScreenState extends State<ShelfScreen> {
     _activity.dispose();
     _metaSub?.cancel();
     _searchText.dispose();
+    _searchFocus.dispose();
     super.dispose();
+  }
+
+  /// Opens the search, ready to type. (Autofocus alone does nothing when
+  /// something else has the focus, as a poster or the button does.)
+  void _openSearch() {
+    setState(() => _searching = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _searching) _searchFocus.requestFocus();
+    });
   }
 
   /// A disc's information changed somewhere in the app (a lookup, an edit,
@@ -221,8 +234,12 @@ class _ShelfScreenState extends State<ShelfScreen> {
   }
 
   Future<void> _open(TitleGroup g, {String? disc}) async {
+    // A disc of a show is on its season's page.
+    final at = g.bySeason ? g.discs.where((d) => d.id == disc).firstOrNull : null;
+    final season = at != null;
+    if (at != null) g = g.season(at.set?.season);
     await Navigator.of(context)
-        .push(MaterialPageRoute(builder: (_) => DiscPage(api: widget.api, title: g, disc: disc, ui: _ui)));
+        .push(MaterialPageRoute(builder: (_) => DiscPage(api: widget.api, title: g, disc: disc, ui: _ui, season: season)));
     if (mounted) setState(() {}); // watched state or metadata may have changed
   }
 
@@ -266,11 +283,15 @@ class _ShelfScreenState extends State<ShelfScreen> {
     final d = g.resumeDisc ?? g.lead;
     // A title on several discs: pick the disc on its page.
     final one = !g.multi;
+    // Many Video CDs have no menus: they only play.
+    final bare = d.kind == DiscKind.vcd &&
+        !((await widget.api.structure(d).timeout(const Duration(seconds: 2), onTimeout: () => null))?.numberMenus ?? false);
+    if (!mounted) return;
     final pick = await showMenu<String>(
       context: context,
       position: RelativeRect.fromLTRB(at.dx, at.dy, at.dx, at.dy),
       items: [
-        if (one)
+        if (one && !bare)
         const PopupMenuItem(value: 'authentic', child: ListTile(
             leading: Icon(Icons.album), title: Text('Authentic Play'),
             subtitle: Text('As a disc player would play it'))),
@@ -279,10 +300,12 @@ class _ShelfScreenState extends State<ShelfScreen> {
               leading: const Icon(Icons.play_arrow), title: const Text('Resume'),
               subtitle: Text(one ? 'Where you stopped' : 'Where you stopped: ${_where(d)}'))),
         if (one)
-          const PopupMenuItem(value: 'fast', child: ListTile(
-              leading: Icon(Icons.fast_forward), title: Text('Fast Play'), subtitle: Text('Straight to the film'))),
+          PopupMenuItem(value: 'fast', child: bare
+              ? const ListTile(leading: Icon(Icons.play_arrow), title: Text('Play'), subtitle: Text('From the start'))
+              : const ListTile(
+                  leading: Icon(Icons.fast_forward), title: Text('Fast Play'), subtitle: Text('Straight to the film'))),
         PopupMenuItem(value: 'open', child: ListTile(
-            leading: const Icon(Icons.info_outline), title: Text(one ? 'Details' : 'Discs and details'))),
+            leading: const Icon(Icons.info_outline), title: Text(one ? 'Details' : g.bySeason ? 'Seasons and details' : 'Discs and details'))),
       ],
     );
     switch (pick) {
@@ -379,7 +402,7 @@ class _ShelfScreenState extends State<ShelfScreen> {
     return RefreshIndicator(
       onRefresh: _load,
       child: LayoutBuilder(builder: (context, c) {
-        final pad = padding ?? EdgeInsets.all(spacing);
+        final pad = clearOfSystemBars(context, padding ?? EdgeInsets.all(spacing));
         final room = c.maxWidth - pad.horizontal;
         final columns = (room / (extent + spacing)).ceil().clamp(1, 100);
         final width = (room - spacing * (columns - 1)) / columns;
@@ -443,6 +466,8 @@ class _ShelfScreenState extends State<ShelfScreen> {
       if (_view.watch == WatchFilter.watched) 'watched',
       if (_view.format == FormatFilter.dvd) 'DVD',
       if (_view.format == FormatFilter.bluray) 'Blu-ray',
+      if (_view.format == FormatFilter.hddvd) 'HD DVD',
+      if (_view.format == FormatFilter.vcd) 'VCD',
       if (_view.type == TypeFilter.films) 'films',
       if (_view.type == TypeFilter.series) 'TV series',
       if (_view.missingInfo) 'missing film information',
@@ -475,7 +500,7 @@ class _ShelfScreenState extends State<ShelfScreen> {
         title: _searching
             ? TextField(
                 controller: _searchText,
-                autofocus: true,
+                focusNode: _searchFocus,
                 decoration: const InputDecoration(
                     hintText: 'Title, year, director, cast…', border: InputBorder.none),
                 onChanged: (v) => setState(() => _query = v),
@@ -487,7 +512,7 @@ class _ShelfScreenState extends State<ShelfScreen> {
               tooltip: 'Search',
               iconSize: 26,
               icon: const Icon(Icons.search),
-              onPressed: () => setState(() => _searching = true),
+              onPressed: _openSearch,
             ),
           _sortFilterButton(size: 26),
           ActivityButton(activity: _activity, size: 26),
@@ -513,7 +538,7 @@ class _ShelfScreenState extends State<ShelfScreen> {
             height: 48,
             child: ListView(
               scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 12),
+              padding: clearOfSystemBars(context, const EdgeInsets.symmetric(horizontal: 12)).copyWith(bottom: 0),
               children: [
                 _chip('Everything', _count(null), null),
                 for (final l in _libraries) _chip(l.name, _count(l.id), l.id),
@@ -521,7 +546,10 @@ class _ShelfScreenState extends State<ShelfScreen> {
             ),
           ),
         if (_discs.isNotEmpty)
-          Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 4), child: _viewSummary(t, discs.length)),
+          Padding(
+            padding: clearOfSystemBars(context, const EdgeInsets.fromLTRB(16, 0, 16, 4)).copyWith(bottom: 4),
+            child: _viewSummary(t, discs.length),
+          ),
         Expanded(child: _content(discs, extent: 132, spacing: 12)),
       ]),
     );
@@ -571,7 +599,7 @@ class _ShelfScreenState extends State<ShelfScreen> {
                 Expanded(
                   child: TextField(
                     controller: _searchText,
-                    autofocus: true,
+                    focusNode: _searchFocus,
                     style: const TextStyle(fontSize: 20),
                     decoration: const InputDecoration(
                       prefixIcon: Icon(Icons.search),
@@ -586,13 +614,14 @@ class _ShelfScreenState extends State<ShelfScreen> {
               _TvButton(
                 icon: _searching ? Icons.close : Icons.search,
                 label: _searching ? 'Close search' : 'Search',
-                onPressed: () => setState(() {
-                  _searching = !_searching;
-                  if (!_searching) {
+                onPressed: () {
+                  if (!_searching) return _openSearch();
+                  setState(() {
+                    _searching = false;
                     _query = '';
                     _searchText.clear();
-                  }
-                }),
+                  });
+                },
               ),
               _sortFilterButton(tv: true),
               ActivityButton(activity: _activity, size: 30, tv: true),
@@ -623,14 +652,14 @@ class _ShelfScreenState extends State<ShelfScreen> {
           Expanded(
             child: empty || !home
                 ? FocusTraversalGroup(
-                    policy: ReadingOrderTraversalPolicy(requestFocusCallback: _tvFocus),
+                    policy: NoSkipPolicy(requestFocusCallback: _tvFocus),
                     child: _content(home ? const [] : grid,
                         extent: 220, spacing: 28, padding: const EdgeInsets.fromLTRB(56, 16, 56, 40)),
                   )
                 : FocusTraversalGroup(
                     // The focused case is scrolled to the middle of the screen,
                     // so the row above and below stay in view.
-                    policy: ReadingOrderTraversalPolicy(requestFocusCallback: _tvFocus),
+                    policy: NoSkipPolicy(requestFocusCallback: _tvFocus),
                     child: ListView(
                       padding: const EdgeInsets.only(bottom: 40),
                       children: [
@@ -658,7 +687,7 @@ class _ShelfScreenState extends State<ShelfScreen> {
     final t = Theme.of(context);
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Padding(
-        padding: const EdgeInsets.fromLTRB(56, 20, 56, 0),
+        padding: const EdgeInsets.fromLTRB(56, 12, 56, 8),
         child: Text('$title  ·  ${discs.length}',
             style: t.textTheme.titleLarge?.copyWith(color: Colors.white70, fontWeight: FontWeight.w600)),
       ),
@@ -740,6 +769,8 @@ class _ShelfScreenState extends State<ShelfScreen> {
               ]),
             ),
             Expanded(child: _content(discs, extent: 190, spacing: 20)),
+            // Where the server is, is the admins' business.
+            if (widget.api.isAdmin)
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
               child: Text(widget.api.base.authority,
@@ -753,7 +784,7 @@ class _ShelfScreenState extends State<ShelfScreen> {
 
   Widget _sidebar(ThemeData t) => Container(
         width: 230,
-        margin: const EdgeInsets.fromLTRB(12, 4, 0, 12),
+        margin: clearOfSystemBars(context, const EdgeInsets.fromLTRB(12, 4, 0, 12)).copyWith(right: 0),
         decoration: BoxDecoration(
           color: t.colorScheme.surfaceContainerLow,
           borderRadius: BorderRadius.circular(12),

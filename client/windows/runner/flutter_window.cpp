@@ -55,8 +55,7 @@ bool FlutterWindow::OnCreate() {
             if (!n || *n < 0 || *n > 20000) return result->Error("bad_args", "expected sizes in pixels");
             v[i] = *n;
           }
-          FitVideo(v[0], v[1], v[2], v[3]);
-          return result->Success();
+          return result->Success(flutter::EncodableValue(FitVideo(v[0], v[1], v[2], v[3])));
         }
         if (name == "restoreSize") {
           RestoreSize();
@@ -68,6 +67,32 @@ bool FlutterWindow::OnCreate() {
           const auto* hz = std::get_if<int32_t>(call.arguments());
           if (!hz || *hz < 20 || *hz > 500) return result->Error("bad_args", "expected a rate in Hz");
           return result->Success(flutter::EncodableValue(SetRefresh(*hz)));
+        }
+        if (name == "hdrScreen") return result->Success(flutter::EncodableValue(VideoWindow::ScreenIsHdr(GetHandle())));
+        if (name == "videoOpen") {
+          return result->Success(flutter::EncodableValue(static_cast<int64_t>(video_.Open(GetHandle()))));
+        }
+        if (name == "videoPlace") {
+          const auto* list = std::get_if<flutter::EncodableList>(call.arguments());
+          if (!list || list->size() != 5) return result->Error("bad_args", "expected [x, y, w, h, number]");
+          int v[4];
+          for (int i = 0; i < 4; ++i) {
+            const auto* n = std::get_if<int32_t>(&(*list)[i]);
+            if (!n || *n < -20000 || *n > 20000) return result->Error("bad_args", "expected a place in pixels");
+            v[i] = *n;
+          }
+          const auto* number = std::get_if<int32_t>(&(*list)[4]);
+          if (!number) return result->Error("bad_args", "expected a number");
+          video_.Place(*number, RECT{v[0], v[1], v[0] + std::max(v[2], 0), v[1] + std::max(v[3], 0)});
+          return result->Success();
+        }
+        if (name == "videoClose") {
+          // A handle from videoOpen: only windows of ours are ever closed.
+          const auto* n = std::get_if<int32_t>(call.arguments());
+          const auto* big = std::get_if<int64_t>(call.arguments());
+          if (!n && !big) return result->Error("bad_args", "expected a window");
+          video_.Close(n ? *n : *big);
+          return result->Success();
         }
         if (name == "restoreRefresh") {
           RestoreRefresh();
@@ -117,15 +142,15 @@ void FlutterWindow::SetFullScreen(bool on) {
 // Size the window so the picture shows at the video's own size (scaled for
 // the monitor's DPI, as everything else is), plus the window's own controls
 // around it, never larger than 90% of the monitor's work area. The window
-// keeps its centre. Left alone while fullscreen or maximised.
-void FlutterWindow::FitVideo(int video_w, int video_h, int extra_w, int extra_h) {
+// keeps its centre. Left alone (false) while fullscreen, maximised or minimised.
+bool FlutterWindow::FitVideo(int video_w, int video_h, int extra_w, int extra_h) {
   HWND hwnd = GetHandle();
-  if (!hwnd || fullscreen_ || IsZoomed(hwnd) || IsIconic(hwnd) || video_w <= 0 || video_h <= 0) return;
+  if (!hwnd || fullscreen_ || IsZoomed(hwnd) || IsIconic(hwnd) || video_w <= 0 || video_h <= 0) return false;
   if (!size_saved_) {
     size_saved_ = GetWindowPlacement(hwnd, &size_placement_) != 0;
   }
   MONITORINFO mi = {sizeof(mi)};
-  if (!GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return;
+  if (!GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return false;
   const double scale = GetDpiForWindow(hwnd) / 96.0;
   const RECT& work = mi.rcWork;
   const LONG max_w = (work.right - work.left) * 9 / 10, max_h = (work.bottom - work.top) * 9 / 10;
@@ -137,18 +162,19 @@ void FlutterWindow::FitVideo(int video_w, int video_h, int extra_w, int extra_h)
   // Shrink the picture, keeping its shape, until the window fits.
   double pic_w = video_w * scale, pic_h = video_h * scale;
   const double room_w = max_w - frame_w - extra_w, room_h = max_h - frame_h - extra_h;
-  if (room_w <= 0 || room_h <= 0) return;
+  if (room_w <= 0 || room_h <= 0) return true;
   const double shrink = std::min(1.0, std::min(room_w / pic_w, room_h / pic_h));
   pic_w *= shrink;
   pic_h *= shrink;
   const LONG w = static_cast<LONG>(pic_w + 0.5) + extra_w + frame_w;
   const LONG h = static_cast<LONG>(pic_h + 0.5) + extra_h + frame_h;
   RECT now;
-  if (!GetWindowRect(hwnd, &now)) return;
+  if (!GetWindowRect(hwnd, &now)) return false;
   LONG x = (now.left + now.right) / 2 - w / 2, y = (now.top + now.bottom) / 2 - h / 2;
   x = std::max(work.left, std::min(x, work.right - w));
   y = std::max(work.top, std::min(y, work.bottom - h));
   SetWindowPos(hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+  return true;
 }
 
 // Back to the size the window had before the first FitVideo.
@@ -268,6 +294,9 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // The picture's own window stays right under this one.
+  if (message == WM_WINDOWPOSCHANGED) video_.Follow();
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

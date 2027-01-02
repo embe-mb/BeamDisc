@@ -1,9 +1,14 @@
+import 'dart:math' show max;
 import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../api.dart';
+import '../input/arrow_focus.dart';
+import '../disc_names.dart';
+import '../hddvd/engine.dart' show hdMenusOn;
+import '../metadata/disc_db.dart';
 import '../metadata/matcher.dart';
 import '../metadata/regions.dart';
 import '../metadata/tmdb.dart';
@@ -11,8 +16,12 @@ import '../settings.dart';
 import '../titles.dart';
 import '../tracks.dart';
 import '../posters.dart';
+import '../widgets/names_dialog.dart';
 import '../widgets/poster_dialog.dart';
+import '../widgets/chapter_timeline.dart';
+import '../widgets/title_art.dart';
 import '../widgets/disc_case.dart';
+import '../widgets/disc_extras.dart';
 import '../widgets/tech_badges.dart';
 import 'player.dart';
 
@@ -46,7 +55,7 @@ Future<bool> _confirmEncrypted(BuildContext context, Disc d) async {
       icon: const Icon(Icons.lock_outline),
       title: const Text('This disc is still encrypted'),
       content: Text('"${d.displayTitle}" was backed up without removing the '
-          '${d.kind.isBluray ? 'Blu-ray copy protection (AACS)' : 'DVD copy protection (CSS)'}. '
+          '${d.kind == DiscKind.hddvd ? 'HD DVD copy protection (AACS)' : d.kind.isBluray ? 'Blu-ray copy protection (AACS)' : 'DVD copy protection (CSS)'}. '
           'BeamDisc plays decrypted backups only: its menus may appear, but the movie and '
           'extras will have no picture or sound.\n\n'
           'Back up the disc again with the protection removed, then rescan.'),
@@ -62,9 +71,10 @@ Future<bool> _confirmEncrypted(BuildContext context, Disc d) async {
 /// A film or show: its information (poster, overview, credits), its discs
 /// and the ways to play each, and what's on the chosen disc (format, size,
 /// languages). A title on one disc has its play buttons under the heading;
-/// one on several lists its discs, by season for a show.
+/// one on several lists its discs. A show has a card for each season, which
+/// opens a page like a film's.
 class DiscPage extends StatefulWidget {
-  const DiscPage({super.key, required this.api, required this.title, this.disc, this.ui = UiMode.desktop});
+  const DiscPage({super.key, required this.api, required this.title, this.disc, this.ui = UiMode.desktop, this.season = false});
   final BeamDiscApi api;
   final TitleGroup title;
 
@@ -76,11 +86,14 @@ class DiscPage extends StatefulWidget {
   /// stacks everything in one column.
   final UiMode ui;
 
+  /// [title] is one season of a show ([TitleGroup.season]).
+  final bool season;
+
   @override
   State<DiscPage> createState() => _DiscPageState();
 }
 
-enum _Action { identify, edit, poster, refresh, clear }
+enum _Action { identify, edit, poster, showPoster, logo, discArt, names, refresh, clear }
 
 class _DiscPageState extends State<DiscPage> {
   final _structures = <String, DiscStructure?>{};
@@ -92,12 +105,11 @@ class _DiscPageState extends State<DiscPage> {
   /// The disc whose details are shown (and, on one disc, played).
   late Disc _sel = _discs.where((x) => x.id == widget.disc).firstOrNull ?? g.resumeDisc ?? g.lead;
 
-  /// The season shown, for a show with several.
-  late int? _season = _sel.set?.season;
+  /// A whole show: its seasons are chosen here, their discs on their pages.
+  bool get _show => g.bySeason && !widget.season;
 
-  /// The disc whose information heads the page: for a show, the shown
-  /// season's first disc (each season has its own overview and poster).
-  Disc get d => g.tv ? (_discs.where((x) => x.set?.season == _season).firstOrNull ?? g.lead) : g.lead;
+  /// The disc whose information heads the page.
+  Disc get d => g.lead;
   DiscMeta get m => d.meta;
   DiscStructure? get _structure => _structures[_sel.id];
 
@@ -115,9 +127,11 @@ class _DiscPageState extends State<DiscPage> {
       _refresh();
     });
     AutoMatcher.queued.addListener(_refresh);
+    FocusManager.instance.addListener(_showChosen);
     for (final x in _discs) {
       widget.api.meta(x).then((_) => _refresh(), onError: (_) {});
     }
+    if (_show) return;
     _loadStructure(_sel);
     // The others' too (small, cached by the server): their rows show the
     // main feature's length.
@@ -126,11 +140,44 @@ class _DiscPageState extends State<DiscPage> {
     }
   }
 
+  FocusNode? _firstChosen;
+  double? _scrolledTo;
+
+  /// On a TV, scrolls to the button the page starts on. It can be below the
+  /// screen's edge (a film on several discs), or be pushed there by details
+  /// that arrive later. Not once the user has moved on from it or scrolled.
+  void _showChosen() {
+    if (widget.ui != UiMode.tv) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final n = FocusManager.instance.primaryFocus;
+      final at = n?.context;
+      if (n == null || n is FocusScopeNode || at == null || !at.mounted) return;
+      if (at.findAncestorStateOfType<_DiscPageState>() != this) return;
+      final list = Scrollable.maybeOf(at, axis: Axis.vertical);
+      final view = list?.context.findRenderObject();
+      if (list == null || view is! RenderBox || !view.hasSize) return;
+      _firstChosen ??= n;
+      if (n != _firstChosen || list.position.pixels != (_scrolledTo ?? 0)) return;
+      final bottom = view.localToGlobal(Offset(0, view.size.height)).dy;
+      if (n.rect.bottom <= bottom - 16) return;
+      Scrollable.ensureVisible(at, alignment: 0.8);
+      _scrolledTo = list.position.pixels;
+    });
+  }
+
   void _loadStructure(Disc x) {
     if (_structures.containsKey(x.id)) return;
     _structures[x.id] = null;
     widget.api.structure(x).then((s) {
-      if (mounted) setState(() => _structures[x.id] = s);
+      if (!mounted) return;
+      setState(() => _structures[x.id] = s);
+      if (s == null) return;
+      lookUpWhenDue(widget.api, x, s).then((n) {
+        if (n == null) return;
+        s.names = n;
+        _refresh();
+      }, onError: (_) {});
     }, onError: (_) {});
   }
 
@@ -142,6 +189,7 @@ class _DiscPageState extends State<DiscPage> {
   @override
   void dispose() {
     _metaSub?.cancel();
+    FocusManager.instance.removeListener(_showChosen);
     AutoMatcher.queued.removeListener(_refresh);
     super.dispose();
   }
@@ -178,11 +226,17 @@ class _DiscPageState extends State<DiscPage> {
   Future<void> _saveForSet(Tmdb tmdb, TmdbResult hit, DiscRegion region) async {
     final discs = d.set == null ? [d] : await widget.api.setOf(d);
     final bySeason = <int?, Map<String, String>>{};
+    final fanart = await fanartClient();
+    try {
     for (final x in discs) {
       final season = hit.tv ? x.set?.season : null;
       final fields = bySeason[season] ??= await detailsFor(tmdb, hit, x, region: region);
-      final saved = await widget.api.saveMeta(x, fields);
+      final saved = await widget.api.saveMeta(
+          x, await withArtwork(fields, fanart, x, tmdb: hit.id, tv: hit.tv, region: region));
       if (x.id == d.id) d.meta = saved;
+    }
+    } finally {
+      fanart?.close();
     }
   }
 
@@ -200,12 +254,8 @@ class _DiscPageState extends State<DiscPage> {
         _refresh();
       });
 
-  /// The other discs that share [d]'s details and poster: a film's are every
-  /// disc's; a show's, the season's discs'.
-  List<Disc> _alsoFor() => [
-        for (final x in _discs)
-          if (x.id != d.id && (!g.tv || x.set?.season == d.set?.season)) x
-      ];
+  /// The other discs that share [d]'s details and pictures.
+  List<Disc> _alsoFor() => [for (final x in _discs) if (x.id != d.id) x];
 
   Future<void> _action(_Action a) async {
     switch (a) {
@@ -227,12 +277,33 @@ class _DiscPageState extends State<DiscPage> {
         final saved = await showDialog<bool>(
             context: context, builder: (_) => _EditDialog(api: widget.api, disc: d, also: also));
         if (saved == true) _refresh();
-      case _Action.poster:
+      case _Action.poster || _Action.showPoster || _Action.logo || _Action.discArt:
         final changed = await showDialog<bool>(
             context: context,
-            builder: (_) =>
-                PosterDialog(api: widget.api, discs: [d, ..._alsoFor()], canPickFile: widget.ui != UiMode.tv));
+            builder: (_) => PosterDialog(
+                api: widget.api,
+                // Each disc of a set has its own picture on it.
+                discs: switch (a) {
+                  _Action.discArt => [_sel],
+                  // Kept with every disc of the show; shown from this one.
+                  _Action.showPoster => [g.showPosterDisc, ..._discs.where((x) => !identical(x, g.showPosterDisc))],
+                  _ => [d, ..._alsoFor()],
+                },
+                picture: switch (a) {
+                  _Action.showPoster => Picture.showPoster,
+                  _Action.logo => Picture.logo,
+                  _Action.discArt => Picture.discArt,
+                  _ => Picture.poster,
+                },
+                canPickFile: widget.ui != UiMode.tv));
         if (changed == true) _refresh();
+      case _Action.names:
+        final x = _sel, s = _structure;
+        if (s == null) return _toast('The disc is still being read. Try again in a moment.');
+        if (s.names == null) return _toast('The server needs updating before it can keep names.');
+        await showDialog<bool>(
+            context: context, builder: (_) => NamesDialog(api: widget.api, disc: x, structure: s));
+        _refresh(); // looking up saves without Save
       case _Action.refresh:
         final tmdb = await tmdbClient();
         final id = m.tmdb;
@@ -267,6 +338,7 @@ class _DiscPageState extends State<DiscPage> {
   }
 
   Widget _page(bool wide, bool tv) {
+    _showChosen();
     final t = Theme.of(context);
     final side = tv ? 72.0 : wide ? 48.0 : 20.0;
     return Scaffold(
@@ -291,26 +363,47 @@ class _DiscPageState extends State<DiscPage> {
               ),
             ),
             SliverPadding(
-              padding: EdgeInsets.fromLTRB(side, wide ? 24 : 8, side, 32),
+              padding: EdgeInsets.fromLTRB(side, wide && !_show ? 24 : 8, side, 32),
               sliver: SliverToBoxAdapter(
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   if (wide)
                     Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      SizedBox(width: tv ? 280 : 240, child: _poster()),
+                      // (Smaller on a show's, so its seasons are in view.)
+                      SizedBox(width: _show ? 180 : tv ? 280 : 240, child: _poster()),
                       const SizedBox(width: 36),
-                      Expanded(child: _heading(t)),
+                      Expanded(child: _headingWithArt(t, tv)),
                     ])
                   else ...[
-                    Center(child: SizedBox(width: 180, child: _poster())),
+                    Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                      SizedBox(width: 180, child: _poster()),
+                      if (TitleArt.has(d, _sel)) ...[
+                        const SizedBox(width: 20),
+                        Flexible(
+                          child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 170), child: TitleArt(disc: d, of: _sel)),
+                        ),
+                      ],
+                    ]),
                     const SizedBox(height: 20),
                     _heading(t),
                   ],
-                  if (g.multi) ...[
-                    const SizedBox(height: 32),
-                    _discList(t, wide, tv),
+                  SizedBox(height: _show ? 24 : 32),
+                  if (_show)
+                    _seasonCards(t, tv)
+                  else ...[
+                    if (g.multi) ...[_discList(t, wide), const SizedBox(height: 32)],
+                    DiscExtrasPanel(
+                      api: widget.api,
+                      disc: _sel,
+                      title: g.displayTitle,
+                      mode: widget.ui,
+                      width: MediaQuery.sizeOf(context).width >= 1000
+                          ? max(_artWidth(MediaQuery.sizeOf(context).width - 2 * side - (tv ? 280 : 240) - 36, tv), 280)
+                          : null,
+                      child: _discInfo(t, wide),
+                    ),
+                    if (_structure case final s? when _mainOf(s) != null && s.report.isNotEmpty) _report(t, s, wide),
                   ],
-                  const SizedBox(height: 32),
-                  _discInfo(t, wide),
                   if (m.source == 'tmdb') ...[
                     const SizedBox(height: 28),
                     Text('Information for the ${regionFor(m.region).label} edition.',
@@ -368,13 +461,14 @@ class _DiscPageState extends State<DiscPage> {
             boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 24, offset: Offset(0, 8))],
           ),
           clipBehavior: Clip.antiAlias,
-          child: !m.hasPoster
-              ? _blankCover()
-              : Image(
-                  image: posterImage(m, size: 'w500')!,
-                  fit: BoxFit.cover,
-                  frameBuilder: _fadeIn,
-                  errorBuilder: (_, __, ___) => _blankCover()),
+          child: switch (titlePoster(g, size: 'w500')) {
+            null => _blankCover(),
+            final poster => Image(
+                image: poster,
+                fit: BoxFit.cover,
+                frameBuilder: _fadeIn,
+                errorBuilder: (_, __, ___) => _blankCover()),
+          },
         ),
       );
 
@@ -387,9 +481,9 @@ class _DiscPageState extends State<DiscPage> {
       return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Container(
           height: w * 0.13,
-          color: blu ? const Color(0xFF1E6AE0) : const Color(0xFF2D3038),
+          color: blu ? const Color(0xFF1E6AE0) : d.kind == DiscKind.vcd ? vcdTeal : d.kind == DiscKind.hddvd ? hdDvdRed : const Color(0xFF2D3038),
           alignment: Alignment.center,
-          child: Text(blu ? 'Blu-ray' : 'DVD',
+          child: Text(blu ? 'Blu-ray' : d.kind == DiscKind.vcd ? 'Video CD' : d.kind == DiscKind.hddvd ? 'HD DVD' : 'DVD',
               style: TextStyle(fontSize: w * 0.07, fontWeight: FontWeight.w800, color: Colors.white, letterSpacing: 1)),
         ),
         Expanded(
@@ -410,15 +504,44 @@ class _DiscPageState extends State<DiscPage> {
     });
   }
 
+  /// The heading with the film's logo and disc to the right of it, or above
+  /// it where there isn't the width.
+  Widget _headingWithArt(ThemeData t, bool tv) {
+    if (!TitleArt.has(d, _sel)) return _heading(t);
+    final art = TitleArt(disc: d, of: _sel);
+    return LayoutBuilder(builder: (context, c) {
+      if (c.maxWidth < 620) {
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          TitleArt(disc: d, of: _sel, row: true),
+          const SizedBox(height: 16),
+          _heading(t),
+        ]);
+      }
+      return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Expanded(child: _heading(t)),
+        const SizedBox(width: 36),
+        SizedBox(width: _artWidth(c.maxWidth, tv), child: art),
+      ]);
+    });
+  }
+
+  /// How wide the logo and disc art are beside a heading with [room].
+  static double _artWidth(double room, bool tv) => (room * 0.28).clamp(180.0, tv ? 360.0 : 340.0);
+
   Widget _heading(ThemeData t) {
     final facts = <String>[
-      if (m.year != null) '${m.year}',
+      if ((widget.season ? _seasonYear(g) : null) ?? m.year?.toString() case final y?) y,
       if (m.runtime != null) _runtime(m.runtime!),
       if (m.certification != null) m.certification!,
     ];
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Text(d.displayTitle, style: t.textTheme.displaySmall?.copyWith(color: Colors.white, fontWeight: FontWeight.w700)),
-      if (m.originalTitle != null)
+      if (widget.season)
+        Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: Text(g.seasonTitle, style: t.textTheme.headlineSmall?.copyWith(color: Colors.white70)),
+        )
+      else if (m.originalTitle != null)
         Padding(
           padding: const EdgeInsets.only(top: 4),
           child: Text(m.originalTitle!, style: t.textTheme.titleMedium?.copyWith(color: Colors.white60)),
@@ -445,7 +568,7 @@ class _DiscPageState extends State<DiscPage> {
         const SizedBox(height: 8),
         Text(m.genres!, style: t.textTheme.bodyMedium?.copyWith(color: Colors.white54)),
       ],
-      if (_structure case final s?) ...[
+      if (_structure case final s? when !_show) ...[
         const SizedBox(height: 16),
         TechBadges(badgesFor(s, _mainOf(s))),
       ],
@@ -458,7 +581,7 @@ class _DiscPageState extends State<DiscPage> {
       if (m.overview != null) ...[
         const SizedBox(height: 12),
         ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 820),
+          constraints: const BoxConstraints(maxWidth: 1000),
           child: Text(m.overview!, style: t.textTheme.bodyLarge?.copyWith(color: Colors.white.withValues(alpha: 0.85), height: 1.45)),
         ),
       ],
@@ -504,6 +627,16 @@ class _DiscPageState extends State<DiscPage> {
         ? const EdgeInsets.symmetric(horizontal: 16, vertical: 12)
         : const EdgeInsets.symmetric(horizontal: 22, vertical: 18);
     return [
+      // (Many Video CDs have nothing to choose.)
+      if (x.kind == DiscKind.hddvd && !hdMenusOn || x.kind == DiscKind.vcd && !(_structures[x.id]?.numberMenus ?? false))
+        FilledButton.icon(
+          autofocus: autofocus,
+          style: FilledButton.styleFrom(padding: pad),
+          icon: const Icon(Icons.play_arrow),
+          label: Text(resume == null ? 'Play' : 'Resume ${_clock(resume.position)}'),
+          onPressed: () => playDisc(context, widget.api, x, resume: resume).then((_) => _refresh()),
+        )
+      else ...[
       FilledButton.icon(
         autofocus: autofocus,
         style: FilledButton.styleFrom(padding: pad),
@@ -517,6 +650,7 @@ class _DiscPageState extends State<DiscPage> {
         label: Text(resume == null ? 'Fast Play' : 'Resume ${_clock(resume.position)}'),
         onPressed: () => playDisc(context, widget.api, x, fast: true, resume: resume).then((_) => _refresh()),
       ),
+      ],
       if (resume != null)
         TextButton.icon(
           icon: const Icon(Icons.replay),
@@ -529,7 +663,18 @@ class _DiscPageState extends State<DiscPage> {
   Widget _buttons(ThemeData t) {
     return Wrap(spacing: 12, runSpacing: 12, crossAxisAlignment: WrapCrossAlignment.center, children: [
       // On one disc, play it from here; on several, from the list of discs.
-      if (!g.multi) ..._playButtons(_sel, autofocus: true),
+      if (!_show && !g.multi) ..._playButtons(_sel, autofocus: true),
+      // A show: straight back to where the user is in it.
+      if (_show)
+        if (g.resumeDisc case final x?)
+          FilledButton.icon(
+            autofocus: true,
+            style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 18)),
+            icon: const Icon(Icons.play_arrow),
+            label: Text('Resume ${[x.seasonLabel, x.discLabel].nonNulls.join(' · ')}, ${_clock(x.meta.resume!.position)}'),
+            onPressed: () =>
+                playDisc(context, widget.api, x, fast: true, resume: x.meta.resume).then((_) => _refresh()),
+          ),
       IconButton.outlined(
         tooltip: g.watched ? 'Mark as unwatched' : g.multi ? 'Mark every disc as watched' : 'Mark as watched',
         isSelected: g.watched,
@@ -545,12 +690,29 @@ class _DiscPageState extends State<DiscPage> {
         onSelected: _action,
         itemBuilder: (_) => [
           const PopupMenuItem(value: _Action.identify, child: ListTile(
-              leading: Icon(Icons.search), title: Text('Identify…'), subtitle: Text('Find the film on TMDB'))),
+              leading: Icon(Icons.search), title: Text('Identify…'), subtitle: Text('Find it on TMDB'))),
+          // A season's own: on its page.
+          if (!_show || g.seasons.length == 1)
           const PopupMenuItem(value: _Action.edit, child: ListTile(
               leading: Icon(Icons.edit_outlined), title: Text('Edit metadata…'))),
-          const PopupMenuItem(value: _Action.poster, child: ListTile(
-              leading: Icon(Icons.image_outlined), title: Text('Change poster…'),
-              subtitle: Text('Use your own picture'))),
+          if (!_show || g.seasons.length == 1)
+          PopupMenuItem(value: _Action.poster, child: ListTile(
+              leading: const Icon(Icons.image_outlined),
+              title: Text(g.bySeason ? 'Change season poster…' : 'Change poster…'))),
+          if (_show)
+          PopupMenuItem(value: _Action.showPoster, child: ListTile(
+              leading: const Icon(Icons.photo_library_outlined), title: const Text('Change show poster…'),
+              subtitle: g.seasons.length == 1 ? null : const Text("Each season's is on its own page"))),
+          const PopupMenuItem(value: _Action.logo, child: ListTile(
+              leading: Icon(Icons.title), title: Text('Change logo…'))),
+          if (!_show)
+          PopupMenuItem(value: _Action.discArt, child: ListTile(
+              leading: const Icon(Icons.album_outlined), title: const Text('Change disc art…'),
+              subtitle: g.multi && _sel.discLabel != null ? Text('For ${_sel.discLabel}') : null)),
+          if (!_show && _sel.kind != DiscKind.vcd)
+          PopupMenuItem(value: _Action.names, child: ListTile(
+              leading: const Icon(Icons.label_outline), title: const Text('Name tracks and extras…'),
+              subtitle: g.multi && _sel.discLabel != null ? Text('For ${_sel.discLabel}') : null)),
           if (m.tmdb != null)
             const PopupMenuItem(value: _Action.refresh, child: ListTile(
                 leading: Icon(Icons.refresh), title: Text('Refresh from TMDB'))),
@@ -587,44 +749,58 @@ class _DiscPageState extends State<DiscPage> {
     return m?.cls == TitleClass.main ? m : null;
   }
 
-  /// The title's discs, each with its own play buttons; a show's in a tab
-  /// per season. The chosen disc's details are shown below the list.
-  Widget _discList(ThemeData t, bool wide, bool tv) {
-    final seasons = g.tv ? g.seasons : const <int?>[null];
-    final shown = g.tv && seasons.length > 1 ? _discs.where((x) => x.set?.season == _season).toList() : _discs;
-    final first = (g.resumeDisc != null && shown.contains(g.resumeDisc)) ? g.resumeDisc! : shown.firstOrNull;
+  /// The title's discs, each with its own play buttons. The chosen disc's
+  /// details are shown below the list.
+  Widget _discList(ThemeData t, bool wide) {
+    final first = g.resumeDisc ?? _discs.first;
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Text(g.tv ? 'Seasons and discs' : 'Discs',
-          style: t.textTheme.titleLarge?.copyWith(color: Colors.white, fontWeight: FontWeight.w600)),
-      if (g.tv && seasons.length > 1) ...[
-        const SizedBox(height: 12),
-        Wrap(spacing: 8, runSpacing: 8, children: [
-          for (final s in seasons)
-            ChoiceChip(
-              label: Text(_seasonTitle(s)),
-              selected: s == _season,
-              onSelected: (_) => setState(() {
-                _season = s;
-                final firstOfSeason = _discs.where((x) => x.set?.season == s).firstOrNull;
-                if (firstOfSeason != null) _select(firstOfSeason);
-              }),
-            ),
-        ]),
-      ],
+      Text('Discs', style: t.textTheme.titleLarge?.copyWith(color: Colors.white, fontWeight: FontWeight.w600)),
       const SizedBox(height: 12),
       ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 980),
+        constraints: const BoxConstraints(maxWidth: 1400),
         child: Column(children: [
-          for (final x in shown) _discRow(t, x, wide: wide, autofocus: identical(x, first)),
+          for (final x in _discs) _discRow(t, x, wide: wide, autofocus: identical(x, first)),
         ]),
       ),
     ]);
   }
 
-  /// "Season 2", or TMDB's name for it ("Book Two: Earth").
-  String _seasonTitle(int? s) {
-    final named = _discs.where((x) => x.set?.season == s && x.meta.seasonName != null).firstOrNull;
-    return named?.meta.seasonName ?? seasonName(s);
+  /// When a season was first shown.
+  static String? _seasonYear(TitleGroup s) => RegExp(r'^\d{4}').stringMatch(s.meta.release ?? '');
+
+  /// A show's seasons, each a case with its own poster.
+  Widget _seasonCards(ThemeData t, bool tv) {
+    const gap = 20.0;
+    final size = tv ? 16.0 : 14.0;
+    final seasons = [for (final s in g.seasons) g.season(s)];
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text('Seasons', style: t.textTheme.titleLarge?.copyWith(color: Colors.white, fontWeight: FontWeight.w600)),
+      const SizedBox(height: 14),
+      LayoutBuilder(builder: (context, c) {
+        // Two across on a phone; elsewhere as many as fit.
+        final width = c.maxWidth < 480 ? (c.maxWidth - gap) / 2 : tv ? 170.0 : 150.0;
+        return Wrap(spacing: gap, runSpacing: gap, children: [
+          for (final (i, s) in seasons.indexed)
+            SizedBox(
+              width: width,
+              height: width * 1.5 + DiscCase.captionHeight(context, size: size),
+              child: DiscCase(
+                key: ValueKey(s.key),
+                title: s,
+                caption: true,
+                captionSize: size,
+                name: s.seasonTitle,
+                note: _seasonYear(s) ?? '',
+                autofocus: i == 0 && g.resumeDisc == null,
+                onPlay: () => Navigator.of(context)
+                    .push(MaterialPageRoute(
+                        builder: (_) => DiscPage(api: widget.api, title: s, ui: widget.ui, season: true)))
+                    .then((_) => _refresh()),
+              ),
+            ),
+        ]);
+      }),
+    ]);
   }
 
   /// What a disc is called in the list.
@@ -722,25 +898,33 @@ class _DiscPageState extends State<DiscPage> {
         DiscKind.uhd => '4K Ultra HD Blu-ray',
         DiscKind.dvdVideo => 'DVD-Video',
         DiscKind.dvdAudio => 'DVD-Audio',
+        DiscKind.vcd => 'Video CD',
+        DiscKind.hddvd => 'HD DVD-Video',
         DiscKind.unknown => 'Unknown',
       }),
-      ('Stored as', d.isFolder ? 'Disc folder' : 'ISO image'),
+      ('Stored as', d.isFolder ? 'Disc folder' : d.kind == DiscKind.vcd ? 'BIN/CUE image' : 'ISO image'),
       if ((d.size ?? s?.bytes ?? 0) case final n when n > 0) ('Size', '${(n / 1e9).toStringAsFixed(2)} GB'),
       if (s != null && s.disc.isNotEmpty) ('Disc type', s.disc),
-      ('Location', d.path),
+      if (widget.api.isAdmin) ('Location', d.path),
+      if (s != null && s.name.isNotEmpty) ('Name on disc', s.name),
+      if (s?.set case (final n, final of)) ('Part of a set', 'Disc $n of $of'),
       if (main != null) ('Main feature', '${_runtime((main.seconds / 60).round())}'
-          '${s!.isBluray ? ' · playlist ${main.n.toString().padLeft(5, '0')}' : ' · title ${main.n}'}'),
-      if (s != null) ('Titles', '${s.titles.length}${counts.isEmpty ? '' : ' ($counts)'}'),
+          '${d.kind == DiscKind.vcd ? '' : s!.isBluray ? ' · playlist ${main.n.toString().padLeft(5, '0')}' : ' · title ${main.n}'}'),
+      if (s != null && d.kind != DiscKind.vcd) ('Titles', '${s.titles.length}${counts.isEmpty ? '' : ' ($counts)'}'),
       // The report below says all this, and more.
       if (picture.isNotEmpty && !told) ('Picture', picture),
       if (main != null && !told) ('Audio', langs(main.audio)),
       if (main != null && !told) ('Subtitles', langs(main.subs)),
+      ..._named(s, main),
       if (main != null && main.captions) ('Closed captions', 'Yes'),
+      if (s != null && s.titles.any((t) => t.stereo)) ('3D', 'Yes: turn it on in the player'),
+      if (s != null && s.titles.any((t) => t.pip)) ('Picture-in-picture', 'Yes: turn it on in the player'),
       if (s != null && s.regions.isNotEmpty) ('Region', s.regions.join(', ')),
       ('Added', _date(d.added)),
-      if (s != null && !s.hasMenu) ('Menu', 'None: the disc only plays'),
+      if (s != null && !s.hasMenu && !(d.kind == DiscKind.hddvd && hdMenusOn))
+        ('Menu', s.numberMenus ? 'Yes, worked with numbers' : d.kind == DiscKind.hddvd ? "Can't be shown here: the film plays by itself" : 'None: the disc only plays'),
       if (d.encrypted)
-        ('Protection', 'Still encrypted (${d.kind.isBluray ? 'AACS' : 'CSS'}): '
+        ('Protection', 'Still encrypted (${d.kind.isBluray || d.kind == DiscKind.hddvd ? 'AACS' : 'CSS'}): '
             'back it up again without the protection'),
     ];
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -748,11 +932,10 @@ class _DiscPageState extends State<DiscPage> {
           style: t.textTheme.titleLarge?.copyWith(color: Colors.white, fontWeight: FontWeight.w600)),
       const SizedBox(height: 12),
       Container(
-        constraints: const BoxConstraints(maxWidth: 820),
         padding: const EdgeInsets.all(16),
         decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.05), borderRadius: BorderRadius.circular(10)),
         child: Column(children: [
-          for (final (k, v) in rows) _infoRow(k, v, wide ? 150 : 110),
+          _columns(860, [for (final (k, v) in rows) _infoRow(k, v, wide ? 150 : 110)]),
           if (s == null)
             const Padding(
               padding: EdgeInsets.only(top: 6),
@@ -760,15 +943,56 @@ class _DiscPageState extends State<DiscPage> {
             ),
         ]),
       ),
-      if (told) ...[
+    ]);
+  }
+
+  /// [all] in two columns where there's [least] room, the first ones left.
+  static Widget _columns(double least, List<Widget> all, {int? first, double gap = 36}) => LayoutBuilder(builder: (_, c) {
+        final n = first ?? (all.length + 1) ~/ 2;
+        if (c.maxWidth < least || n >= all.length) return Column(children: all);
+        return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Expanded(child: Column(children: all.sublist(0, n))),
+          SizedBox(width: gap),
+          Expanded(child: Column(children: all.sublist(n))),
+        ]);
+      });
+
+  /// All about the main feature's video, sound and subtitles.
+  Widget _report(ThemeData t, DiscStructure s, bool wide) {
+    final parts = _reportParts(s.report);
+    // General and the video on the left, sound and subtitles on the right.
+    final left = parts.takeWhile((p) => p.$1 == 'General' || p.$1.startsWith('Video')).length;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         const SizedBox(height: 24),
         Text('Technical information', style: t.textTheme.titleLarge?.copyWith(color: Colors.white, fontWeight: FontWeight.w600)),
         const SizedBox(height: 4),
         Text('The main feature, read from the video and sound themselves.', style: t.textTheme.bodySmall?.copyWith(color: Colors.white54)),
         const SizedBox(height: 12),
-        for (final (name, lines) in _reportParts(s.report)) _reportPart(d.id, name, lines, wide),
-      ],
+        _columns(1000, first: left == 0 ? null : left, gap: 16,
+            [for (final (name, lines) in parts) _reportPart(_sel.id, name, lines, wide)]),
     ]);
+  }
+
+  /// What was given a name: the film's tracks, then the extras or episodes.
+  static List<(String, String)> _named(DiscStructure? s, DiscTitle? main) {
+    final names = s?.names;
+    if (names == null) return const [];
+    final tracks = [
+      if (main != null)
+        for (final (type, list) in [('audio', main.audio), ('sub', main.subs)])
+          for (final x in list)
+            if (names[DiscNames.trackKey(main, type, x.id)] case final n?)
+              '${trackLabels([(lang: x.lang, note: '', name: n)], type).single}${type == 'sub' ? ', subtitles' : ''}'
+    ];
+    final titles = [
+      for (final x in s!.titles)
+        if (names[DiscNames.titleKey(x)] case final n?) '$n · ${ChapterTimeline.formatTime(Duration(seconds: x.seconds.round()))}'
+    ];
+    return [
+      if (tracks.isNotEmpty) ('Named tracks', tracks.join('\n')),
+      if (titles.isNotEmpty) ('On this disc', titles.join('\n')),
+      if (names.listed && names.found.isNotEmpty) ('Names from', 'TheDiscDB (thediscdb.com)${names.own.isEmpty ? '' : ', and your own'}'),
+    ];
   }
 
   static Widget _infoRow(String k, String v, double w) => Padding(
@@ -809,14 +1033,14 @@ class _DiscPageState extends State<DiscPage> {
       _ => [of('Language'), of('Commercial name') ?? of('Format'), of('Channel(s)'), of('Bit rate'), of('Purpose')],
     }.nonNulls.join(' · ');
     return Container(
-      constraints: const BoxConstraints(maxWidth: 820),
       margin: const EdgeInsets.only(bottom: 8),
       child: Material(
         color: Colors.white.withValues(alpha: 0.05),
         borderRadius: BorderRadius.circular(10),
         clipBehavior: Clip.antiAlias,
-        child: ExpansionTile(
+        child: OpeningTile(builder: (opened) => ExpansionTile(
           key: ValueKey('report $disc $name'),
+          onExpansionChanged: opened,
           initiallyExpanded: name == 'General' || name == 'Video',
           shape: const Border(),
           collapsedShape: const Border(),
@@ -826,7 +1050,7 @@ class _DiscPageState extends State<DiscPage> {
           subtitle: Text(summary, style: const TextStyle(color: Colors.white54)),
           childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
           children: [for (final (k, v) in lines) _infoRow(k, v, wide ? 240 : 130)],
-        ),
+        )),
       ),
     );
   }

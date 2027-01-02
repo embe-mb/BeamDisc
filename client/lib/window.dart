@@ -93,16 +93,64 @@ class AppWindow {
   /// ([videoW] x [videoH], scaled for the screen like everything else),
   /// plus [extraW] x [extraH] device pixels of the app around the picture.
   /// The runner keeps the window on screen and leaves it alone when
-  /// fullscreen or maximised; [restoreSize] puts the old size back.
-  static Future<void> fitVideo(int videoW, int videoH, int extraW, int extraH) async {
-    if (!supported) return;
+  /// fullscreen or maximised (false then); [restoreSize] puts the old size
+  /// back.
+  static Future<bool> fitVideo(int videoW, int videoH, int extraW, int extraH) async {
+    if (!supported) return true;
     try {
-      await _channel.invokeMethod<void>('fitVideo', [videoW, videoH, extraW, extraH]);
+      return await _channel.invokeMethod<bool>('fitVideo', [videoW, videoH, extraW, extraH]) ?? true;
     } on PlatformException {
-      // left as it is
+      return true; // left as it is
     } on MissingPluginException {
-      // left as it is
+      return true;
     }
+  }
+
+  /// Whether the screen the window is on is in HDR now. Only asked on
+  /// Windows, the one system where the picture can be (video_hole.dart).
+  static Future<bool> hdrScreen() async {
+    if (!Platform.isWindows) return false;
+    try {
+      return await _channel.invokeMethod<bool>('hdrScreen') ?? false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// Open a window for the picture right under the app's, which is
+  /// see-through until [closeVideo]. Returns its handle, for mpv's "wid", or
+  /// null if there's none. While there is one ([videoUnder]), nothing can be
+  /// drawn from the picture, such as a blur of it.
+  static bool get videoUnder => _videos.isNotEmpty;
+  static final _videos = <int>{};
+
+  static Future<int?> openVideo() async {
+    if (!Platform.isWindows) return null;
+    try {
+      final id = await _channel.invokeMethod<int>('videoOpen');
+      if (id == null || id == 0) return null;
+      _videos.add(id);
+      return id;
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  /// Where the picture goes, in device pixels of the app's window.
+  /// Numbered, because they can arrive out of order while the window is
+  /// being resized.
+  static Future<void> placeVideo(int x, int y, int w, int h) =>
+      _channel.invokeMethod<void>('videoPlace', [x, y, w, h, ++_places]).catchError((_) {});
+  static int _places = 0;
+
+  /// Close a window [openVideo] returned, once mpv is done with it.
+  static Future<void> closeVideo(int id) {
+    _videos.remove(id);
+    return _channel.invokeMethod<void>('videoClose', id).catchError((_) {});
   }
 
   static Future<void> restoreSize() async {

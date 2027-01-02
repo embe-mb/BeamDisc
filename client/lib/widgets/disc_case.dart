@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../input/focus_glow.dart';
 import '../api.dart';
 import '../posters.dart';
 import '../titles.dart';
@@ -16,6 +17,8 @@ class DiscCase extends StatefulWidget {
   const DiscCase(
       {super.key, required this.title, required this.onPlay, this.onOptions, this.autofocus = false, this.focusScale = 1.04,
       this.caption = false,
+      this.name,
+      this.note,
       this.captionSize = 13});
   final TitleGroup title;
 
@@ -31,6 +34,10 @@ class DiscCase extends StatefulWidget {
   final void Function(Offset globalPosition)? onOptions;
   final bool autofocus;
   final bool caption;
+
+  /// Under the case, in place of the title and the year (for a season).
+  final String? name;
+  final String? note;
 
   /// The caption's text size (larger on a TV); its tags follow.
   final double captionSize;
@@ -53,6 +60,8 @@ class _DiscCaseState extends State<DiscCase> {
         DiscKind.bluray => const Color(0xFF0B3D91),
         DiscKind.uhd => const Color(0xFF241046),
         DiscKind.dvdAudio => const Color(0xFF3A2A12),
+        DiscKind.vcd => const Color(0xFF0E2F2C),
+        DiscKind.hddvd => const Color(0xFF4A0F14),
         _ => const Color(0xFF16181D),
       };
 
@@ -60,6 +69,8 @@ class _DiscCaseState extends State<DiscCase> {
         DiscKind.bluray => const Color(0xFF1E6AE0),
         DiscKind.uhd => uhdPurple,
         DiscKind.dvdAudio => const Color(0xFFC58B2A),
+        DiscKind.vcd => vcdTeal,
+        DiscKind.hddvd => hdDvdRed,
         _ => const Color(0xFF2D3038),
       };
 
@@ -93,9 +104,9 @@ class _DiscCaseState extends State<DiscCase> {
           scale: lit ? widget.focusScale : 1,
           duration: const Duration(milliseconds: 120),
           child: !widget.caption
-              ? _case(d, t, lit)
+              ? GlowHere(radius: 8, child: _case(d, t, lit))
               : Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                  Expanded(child: _case(d, t, lit)),
+                  Expanded(child: GlowHere(radius: 8, child: _case(d, t, lit))),
                   SizedBox(height: DiscCase.captionHeight(context, size: widget.captionSize), child: _caption(d, lit)),
                 ]),
         ),
@@ -115,17 +126,19 @@ class _DiscCaseState extends State<DiscCase> {
         // Drawn over the poster, so its corners don't cover the ring.
         foregroundDecoration: BoxDecoration(
           borderRadius: BorderRadius.circular(8),
-          border: Border.all(
-            color: _focused ? t.colorScheme.primary : Colors.white.withValues(alpha: lit ? 0.35 : 0.08),
-            width: _focused ? 3 : 1,
-          ),
+          // (What a remote is on has FocusGlow's frame around it.)
+          border: Border.all(color: Colors.white.withValues(alpha: lit ? 0.35 : 0.08)),
         ),
         clipBehavior: Clip.antiAlias,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             if (!widget.caption) _banner(d),
-            Expanded(child: d.meta.hasPoster ? _cover(d, lit) : _plain(d, t, lit)),
+            Expanded(
+                child: switch (titlePoster(d, size: 'w342', cacheWidth: 342)) {
+              final poster? => _cover(d, poster, lit),
+              null => _plain(d, t, lit),
+            }),
           ],
         ),
       );
@@ -146,7 +159,7 @@ class _DiscCaseState extends State<DiscCase> {
   Widget _caption(TitleGroup d, bool lit) => Padding(
         padding: const EdgeInsets.fromLTRB(2, 10, 2, 0),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(d.displayTitle,
+          Text(widget.name ?? d.displayTitle,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
@@ -163,8 +176,8 @@ class _DiscCaseState extends State<DiscCase> {
               child: Row(children: [
                 for (final (kind, encrypted) in d.formats)
                   Padding(padding: const EdgeInsets.only(right: 5), child: FormatTag(kind, encrypted: encrypted, size: widget.captionSize * 0.85)),
-                if (d.meta.year != null)
-                  Text('${d.meta.year}', style: TextStyle(color: Colors.white54, fontSize: widget.captionSize * 0.92)),
+                if ((widget.note ?? d.meta.year?.toString()) case final note?)
+                  Text(note, style: TextStyle(color: Colors.white54, fontSize: widget.captionSize * 0.92)),
               ]),
             ),
           ),
@@ -173,10 +186,10 @@ class _DiscCaseState extends State<DiscCase> {
 
   /// The poster, with the title under it in case the art is still loading
   /// or can't be fetched.
-  Widget _cover(TitleGroup d, bool lit) => Stack(fit: StackFit.expand, children: [
+  Widget _cover(TitleGroup d, ImageProvider poster, bool lit) => Stack(fit: StackFit.expand, children: [
         _plain(d, Theme.of(context), lit),
         Image(
-          image: posterImage(d.meta, size: 'w342', cacheWidth: 342)!,
+          image: poster,
           fit: BoxFit.cover,
           gaplessPlayback: true,
           frameBuilder: (_, child, frame, sync) => AnimatedOpacity(
@@ -214,7 +227,7 @@ class _DiscCaseState extends State<DiscCase> {
                       ],
                     ),
         ),
-        if (!d.meta.hasPoster) ..._marks(d),
+        if (titlePoster(d, size: 'w342', cacheWidth: 342) == null) ..._marks(d),
       ]);
 
   /// How many discs or seasons; a green tick once all watched; how far in
@@ -254,6 +267,8 @@ class _DiscCaseState extends State<DiscCase> {
 
 /// The colour of 4K Ultra HD discs.
 const uhdPurple = Color(0xFF7C3AED);
+const vcdTeal = Color(0xFF0F766E);
+const hdDvdRed = Color(0xFFB0202E);
 
 /// A disc's format as a small tag: purple for 4K, blue for Blu-ray, grey for DVD. Orange
 /// with a lock when it's still encrypted, so it can't be played.
@@ -275,6 +290,8 @@ class FormatTag extends StatelessWidget {
             : switch (kind) {
                 DiscKind.uhd => uhdPurple,
                 DiscKind.bluray => const Color(0xFF1E6AE0),
+                DiscKind.vcd => vcdTeal,
+                DiscKind.hddvd => hdDvdRed,
                 _ => const Color(0xFF454954),
               },
         borderRadius: BorderRadius.circular(4),

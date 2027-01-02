@@ -27,15 +27,26 @@
 //!   GET  /api/v1/discs[?library=N]        all discs (or one library's)
 //!   GET  /api/v1/discs/{id}               one disc
 //!   GET  /api/v1/discs/{id}/image.iso     the disc image (Range supported)
+//!   GET  /api/v1/discs/{id}/title/{n}.evo a title of an HD DVD (hddvd.rs; Range supported)
+//!   GET  /api/v1/discs/{id}/title/{n}.txt its chapters
+//!   GET  /api/v1/discs/{id}/adv/list.json   the files an HD DVD's menus are made of
+//!   GET  /api/v1/discs/{id}/adv/{i}         one of them (Range supported)
+//!   GET  /api/v1/discs/{id}/video.mpg     a Video CD's film (vcd.rs; Range supported)
+//!   GET  /api/v1/discs/{id}/chapters.txt  and its chapters
+//!   GET  /api/v1/discs/{id}/menu.json     its menus, if any, and what they play:
+//!   GET  /api/v1/discs/{id}/item/{n}.mpg  a track, entry point or menu picture
 //!   GET  /api/v1/discs/{id}/structure     titles, lengths, languages, menus
 //!   GET  /api/v1/discs/{id}/meta          the film's metadata, watched state
 //!   PUT  /api/v1/discs/{id}/meta          (admin) replace the metadata (form
 //!                                         body, fields checked in meta.rs)
+//!                                         (?only=artwork: those fields alone)
 //!   DELETE /api/v1/discs/{id}/meta        (admin) forget the metadata
 //!   PUT  /api/v1/discs/{id}/poster        (admin) the user's own poster: the
 //!                                         picture as the body, or ?art=NAME
 //!                                         for one already here (art.rs)
 //!   DELETE /api/v1/discs/{id}/poster      (admin) back to the database's
+//!   PUT, DELETE .../logo, .../disc-art      (admin) the same for the film's logo
+//!                                         and the picture of the disc
 //!   GET  /api/v1/art/{name}               such a picture
 //!   PUT  /api/v1/discs/{id}/watched?value=1|0   the signed-in user's own
 //!   PUT  /api/v1/discs/{id}/resume?title=&pos=&dur=&audio=&sub=   where the
@@ -80,10 +91,12 @@ use crate::accounts::{Accounts, AuthError, User};
 use crate::convert::{Ask, Converter, Refused, RATES};
 use crate::events::{EventLog, Level, PlayStats};
 use crate::http::{Body, RangeSource, Request, Response};
+use crate::extras::Kind;
 use crate::json::{opt_string, string};
 use crate::library::{Disc, Library, Source};
 use crate::art::ArtStore;
-use crate::meta::{form_pairs, parse_form, MetaStore};
+use crate::meta::{form_pairs, parse_form, MetaStore, Own};
+use crate::names::NameStore;
 use crate::vdisc::{DiscKind, VirtualImage};
 
 const VIMAGE_CACHE: usize = 16;
@@ -93,8 +106,13 @@ pub struct Api {
     pub accounts: Accounts,
     pub server_name: String,
     pub meta: MetaStore,
+    names: NameStore,
+    saves: crate::saves::SaveStore,
     art: ArtStore,
     vimages: Mutex<HashMap<String, (Arc<VirtualImage>, Instant)>>,
+    /// Video CDs looked at lately: a player asks for many pieces of one.
+    vcds: Mutex<HashMap<String, Arc<crate::vcd::Vcd>>>,
+    hddvds: Mutex<HashMap<String, Arc<crate::hddvd::HdDvd>>>,
     /// Who is playing what, as the players report it: (user id, disc id).
     playing: Mutex<HashMap<(String, String), Playing>>,
     /// What happened, for the Dashboard (events.rs).
@@ -126,15 +144,19 @@ const PLAYING_TIMEOUT: Duration = Duration::from_secs(45);
 const PLAYING_MAX: usize = 64;
 
 impl Api {
-    pub fn new(lib: Arc<Library>, accounts: Accounts, server_name: String, meta: MetaStore, art: ArtStore,
+    pub fn new(lib: Arc<Library>, accounts: Accounts, server_name: String, meta: MetaStore, names: NameStore, saves: crate::saves::SaveStore, art: ArtStore,
                events: Arc<EventLog>, plays: PlayStats, convert: Arc<Converter>) -> Arc<Api> {
         Arc::new(Api {
             lib,
             accounts,
             server_name,
             meta,
+            names,
+            saves,
             art,
             vimages: Mutex::new(HashMap::new()),
+            vcds: Mutex::new(HashMap::new()),
+            hddvds: Mutex::new(HashMap::new()),
             playing: Mutex::new(HashMap::new()),
             events,
             plays,
@@ -188,6 +210,38 @@ impl Api {
             (["", "api", "v1", "discs"], true, _) => self.discs(req, &user),
             (["", "api", "v1", "discs", id], true, _) => self.disc(id, &user),
             (["", "api", "v1", "discs", id, "image.iso"], true, _) => self.image(req, id),
+            (["", "api", "v1", "discs", id, "video.mpg"], true, _) => self.vcd(id, |v| match crate::vcd::Source::new(v) {
+                Ok(s) => Response::ranged(req, Arc::new(s), "video/mpeg"),
+                Err(_) => Response::error(404, "disc image is not available"),
+            }),
+            (["", "api", "v1", "discs", id, "item", n], true, _) => self.vcd(id, |v| match n.strip_suffix(".mpg").and_then(|n| n.parse().ok()).and_then(|n| crate::vcd::Source::item(v, n)) {
+                Some(s) => Response::ranged(req, Arc::new(s), "video/mpeg"),
+                None => Response::error(404, "no such item"),
+            }),
+            (["", "api", "v1", "discs", id, "title", n], true, _) => self.hddvd(id, |d| match n.split_once('.').and_then(|(n, e)| Some((n.parse().ok()?, e))) {
+                Some((n, "evo")) => match crate::hddvd::Source::new(d, n) {
+                    Ok(Some(s)) => Response::ranged(req, Arc::new(s), "video/mpeg"),
+                    Ok(None) => Response::error(404, "no such title"),
+                    Err(_) => Response::error(404, "disc image is not available"),
+                },
+                Some((n, "txt")) => match d.chapter_file(n) {
+                    Some(s) => Response { status: 200, headers: vec![("Content-Type", "text/plain; charset=utf-8".into())], body: Body::Bytes(s.into_bytes()) },
+                    None => Response::error(404, "no such title"),
+                },
+                _ => Response::error(404, "no such title"),
+            }),
+            (["", "api", "v1", "discs", id, "adv", "list.json"], true, _) => self.hddvd(id, |d| Response::json(200, d.objects_json())),
+            (["", "api", "v1", "discs", id, "adv", n], true, _) => self.hddvd(id, |d| match n.parse().ok().map(|i| d.object(i)) {
+                Some(Ok(Some(o))) => Response::ranged(req, Arc::new(o), "application/octet-stream"),
+                Some(Err(_)) => Response::error(404, "disc image is not available"),
+                _ => Response::error(404, "no such file"),
+            }),
+            (["", "api", "v1", "discs", id, "menu.json"], true, _) => self.vcd(id, |v| match &v.menu {
+                Some(m) => Response::json(200, m.clone()),
+                None => Response::error(404, "this disc has no menus"),
+            }),
+            (["", "api", "v1", "discs", id, "chapters.txt"], true, _) => self.vcd(id, |v| Response {
+                status: 200, headers: vec![("Content-Type", "text/plain; charset=utf-8".into())], body: Body::Bytes(v.chapter_file().into_bytes()) }),
             (["", "api", "v1", "convert"], true, _) => self.convert_info(),
             (["", "api", "v1", "discs", id, "convert"], false, "POST") => self.convert_start(id, req, &user),
             (["", "api", "v1", "convert", id], true, _) => match self.convert.get(id, &user.id) {
@@ -208,9 +262,25 @@ impl Api {
             (["", "api", "v1", "discs", id, "meta"], true, _) => self.meta_get(id, &user),
             (["", "api", "v1", "discs", id, "meta"], false, "PUT") => admin(&|| self.meta_put(id, req, &user)),
             (["", "api", "v1", "discs", id, "meta"], false, "DELETE") => admin(&|| self.meta_clear(id, &user)),
-            (["", "api", "v1", "discs", id, "poster"], false, "PUT") => admin(&|| self.poster_put(id, req, &user)),
-            (["", "api", "v1", "discs", id, "poster"], false, "DELETE") => admin(&|| self.set_poster(id, None, &user)),
+            (["", "api", "v1", "discs", id, kind @ ("poster" | "show-poster" | "logo" | "disc-art")], false, "PUT") => admin(&|| self.picture_put(id, own(kind), req, &user)),
+            (["", "api", "v1", "discs", id, kind @ ("poster" | "show-poster" | "logo" | "disc-art")], false, "DELETE") => admin(&|| self.set_picture(id, own(kind), None, &user, self.art.lock())),
+            (["", "api", "v1", "discs", id, "names"], false, "PUT") => admin(&|| self.names_put(id, req)),
             (["", "api", "v1", "art", name], true, _) => self.art_get(name),
+            (["", "api", "v1", "discs", id, "extras"], true, _) => self.extras(id, req, None),
+            (["", "api", "v1", "discs", id, "extras", n], true, _) => match n.parse() {
+                Ok(n) => self.extras(id, req, Some(n)),
+                Err(_) => Response::error(404, "no such file"),
+            },
+            (["", "api", "v1", "saves"], true, _) => match self.saves.get(&user.id) {
+                Ok(b) => Response { status: 200, headers: vec![("Content-Type", "application/octet-stream".into()), ("Cache-Control", "no-store".into())], body: Body::Bytes(b) },
+                Err(_) => Response::error(500, "what discs saved can't be read"),
+            },
+            (["", "api", "v1", "saves"], false, "PUT") => match self.saves.change(&user.id, &req.body) {
+                Ok(()) => Response::json(200, "{}".into()),
+                Err(crate::saves::Error::Bad) => Response::error(400, "that isn't what a disc saved"),
+                Err(crate::saves::Error::Full) => Response::error(507, "this profile's memory for discs is full"),
+                Err(crate::saves::Error::Io) => Response::error(500, "what the disc saved couldn't be kept"),
+            },
             (["", "api", "v1", "discs", id, "watched"], false, "PUT") => self.watched(id, req, &user),
             (["", "api", "v1", "discs", id, "resume"], false, "PUT") => self.resume(id, req, &user, true),
             (["", "api", "v1", "discs", id, "resume"], false, "DELETE") => self.resume(id, req, &user, false),
@@ -310,7 +380,10 @@ impl Api {
             return Response::error(409, "you can't remove your own account");
         }
         match self.accounts.delete_user(id) {
-            Ok(()) => Response::json(200, "{}".into()),
+            Ok(()) => {
+                self.saves.forget(id);
+                Response::json(200, "{}".into())
+            }
             Err(e) => auth_error(e),
         }
     }
@@ -401,8 +474,9 @@ impl Api {
         match self.lib.remove_root(i) {
             Ok(ids) => {
                 let _lock = self.art.lock();
-                let covers: Vec<String> = ids.iter().filter_map(|id| self.meta.get(id).cover).collect();
+                let covers: Vec<String> = ids.iter().flat_map(|id| self.meta.get(id).picture_names()).collect();
                 self.meta.forget(&ids);
+                self.names.forget(&ids);
                 self.drop_unused(covers);
                 self.accounts.forget_discs(&ids);
                 Response::json(200, format!("{{\"forgotten\":{}}}", ids.len()))
@@ -464,14 +538,32 @@ impl Api {
             d.added,
             d.encrypted,
             self.lib.is_uhd(&d.id),
-            string(&format!("/api/v1/discs/{}/image.iso", d.id)),
+            string(&format!("/api/v1/discs/{}/{}", d.id, if d.kind == Some(DiscKind::VideoCd) { "video.mpg" } else { "image.iso" })),
             set_json(d.set.as_ref()),
-            self.meta.get(&d.id).for_user(watched_at, resume).summary_json())
+            self.meta.get(&d.id).for_user(watched_at, resume).with_local(&self.lib.local_art(), &d.id).summary_json())
+    }
+
+    /// What people know the disc as: the film's title if known, else its
+    /// folder's name, and which disc of a set it is.
+    fn shown_title(&self, d: &Disc) -> String {
+        let meta = self.meta.get(&d.id);
+        let mut s = meta.get("title").unwrap_or(d.set.as_ref().map_or(&d.title, |s| &s.name)).to_string();
+        if let Some(set) = &d.set {
+            match set.season {
+                Some(0) => s += ", Specials",
+                Some(n) => s += &format!(", Season {n}"),
+                None => {}
+            }
+            if let Some(n) = set.disc {
+                s += &format!(", Disc {n}");
+            }
+        }
+        s
     }
 
     fn user_meta(&self, id: &str, user: &User) -> String {
         let resume = self.accounts.resume_at(&user.id, id);
-        self.meta.get(id).for_user(self.accounts.watched_at(&user.id, id), resume).to_json()
+        self.meta.get(id).for_user(self.accounts.watched_at(&user.id, id), resume).with_local(&self.lib.local_art(), id).to_json()
     }
 
     fn meta_get(&self, id: &str, user: &User) -> Response {
@@ -489,6 +581,16 @@ impl Api {
             Ok(f) => f,
             Err(e) => return Response::error(400, &e.to_string()),
         };
+        // Only the artwork: what else is known stays, whoever changed it.
+        if query_param(&req.query, "only") == Some("artwork") {
+            if fields.keys().any(|k| !crate::meta::ARTWORK.contains(k)) {
+                return Response::error(400, "only artwork can be sent this way");
+            }
+            return match self.meta.set_artwork(id, fields) {
+                Ok(_) => Response::json(200, self.user_meta(id, user)),
+                Err(_) => Response::error(500, "the metadata couldn't be saved"),
+            };
+        }
         let title = self.lib.catalog().get(id).map(|d| d.title.clone()).unwrap_or_default();
         let was = self.meta.get(id);
         match self.meta.set_fields(id, fields) {
@@ -514,9 +616,28 @@ impl Api {
         }
     }
 
-    fn poster_put(&self, id: &str, req: &Request, user: &User) -> Response {
+    /// Replace the user's own names for what's on the disc (?of=own), or
+    /// those an online database gave (?of=found&listed=0 or 1).
+    fn names_put(&self, id: &str, req: &Request) -> Response {
+        if self.lib.catalog().get(id).is_none() {
+            return Response::error(404, "no such disc");
+        }
+        let set = match query_param(&req.query, "of") {
+            Some("own") => crate::names::Set::Own,
+            Some("found") => crate::names::Set::Found,
+            _ => return Response::error(400, "of must be own or found"),
+        };
+        let Some(names) = crate::names::parse(&req.body) else {
+            return Response::error(400, "one of the names is too long or has characters that can't be used");
+        };
+        match self.names.set(id, set, names, query_param(&req.query, "listed") == Some("1")) {
+            Ok(n) => Response::json(200, n.to_json()),
+            Err(_) => Response::error(500, "the names couldn't be saved"),
+        }
+    }
+
+    fn picture_put(&self, id: &str, which: Own, req: &Request, user: &User) -> Response {
         // Held until the disc points to the picture (see ArtStore::lock);
-        // set_poster is given it already locked.
         if self.lib.catalog().get(id).is_none() {
             return Response::error(404, "no such disc");
         }
@@ -533,37 +654,33 @@ impl Api {
                 Err(_) => return Response::error(500, "the picture couldn't be saved"),
             }
         };
-        self.set_poster_locked(id, Some(name), user, lock)
+        self.set_picture(id, which, Some(name), user, lock)
     }
 
-    fn set_poster(&self, id: &str, name: Option<String>, user: &User) -> Response {
+    fn set_picture(&self, id: &str, which: Own, name: Option<String>, user: &User, _lock: std::sync::MutexGuard<'_, ()>) -> Response {
         if self.lib.catalog().get(id).is_none() {
             return Response::error(404, "no such disc");
         }
-        self.set_poster_locked(id, name, user, self.art.lock())
-    }
-
-    fn set_poster_locked(&self, id: &str, name: Option<String>, user: &User, _lock: std::sync::MutexGuard<'_, ()>) -> Response {
-        let was = self.meta.get(id).cover;
-        let saved = self.meta.set_cover(id, name.clone());
+        let was = self.meta.get(id).own(which).clone();
+        let saved = self.meta.set_own(id, which, name.clone());
         // Whichever of the two is no longer used, also when saving failed.
         self.drop_unused(was.into_iter().chain(name));
         match saved {
             Ok(_) => Response::json(200, self.user_meta(id, user)),
-            Err(_) => Response::error(500, "the poster couldn't be saved"),
+            Err(_) => Response::error(500, "the picture couldn't be saved"),
         }
     }
 
     fn drop_unused(&self, names: impl IntoIterator<Item = String>) {
         for n in names {
-            if !self.meta.cover_used(&n) {
+            if !self.meta.picture_used(&n) {
                 self.art.delete(&n);
             }
         }
     }
 
     fn art_get(&self, name: &str) -> Response {
-        let Some(data) = self.art.read(name) else {
+        let Some(data) = self.art.read(name).or_else(|| self.lib.local_art().read(name)) else {
             return Response::error(404, "no such picture");
         };
         Response {
@@ -577,12 +694,17 @@ impl Api {
         }
     }
 
-    /// Only an admin sending a poster may send more than a small form.
+    /// Only an admin sending a picture may send more than a small form.
     fn body_limit(&self, req: &Request) -> usize {
         let parts: Vec<&str> = req.path.trim_end_matches('/').split('/').collect();
-        let poster = req.method == "PUT" && matches!(parts.as_slice(), ["", "api", "v1", "discs", _, "poster"]);
+        let picture = req.method == "PUT" && matches!(parts.as_slice(), ["", "api", "v1", "discs", _, "poster" | "show-poster" | "logo" | "disc-art"]);
         let admin = || bearer(req).and_then(|t| self.accounts.session_user(t)).is_some_and(|u| u.admin);
-        if poster && admin() { crate::art::MAX_ART } else { crate::meta::MAX_BODY }
+        let names = req.method == "PUT" && matches!(parts.as_slice(), ["", "api", "v1", "discs", _, "names"]);
+        // What discs save is each profile's own.
+        if req.method == "PUT" && matches!(parts.as_slice(), ["", "api", "v1", "saves"]) && bearer(req).and_then(|t| self.accounts.session_user(t)).is_some() {
+            return crate::saves::MAX_BODY;
+        }
+        if picture && admin() { crate::art::MAX_ART } else if names && admin() { crate::names::MAX_BODY } else { crate::meta::MAX_BODY }
     }
 
     fn meta_clear(&self, id: &str, user: &User) -> Response {
@@ -655,12 +777,57 @@ impl Api {
         Response::ranged(req, src, "application/octet-stream")
     }
 
+    /// Answer with something of a Video CD.
+    fn vcd(&self, id: &str, answer: impl FnOnce(Arc<crate::vcd::Vcd>) -> Response) -> Response {
+        let cat = self.lib.catalog();
+        let Some(d) = cat.get(id).filter(|d| d.kind == Some(DiscKind::VideoCd)) else {
+            return Response::error(404, "no such Video CD");
+        };
+        let known = self.vcds.lock().unwrap().get(id).cloned();
+        if let Some(v) = known.filter(|v| v.unchanged()) {
+            return answer(v);
+        }
+        let Ok(v) = crate::vcd::Vcd::open(&cat.path(d)) else {
+            return Response::error(404, "disc image is not available");
+        };
+        let v = Arc::new(v);
+        let mut all = self.vcds.lock().unwrap();
+        if all.len() >= VIMAGE_CACHE {
+            all.clear();
+        }
+        all.insert(id.to_string(), v.clone());
+        drop(all);
+        answer(v)
+    }
+
+    /// Answer with something of an HD DVD.
+    fn hddvd(&self, id: &str, answer: impl FnOnce(Arc<crate::hddvd::HdDvd>) -> Response) -> Response {
+        self.hddvd_of(id).map_or_else(|| Response::error(404, "no such HD DVD, or it's not available"), answer)
+    }
+
+    fn hddvd_of(&self, id: &str) -> Option<Arc<crate::hddvd::HdDvd>> {
+        let cat = self.lib.catalog();
+        let d = cat.get(id).filter(|d| d.kind == Some(DiscKind::HdDvd))?;
+        let known = self.hddvds.lock().unwrap().get(id).cloned();
+        if let Some(v) = known.filter(|v| v.unchanged()) {
+            return Some(v);
+        }
+        let v = crate::hddvd::HdDvd::open(&cat.path(d), d.source == Source::Iso).ok()?;
+        let v = Arc::new(v);
+        let mut all = self.hddvds.lock().unwrap();
+        if all.len() >= VIMAGE_CACHE {
+            all.clear();
+        }
+        all.insert(id.to_string(), v.clone());
+        Some(v)
+    }
+
     // ---- converting (convert.rs) -----------------------------------------------
 
     fn convert_info(&self) -> Response {
         let can = self.convert.can();
         let rates: Vec<String> = RATES.iter().map(|r| r.to_string()).collect();
-        Response::json(200, format!("{{\"hd\":{},\"uhd\":{},\"rates\":[{}]}}", can.hd, can.uhd, rates.join(",")))
+        Response::json(200, format!("{{\"hd\":{},\"uhd\":{},\"hddvd\":{},\"rates\":[{}]}}", can.hd, can.uhd, can.hd, rates.join(",")))
     }
 
     /// Form: title (as in the structure), rate (Mbit/s), audio and sub (their
@@ -668,9 +835,15 @@ impl Api {
     fn convert_start(&self, id: &str, req: &Request, user: &User) -> Response {
         let cat = self.lib.catalog();
         let Some(d) = cat.get(id) else { return Response::error(404, "no such disc") };
-        if d.kind != Some(DiscKind::Bluray) || d.encrypted {
-            return Response::error(409, "only a Blu-ray's film can be converted");
+        if !matches!(d.kind, Some(DiscKind::Bluray | DiscKind::HdDvd)) || d.encrypted {
+            return Response::error(409, "only a Blu-ray's or HD DVD's film can be converted");
         }
+        let hd = if d.kind == Some(DiscKind::HdDvd) {
+            let Some(h) = self.hddvd_of(id) else { return Response::error(404, "disc image is not available") };
+            Some(h)
+        } else {
+            None
+        };
         let Some(f) = form_pairs(&req.body) else { return Response::error(400, "bad form") };
         if let Some(k) = f.keys().find(|k| !matches!(k.as_str(), "title" | "rate" | "audio" | "sub")) {
             return Response::error(400, &format!("unknown field {k}"));
@@ -681,10 +854,10 @@ impl Api {
         };
         let pid = |v: Option<u32>| v.map(|v| u16::try_from(v).unwrap_or(0));
         let ask = Ask { title, rate, audio: pid(audio), sub: pid(sub) };
-        match self.convert.open(&user.id, player(req), id, &cat.path(d), d.source == Source::Iso, &ask) {
+        match self.convert.open(&user.id, player(req), id, &cat.path(d), d.source == Source::Iso, hd, &ask) {
             Ok(s) => {
                 self.events.log(Level::Info, "playback",
-                    &format!("Converting \"{}\" to {rate} Mbit/s for {}", d.title, user.name), Some(&user.name), Some(id));
+                    &format!("Converting \"{}\" to {rate} Mbit/s for {}", self.shown_title(&d), user.name), Some(&user.name), Some(id));
                 Response::json(201, s.to_json())
             }
             Err(Refused::Busy) => Response::error(503, "the server is already converting as many films as it can"),
@@ -720,8 +893,42 @@ impl Api {
         let cat = self.lib.catalog();
         let Some(d) = cat.get(id) else { return Response::error(404, "no such disc") };
         match self.lib.structure(&cat, d) {
-            Some(json) => Response::json(200, json),
+            Some(mut json) => {
+                // What the disc says, with the names given to it.
+                if json.pop() == Some('}') {
+                    json += &format!(",\"names\":{}}}", self.names.get(id).to_json());
+                    Response::json(200, json)
+                } else {
+                    Response::error(500, "the disc's structure can't be read")
+                }
+            }
             None => Response::error(404, "the disc's structure can't be read"),
+        }
+    }
+
+    /// The pictures and themes a disc holds for the player's own screens:
+    /// the list, or one of them.
+    fn extras(&self, id: &str, req: &Request, n: Option<usize>) -> Response {
+        let cat = self.lib.catalog();
+        let Some(d) = cat.get(id) else { return Response::error(404, "no such disc") };
+        let none = || Response::error(404, "no such file");
+        let Ok(fs) = crate::discfs::open(&d.abs_path(&cat.roots), d.source == Source::Iso) else { return none() };
+        let list = crate::extras::find(&*fs, d.source != Source::Iso).unwrap_or_default();
+        let Some(n) = n else { return Response::json(200, crate::extras::to_json(&list)) };
+        // What a player opens by itself is sent a part at a time.
+        if let Some(e) = list.get(n).filter(|e| matches!(e.kind, Kind::Jacket | Kind::Document | Kind::Video)) {
+            return match crate::extras::open(&*fs, &d.abs_path(&cat.roots), e) {
+                Ok(Some(o)) => Response::ranged(req, Arc::new(o), if e.kind == Kind::Document { "application/pdf" } else { "application/octet-stream" }),
+                _ => none(),
+            };
+        }
+        match list.get(n).map(|e| crate::extras::read(&*fs, e)) {
+            Some(Ok(Some(b))) => Response {
+                status: 200,
+                headers: vec![("Content-Type", crate::extras::content_type(&b).into()), ("Cache-Control", "private, max-age=86400".into())],
+                body: Body::Bytes(b),
+            },
+            _ => none(),
         }
     }
 
@@ -767,7 +974,7 @@ impl Api {
             self.convert.playing(&user.id, player(req), id);
         }
         let key = (user.id.clone(), id.to_string());
-        let title = self.lib.catalog().get(id).map(|d| d.title.clone()).unwrap_or_default();
+        let title = self.lib.catalog().get(id).map(|d| self.shown_title(d)).unwrap_or_default();
         let mut p = self.playing.lock().unwrap();
         p.retain(|_, v| v.seen.elapsed() < PLAYING_TIMEOUT);
         if !on {
@@ -855,6 +1062,8 @@ impl Api {
         // The library.
         let mut dvd = 0;
         let mut bluray = 0;
+        let mut vcd = 0;
+        let mut hddvd = 0;
         let mut other = 0;
         let mut size = 0u64;
         let mut films = std::collections::HashSet::new();
@@ -867,6 +1076,8 @@ impl Api {
             match d.kind {
                 Some(DiscKind::DvdVideo) | Some(DiscKind::DvdAudio) => dvd += 1,
                 Some(DiscKind::Bluray) => bluray += 1,
+                Some(DiscKind::VideoCd) => vcd += 1,
+                Some(DiscKind::HdDvd) => hddvd += 1,
                 None => other += 1,
             }
             size += d.size.unwrap_or(0);
@@ -900,11 +1111,11 @@ impl Api {
         let recent: Vec<String> = {
             let mut v: Vec<&Disc> = cat.discs.iter().collect();
             v.sort_by(|a, b| b.added.cmp(&a.added));
-            v.iter().take(8).map(|d| format!("{{\"id\":{},\"title\":{},\"added\":{}}}", string(&d.id), string(&d.title), d.added)).collect()
+            v.iter().take(8).map(|d| format!("{{\"id\":{},\"title\":{},\"added\":{}}}", string(&d.id), string(&self.shown_title(d)), d.added)).collect()
         };
 
         // Playing.
-        let title_of = |id: &str| cat.get(id).map(|d| d.title.clone());
+        let title_of = |id: &str| cat.get(id).map(|d| self.shown_title(d));
         let tally = |t: crate::events::Tally| format!("\"plays\":{},\"seconds\":{}", t.plays, t.seconds);
         let mut top: Vec<(String, crate::events::Tally)> = self.plays.discs().into_iter().filter(|(id, _)| cat.get(id).is_some()).collect();
         top.sort_by(|a, b| b.1.plays.cmp(&a.1.plays).then(b.1.seconds.cmp(&a.1.seconds)));
@@ -933,7 +1144,7 @@ impl Api {
         Response::json(200, format!(
             concat!("{{\"server\":{{\"name\":{},\"version\":{},\"os\":{},\"started\":{},\"now\":{},\"keep_days\":{}}},",
                     "\"today\":{{\"errors\":{},\"warnings\":{}}},",
-                    "\"library\":{{\"discs\":{},\"dvd\":{},\"bluray\":{},\"other\":{},\"films\":{},\"shows\":{},\"encrypted\":{},",
+                    "\"library\":{{\"discs\":{},\"dvd\":{},\"bluray\":{},\"vcd\":{},\"hddvd\":{},\"other\":{},\"films\":{},\"shows\":{},\"encrypted\":{},",
                     "\"bytes\":{},\"libraries\":[{}],\"recent\":[{}],\"scanning\":{},\"last_scan\":{}}},",
                     "\"info\":{{\"matched\":{},\"edited\":{},\"unmatched\":{},\"waiting\":{}}},",
                     "\"users\":{{\"count\":{},\"admins\":{}}},",
@@ -941,7 +1152,7 @@ impl Api {
             string(&self.server_name), string(env!("CARGO_PKG_VERSION")), string(std::env::consts::OS), self.started, now,
             crate::events::KEEP_DAYS,
             errors, warnings,
-            num(cat.discs.len()), dvd, bluray, other, films.len(), shows.len(), encrypted,
+            num(cat.discs.len()), dvd, bluray, vcd, hddvd, other, films.len(), shows.len(), encrypted,
             size, libraries.join(","), recent.join(","), status.scanning || status.probing > 0, last,
             matched, edited, unmatched, waiting,
             accounts.len(), accounts.iter().filter(|u| u.admin).count(),
@@ -1029,7 +1240,7 @@ impl Api {
             .map(|(d, v)| {
                 format!(
                     "{{\"user\":{},\"disc\":{},\"title\":{},\"since\":{},\"pos\":{},\"dur\":{},\"paused\":{}}}",
-                    string(&v.user), string(&d.id), string(&d.title), v.since, v.pos, v.dur, v.paused)
+                    string(&v.user), string(&d.id), string(&self.shown_title(d)), v.since, v.pos, v.dur, v.paused)
             })
             .collect();
         Response::json(200, format!(
@@ -1149,9 +1360,19 @@ fn auth_error(e: AuthError) -> Response {
     r
 }
 
+/// The picture a request's path names.
+fn own(kind: &str) -> Own {
+    match kind {
+        "show-poster" => Own::ShowPoster,
+        "logo" => Own::Logo,
+        "disc-art" => Own::DiscArt,
+        _ => Own::Poster,
+    }
+}
+
 fn known_path(parts: &[&str]) -> bool {
     matches!(parts, ["", "api", "v1", "info" | "libraries" | "discs" | "convert" | "scan" | "activity" | "users" | "browse"
-                                     | "events" | "dashboard" | "logs"]
+                                     | "events" | "dashboard" | "logs" | "saves"]
                   | ["", "api", "v1", "server", "restart" | "shutdown"]
                   | ["", "api", "v1", "libraries", _]
                   | ["", "api", "v1", "convert", _]
@@ -1159,7 +1380,8 @@ fn known_path(parts: &[&str]) -> bool {
                   | ["", "api", "v1", "auth", "profiles" | "setup" | "login" | "me" | "logout" | "password"]
                   | ["", "api", "v1", "users", _]
                   | ["", "api", "v1", "discs", _]
-                  | ["", "api", "v1", "discs", _, "image.iso" | "convert" | "structure" | "meta" | "poster" | "watched" | "resume" | "playing"]
+                  | ["", "api", "v1", "discs", _, "image.iso" | "video.mpg" | "chapters.txt" | "menu.json" | "convert" | "structure" | "meta" | "names" | "poster" | "show-poster" | "logo" | "disc-art" | "watched" | "resume" | "playing" | "extras"]
+                  | ["", "api", "v1", "discs", _, "item" | "title" | "adv" | "extras", _]
                   | ["", "api", "v1", "art", _])
 }
 
@@ -1177,6 +1399,8 @@ pub fn kind_name(k: DiscKind) -> &'static str {
         DiscKind::DvdVideo => "dvd-video",
         DiscKind::DvdAudio => "dvd-audio",
         DiscKind::Bluray => "bluray",
+        DiscKind::VideoCd => "vcd",
+        DiscKind::HdDvd => "hddvd",
     }
 }
 
@@ -1248,13 +1472,13 @@ impl RangeSource for VSource {
 }
 
 #[cfg(unix)]
-fn read_exact_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
+pub(crate) fn read_exact_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
     f.read_exact_at(buf, off)
 }
 
 #[cfg(windows)]
-fn read_exact_at(f: &File, buf: &mut [u8], mut off: u64) -> io::Result<()> {
+pub(crate) fn read_exact_at(f: &File, buf: &mut [u8], mut off: u64) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
     let mut done = 0;
     while done < buf.len() {

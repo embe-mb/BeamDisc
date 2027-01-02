@@ -56,8 +56,17 @@ build libdvdnav /src/libsrc/libdvdnav -Denable_docs=false -Denable_examples=fals
 # libplacebo 7.387 (mpv 0.42 needs it; Ubuntu 24.04 has 6.338). OpenGL only:
 # BeamDisc draws video through libmpv's OpenGL render API.
 build libplacebo /src/libsrc/libplacebo -Dvulkan=disabled -Dopengl=enabled -Dd3d11=disabled   -Dshaderc=disabled -Dglslang=disabled -Dlcms=enabled -Ddemos=false -Dtests=false -Dbench=false -Dfuzz=false
+# edge264-mvc, linked into libmpv: 3D Blu-rays.
+stamp /src/libsrc/edge264-mvc
+if ! built edge264mvc; then
+  echo "=== edge264mvc"
+  rm -rf "$WORK/edge264mvc" && cp -r /src/libsrc/edge264-mvc "$WORK/edge264mvc"
+  GIT_DIR=/dev/null make -C "$WORK/edge264mvc" -j"$JOBS" OS=linux CC=gcc STATIC=yes BUILDTEST=no CFLAGS="-march=x86-64 -fPIC" \
+    VARIANTS=x86-64-v2,x86-64-v3 PREFIX="$PREFIX" install >"$WORK/edge264mvc.build.log" 2>&1 || { tail -30 "$WORK/edge264mvc.build.log"; exit 1; }
+  echo "$CHAIN" >"$WORK/edge264mvc/.done"
+fi
 build mpv /src/mpv-src -Dlibmpv=true -Dcplayer=false -Dtests=false \
-  -Ddvdnav=enabled -Dlibbluray=enabled -Ddvda=enabled -Dlibcurl=disabled \
+  -Ddvdnav=enabled -Dlibbluray=enabled -Dedge264mvc=enabled -Ddvda=enabled -Dlibcurl=disabled \
   -Dgl=enabled -Degl=enabled -Dx11=disabled -Dwayland=disabled -Dvaapi=auto \
   -Dlua=disabled -Djavascript=disabled -Dmanpage-build=disabled -Dhtml-build=disabled -Dpdf-build=disabled
 grep -E "^ *(dvdnav|libbluray|dvda|gl|egl|x11|wayland|vaapi|pipewire|pulse|alsa)\b" "$WORK/mpv/meson-logs/meson-log.txt" | head -20 || true
@@ -110,6 +119,8 @@ copy_deps() {
 }
 cp -L "$PREFIX/lib/libmpv.so.2" "$B/lib/libmpv.so.2"
 copy_deps "$B/lib/libmpv.so.2"
+# The script engine for HD DVD menus.
+gcc -std=gnu11 -O2 -D_GNU_SOURCE -DNDEBUG -w -shared -fPIC -fvisibility=hidden -I /src/libsrc/quickjs-0.19.0 -s -o "$B/lib/libbeamdisc_hdi.so" /client/native/hdi/engine.c -lm -lpthread
 cp -L "$PREFIX/lib/libSDL3.so.0" "$B/lib/libSDL3.so.0"
 copy_deps "$B/lib/libSDL3.so.0"
 for f in "$B"/lib/*.so*; do

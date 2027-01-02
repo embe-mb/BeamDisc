@@ -33,6 +33,17 @@ void main() {
     }
   });
 
+  test("a picture in the disc's folder comes before TMDB's, and after the user's choice", () {
+    BeamDiscApi(Uri.parse('http://s:18080/'), 'tok');
+    String shown(Map<String, dynamic> f) =>
+        ((posterImage(DiscMeta(f), size: 'w342')! as ResizeImage).imageProvider as NetworkImage).url;
+    const local = {'title': 'A', 'poster': '/x.jpg', 'local_cover': 'local-1.jpg'};
+    expect(shown(local), endsWith('/art/local-1.jpg'));
+    expect(shown({...local, 'cover': 'abc.png'}), endsWith('/art/abc.png'));
+    expect(const DiscMeta(local).toForm().keys, ['title', 'poster']);
+    expect([for (final p in Picture.values) p.localField], ['local_cover', 'local_show_poster', 'local_logo', 'local_disc_art']);
+  });
+
   test("the user's poster comes first, and isn't sent back with the details", () {
     BeamDiscApi(Uri.parse('http://s:18080/'), 'tok');
     const m = DiscMeta({'title': 'A', 'poster': '/x.jpg', 'cover': 'abc.png'});

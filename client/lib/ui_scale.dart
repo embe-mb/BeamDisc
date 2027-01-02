@@ -1,13 +1,14 @@
 /// Sizes the Desktop and TV interfaces to the display they're on.
 ///
-/// The layouts are drawn for a 1080-line screen at 100% system scaling.
-/// On a larger display (1440p, 4K at a low system scale) everything would
-/// come out small, so the whole interface is scaled up by the display's
-/// height over 1080. TV mode, made to fill the screen, also scales down on
-/// smaller displays; Desktop doesn't go below 100%. Mobile follows the
-/// phone's own scaling. Settings › Interface › Size can fix the size
-/// instead.
+/// TV mode is drawn for a 1080-line screen, and scaled by the display's
+/// height over that, up or down. Desktop is drawn for a 900-line one, so a
+/// full-screen window is well filled on any display, from 1080p to 4K. It
+/// doesn't go below 100%, and in a narrow window it's no larger than leaves
+/// the layouts their room. Mobile follows the phone's own scaling.
+/// Settings › Interface › Size can fix the size instead.
 library;
+
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 
@@ -23,13 +24,14 @@ class UiScale extends StatelessWidget {
   /// Settings › Interface › Size: 0 for automatic, else a percentage.
   static final size = ValueNotifier<int>(0);
 
-  /// The scale for [mode] on a display [screenHeight] logical pixels tall.
-  static double scaleFor(UiMode mode, double screenHeight, int sizePercent) {
+  /// The scale for [mode] on a display [screenHeight] logical pixels tall, in
+  /// a window [windowWidth] wide.
+  static double scaleFor(UiMode mode, double screenHeight, int sizePercent, {double windowWidth = double.infinity}) {
     if (mode == UiMode.mobile) return 1;
     if (sizePercent > 0) return sizePercent / 100;
     if (screenHeight <= 0) return 1;
-    final s = screenHeight / 1080;
-    return mode == UiMode.tv ? s.clamp(0.5, 3.0) : s.clamp(1.0, 3.0);
+    if (mode == UiMode.tv) return (screenHeight / 1080).clamp(0.5, 3.0);
+    return min(screenHeight / 900, windowWidth / 1240).clamp(1.0, 3.0);
   }
 
   /// The shorter side of the display the window is on, in logical pixels
@@ -51,7 +53,7 @@ class UiScale extends StatelessWidget {
         listenable: Listenable.merge([mode, size]),
         builder: (context, _) {
           final mq = MediaQuery.of(context);
-          final s = scaleFor(mode.value, _screenHeight(context), size.value);
+          final s = scaleFor(mode.value, _screenHeight(context), size.value, windowWidth: mq.size.width);
           if ((s - 1).abs() < 0.01) return child;
           final logical = mq.size / s;
           return MediaQuery(

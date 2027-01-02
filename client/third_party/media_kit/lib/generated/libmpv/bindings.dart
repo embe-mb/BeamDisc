@@ -1931,7 +1931,8 @@ final class mpv_byte_array extends ffi.Struct {
   external int size;
 }
 
-typedef size_t = ffi.Uint64;
+// (BeamDisc: as large as the device makes it, not always 64 bits.)
+typedef size_t = ffi.Size;
 
 abstract class mpv_event_id {
   /// Nothing happened. Happens on timeouts or sporadic wakeups.

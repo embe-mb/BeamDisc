@@ -28,6 +28,18 @@ double cadenceCost(double hz, double fps) {
   return 2 + 1000 / hz;
 }
 
+/// Whether frames that come [gap] microseconds apart (measured, so not
+/// exactly) already sit evenly on a [hz] screen: each for the same number of
+/// refreshes, or 3:2. At least two refreshes each: with fewer there is
+/// nothing to save.
+bool fitsScreen(double gap, double hz) {
+  if (gap <= 0 || hz <= 0) return false;
+  final seen = 1e6 / gap;
+  const film = [24000 / 1001, 25.0, 30000 / 1001];
+  final fps = film.reduce((a, b) => (b - seen).abs() < (a - seen).abs() ? b : a);
+  return (fps - seen).abs() / fps < 0.02 && hz / fps > 1.9 && cadenceCost(hz, fps) < 2;
+}
+
 /// The rate to switch to, or null to leave the screen as it is.
 int? pickRefresh({required double fps, required int current, required List<int> rates}) {
   if (fps <= 0 || current <= 0) return null;

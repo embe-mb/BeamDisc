@@ -2,6 +2,11 @@ import 'package:beamdisc/converted.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('only a server that says so converts HD DVDs', () {
+    expect(ConvertAbility.fromJson({'hd': true, 'rates': [4]}).hdDvd, isFalse);
+    expect(ConvertAbility.fromJson({'hd': true, 'hddvd': true, 'rates': [4]}).hdDvd, isTrue);
+  });
+
   const rates = [10, 8, 6, 4, 3, 2];
 
   test('offers what the connection can carry', () {

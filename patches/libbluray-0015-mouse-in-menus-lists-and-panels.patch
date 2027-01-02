@@ -1,0 +1,1379 @@
+From b1282c4888227c2237e5919db17983e073b3bb7f Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Fri, 1 Jan 2027 02:57:58 -0600
+Subject: [PATCH] Mouse in menus: rows, columns, lists that slide, panels that 
+ open
+
+The search for the button under the mouse now works while the picture is
+held, takes back an arrow that opened something else, follows a list that
+slides under its highlight, and tells the highlight from other parts that
+are drawn again with it. In other menus, invisible helper buttons and pieces
+of the background don't take the mouse.
+---
+ .../bdj/java/java/awt/BDMenuPointer.java      | 993 +++++++++++++++++-
+ .../bdj/java/java/awt/BDRootWindow.java       |  21 +
+ src/libbluray/decoders/graphics_controller.c  |  51 +
+ 3 files changed, 1029 insertions(+), 36 deletions(-)
+
+diff --git a/src/libbluray/bdj/java/java/awt/BDMenuPointer.java b/src/libbluray/bdj/java/java/awt/BDMenuPointer.java
+index 966dd03..fb0d8cd 100644
+--- a/src/libbluray/bdj/java/java/awt/BDMenuPointer.java
++++ b/src/libbluray/bdj/java/java/awt/BDMenuPointer.java
+@@ -31,15 +31,22 @@ import org.videolan.Logger;
+  *
+  * BD-J menus draw themselves and only listen to keys, so nothing says where
+  * their buttons are. But an arrow key shows it: what changes on the screen is
+- * the highlight, leaving one button and arriving at another. This presses the
++ * the highlight, leaving one button and arriving at another. Other things can
++ * change with it (a panel for each button), but the highlight is what can be
++ * found again, the same, further along the arrow. This presses the
+  * arrows until the highlight is under the mouse, remembering every button and
+- * which key led where, and presses Enter only when it got there.
++ * which key led where, and presses Enter only when it got there. The viewer
++ * doesn't see the search: the screen is held until it's over.
+  */
+ class BDMenuPointer implements Runnable {
+ 
+     private static final int CELL = 8;          /* the screen is compared in squares of this many pixels */
+     private static final int GAP = 3;           /* squares between parts of the same highlight */
+-    private static final int MAX_STEPS = 14;    /* arrows for one place */
++    private static final int MAX_STEPS = 60;    /* arrows for one place */
++    private static final int BUDGET = 5000;     /* ms for one place */
++    private static final int TALL = 160;        /* pixels; a highlight is rarely higher */
++    private static final int LINES = 72;        /* pixels between the lines of a frame */
++    private static final int BELOW = 40;        /* a highlight is rather under its word than over it */
+     private static final int REST = 70;         /* ms the mouse stays before the highlight follows */
+ 
+     private static final int UP = 0, DOWN = 1, LEFT = 2, RIGHT = 3;
+@@ -50,6 +57,24 @@ class BDMenuPointer implements Runnable {
+ 
+     private static class Button {
+         Rectangle at;
++        /* whether that is only the highlight, or may be more */
++        boolean sure = true, fresh = true;
++        /* arrows that led elsewhere, also once that was forgotten */
++        boolean[] leads = new boolean[4];
++
++        /* Now it's known where in a changed box it is. */
++        void is(Rectangle r) {
++            at = r;
++            sure = true;
++            for (int k = 0; k < 4; k++)
++                if (to[k] == this)
++                    to[k] = null;
++        }
++
++        /* arrows that take away what the mouse is on, for this search */
++        boolean[] no = new boolean[4];
++        /* arrows that turned a page or moved a list: the last to try */
++        boolean[] turns = new boolean[4];
+         /* where each arrow leads: null not known, itself nowhere */
+         final Button[] to = new Button[4];
+     }
+@@ -92,7 +117,12 @@ class BDMenuPointer implements Runnable {
+     private final List buttons = new ArrayList();   /* of Button */
+     private final List nothing = new ArrayList();   /* of Point: no button could be reached there */
+     private Button current = null;
++    private Button home = null;         /* the highlight the viewer sees while the screen is held */
++    private long held = 0;              /* since when it is held, 0 if not */
++    private boolean leaves = false;     /* arrows can lead off this page: don't try them all */
+     private int[] before = null;
++    private int[] beforePixels = null;
++    private boolean wheel = false;      /* the last arrow moved the list, not the highlight */
+     private int columns;
+ 
+     /** The mouse is at a place. Whether a button is known to be there. */
+@@ -104,7 +134,7 @@ class BDMenuPointer implements Runnable {
+             moved = true;
+             notifyAll();
+         }
+-        return find(x, y) != null;
++        return find(x, y) != null || guess(x, y) != null;
+     }
+ 
+     synchronized void click() {
+@@ -131,8 +161,9 @@ class BDMenuPointer implements Runnable {
+         long least = Long.MAX_VALUE;
+         for (int i = 0; i < buttons.size(); i++) {
+             Button b = (Button)buttons.get(i);
+-            if (zone(b.at).contains(x, y)) {
+-                long dx = x - (b.at.x + b.at.width / 2), dy = y - (b.at.y + b.at.height / 2);
++            if (b.sure && zone(b.at).contains(x, y)) {
++                /* rows aren't all as long: sideways only counts outside it */
++                long dx = Math.max(0, Math.max(b.at.x - x, x - b.at.x - b.at.width)), dy = y - (b.at.y + b.at.height / 2);
+                 long d = dx * dx + dy * dy;
+                 if (d < least) {
+                     least = d;
+@@ -143,6 +174,87 @@ class BDMenuPointer implements Runnable {
+         return best;
+     }
+ 
++    /* The button whose highlight is over or under the word there. It may be
++     * another's word, as long as not every arrow was tried. */
++    private synchronized Button guess(int x, int y) {
++        if (buttons.isEmpty())
++            return null;
++        Button best = null;
++        long least = Long.MAX_VALUE;
++        Rectangle word = word(x, y);
++        for (int i = 0; word != null && i < buttons.size(); i++) {
++            Button b = (Button)buttons.get(i);
++            /* words side by side can touch */
++            if (!b.sure || !near(word, b.at) || x < b.at.x - 24 || x >= b.at.x + b.at.width + 24)
++                continue;
++            long d = far(b.at, x, y);
++            if (b.at.y + b.at.height / 2 < y)
++                d += BELOW * BELOW;
++            if (d < least) {
++                least = d;
++                best = b;
++            }
++        }
++        return best;
++    }
++
++    /* Side by side doesn't count, over each other does. */
++    private static boolean near(Rectangle word, Rectangle r) {
++        return r.x < word.x + word.width && word.x < r.x + r.width
++            && r.y < word.y + word.height + 32 && word.y - 32 < r.y + r.height;
++    }
++
++    /* What the menu has drawn around a place, without the highlight: a word or
++     * a few lines of it. Null for nothing, or for something as big as a panel. */
++    private Rectangle word(int tx, int ty) {
++        BDRootWindow w = BDRootWindow.getCurrent();
++        if (w == null || !w.isVisible())
++            return null;
++        int[] pixels = w.getBdBackBuffer();
++        int width = w.getWidth(), height = w.getHeight();
++        if (pixels == null || pixels.length < width * height)
++            return null;
++        Button cur = current;
++        Rectangle skip = cur == null || cur.at.contains(tx, ty) ? null : cur.at;
++        int cols = width / CELL, rows = height / CELL;
++        byte[] seen = new byte[cols * rows];
++        int[] stack = new int[cols * rows];
++        int n = 0, x0 = cols, y0 = rows, x1 = -1, y1 = -1;
++        int cx = tx / CELL, cy = ty / CELL, reach = 2;
++        while (true) {
++            for (int r = Math.max(0, cy - reach); r <= Math.min(rows - 1, cy + reach); r++)
++                for (int c = Math.max(0, cx - reach); c <= Math.min(cols - 1, cx + reach); c++) {
++                    int i = r * cols + c;
++                    if (seen[i] != 0)
++                        continue;
++                    seen[i] = 1;
++                    if (skip != null && skip.contains(c * CELL + CELL / 2, r * CELL + CELL / 2))
++                        continue;
++                    if (!drawn(pixels, width, c, r))
++                        continue;
++                    stack[n++] = i;
++                    x0 = Math.min(x0, c); x1 = Math.max(x1, c);
++                    y0 = Math.min(y0, r); y1 = Math.max(y1, r);
++                }
++            if ((x1 - x0) * CELL > width / 2 || (y1 - y0) * CELL > height / 3)
++                return null;
++            if (n == 0)
++                break;
++            int i = stack[--n];
++            cx = i % cols;
++            cy = i / cols;
++        }
++        return x1 < 0 ? null : new Rectangle(x0 * CELL, y0 * CELL, (x1 - x0 + 1) * CELL, (y1 - y0 + 1) * CELL);
++    }
++
++    private static boolean drawn(int[] pixels, int width, int c, int r) {
++        for (int py = r * CELL; py < (r + 1) * CELL; py += 2)
++            for (int i = py * width + c * CELL, e = i + CELL; i < e; i += 2)
++                if ((pixels[i] >>> 24) > 64)
++                    return true;
++        return false;
++    }
++
+     /* A highlight can be a line under a word: the word counts too. */
+     private static Rectangle zone(Rectangle r) {
+         int above = r.height < 48 ? 56 : 12;
+@@ -158,6 +270,8 @@ class BDMenuPointer implements Runnable {
+                         wait();
+                     if (stopped)
+                         return;
++                    if (held > 0 && System.currentTimeMillis() - held > BUDGET)
++                        show();
+                     if (userKey < 0 && !click) {
+                         long left = when + REST - System.currentTimeMillis();
+                         if (left > 0) {
+@@ -169,6 +283,7 @@ class BDMenuPointer implements Runnable {
+                     userKey = -1;
+                 }
+                 if (key >= 0) {
++                    show();
+                     follow(key);
+                     continue;
+                 }
+@@ -180,7 +295,17 @@ class BDMenuPointer implements Runnable {
+                     press = click;
+                     moved = click = false;
+                 }
+-                if (steer(tx, ty, press) && press) {
++                boolean there;
++                try {
++                    there = steer(tx, ty, press);
++                } finally {
++                    /* on to another place: that search goes on from here */
++                    synchronized (this) {
++                        if (!moved || stopped || userKey >= 0)
++                            show();
++                    }
++                }
++                if (there && press) {
+                     Libbluray.pressKey(KeyEvent.VK_ENTER);
+                     follow(ENTER);
+                 }
+@@ -191,6 +316,23 @@ class BDMenuPointer implements Runnable {
+         }
+     }
+ 
++    private void hide() {
++        BDRootWindow w = BDRootWindow.getCurrent();
++        if (held == 0) {
++            held = System.currentTimeMillis();
++            home = current;
++        }
++        if (w != null)
++            w.hold(BUDGET);
++    }
++
++    private void show() {
++        BDRootWindow w = BDRootWindow.getCurrent();
++        held = 0;
++        if (w != null)
++            w.release();
++    }
++
+     /* The user pressed a key. The screen before it isn't known if it wasn't
+      * looked at in time, so only remember what is certain. */
+     private void follow(int key) throws InterruptedException {
+@@ -204,9 +346,12 @@ class BDMenuPointer implements Runnable {
+         if (now == null || was == null || key > 3 || more) {
+             current = null;
+             tried = 0;
++            if (key > 3)
++                leaves = false;
+             if (was == null || now == null || key > 3 || changedShare(was, now) > 0.3)
+                 forget();
+             before = now;
++            beforePixels = pixels();
+             return;
+         }
+         arrived(from, key, was, now);
+@@ -215,48 +360,379 @@ class BDMenuPointer implements Runnable {
+ 
+     private boolean steer(int tx, int ty, boolean press) throws InterruptedException {
+         if (!press && (isNothing(tx, ty) || !isDrawn(tx, ty)))
+-            return false;
++            return goHome();
+         int[] now = look();
+         if (now == null)
+             return false;
+         if (before != null && changedShare(before, now) > 0.3)
+             forget();       /* another page */
+         before = now;
++        beforePixels = pixels();
+ 
+-        Button start = current;
++        synchronized (this) {
++            for (int i = 0; i < buttons.size(); i++)
++                ((Button)buttons.get(i)).no = new boolean[4];
++        }
++        boolean[] under = shape(tx, ty);
++        int back = ground;
++        int turns = 0;
+         List been = new ArrayList();
+-        for (int step = 0; step < MAX_STEPS; step++) {
++        /* arrows that led astray: a button may be forgotten and found again */
++        List astray = new ArrayList();
++        long began = System.currentTimeMillis();
++        int steps = 0;
++        for (int step = 0; step < MAX_STEPS && System.currentTimeMillis() - began < BUDGET; step++) {
+             synchronized (this) {
+                 /* somewhere else by now, or the user took over */
+                 if (stopped || userKey >= 0 || (!press && moved && Math.abs(x - tx) + Math.abs(y - ty) > 24))
+                     return false;
++                /* clicked meanwhile: look for it as a click */
++                if (!press && click)
++                    return false;
+             }
+-            if (current != null && (find(tx, ty) == current || zone(current.at).contains(tx, ty)))
+-                return true;
+-            int k = choose(tx, ty, been);
++            for (int i = 0; i < astray.size() && current != null; i++) {
++                int[] a = (int[])astray.get(i);
++                if (Math.abs(current.at.x - a[0]) + Math.abs(current.at.y - a[1]) < 24
++                    && Math.abs(current.at.width - a[2]) + Math.abs(current.at.height - a[3]) < 48)
++                    current.no[a[4]] = true;
++            }
++            int k = -1;
++            if (current != null && !current.sure && settle() < 0)
++                current.sure = true;
++            if (current != null && current.sure) {
++                Button b = find(tx, ty);
++                if (b == null)
++                    b = guess(tx, ty);
++                if (b == current) {
++                    /* unless there is one that's nearer still */
++                    k = untried(tx, ty);
++                    if (k < 0)
++                        return true;
++                }
++            }
++            if (k < 0)
++                k = choose(tx, ty, been);
++            if (k < 0)
++                k = unknown();
+             if (k < 0)
+                 break;
++            hide();
++            steps++;
+             if (current != null)
+                 been.add(current);
+             Button from = current;
+             int[] was = before;
++            last = k;
++            int[] pixelsWas = beforePixels;
++            boolean lost = current == null;
++            int asked = tried;
+             Libbluray.pressKey(KEYS[k]);
+             now = settle(was);
+             if (now == null)
+                 return false;
+             if (!arrived(from, k, was, now)) {
+                 before = now;
++                leaves = true;
+                 return false;
+             }
+             before = now;
++            boolean turned = turned(from, was, now);
++            if (turned && !wheel && from != null && current != null && current != from) {
++                /* more of the same that way, perhaps */
++                from.turns[k] = true;
++                if (current.fresh || current.to[k] == null)
++                    current.turns[k] = true;
++            }
++            if (wheel) {
++                /* turn it back */
++                k ^= 1;
++                Libbluray.pressKey(KEYS[k]);
++                now = settle(before);
++                if (now == null)
++                    return false;
++                before = now;
++                beforePixels = pixels();
++                if (current != null)
++                    current.to[k] = current;
++                wheel = false;
++            } else if (gone(under, tx, ty) || (turned && !nearer(from, k, tx, ty))) {
++                Rectangle still = press && (from == null || !from.sure || !level(from.at, ty)) ? frame(pixelsWas, beforePixels) : null;
++                if (still != null && DX[k] != 0 && level(still, ty) && !within(still, tx)) {
++                    /* a strip of pictures going by behind a frame: as many
++                     * steps as there are pictures in between */
++                    int away = Math.abs(tx - still.x - still.width / 2);
++                    int more = (int)Math.round(away / (still.width * 1.2)) - 1;
++                    for (int i = 0; i < more && i < 6; i++) {
++                        Libbluray.pressKey(KEYS[k]);
++                        now = settle(before);
++                        if (now == null)
++                            return false;
++                        before = now;
++                    }
++                    beforePixels = pixels();
++                    forget();
++                    current = button(still);
++                    return true;
++                }
++                if (still != null)
++                    from = button(still);
++                Point went = press && from != null && from.sure ? follow(under, back, tx, ty, k) : null;
++                if (went != null && far(from.at, went.x, went.y) < far(from.at, tx, ty)) {
++                    /* a list that moves under its highlight: go on with
++                     * where the clicked word is now */
++                    tx = went.x;
++                    ty = went.y;
++                    under = shape(tx, ty);
++                    back = ground;
++                    forget();
++                    current = button(from.at);
++                    continue;
++                }
++                /* a menu beside it was opened in its place, or a page turned: back */
++                if (from != null && !gone(under, tx, ty))
++                    from.turns[k] = true;
++                Button other = current;
++                if (from != null) {
++                    from.no[k] = true;
++                    astray.add(new int[] { from.at.x, from.at.y, from.at.width, from.at.height, k });
++                }
++                was = before;
++                Libbluray.pressKey(KEYS[k ^ 1]);
++                now = settle(was);
++                if (now == null)
++                    return false;
++                /* it may be drawn in steps */
++                for (int i = 0; i < 14 && gone(under, tx, ty); i++) {
++                    Thread.sleep(60);
++                    now = look();
++                    if (now == null)
++                        return false;
++                }
++                boolean same = arrived(other, k ^ 1, was, now);
++                before = now;
++                if (!same || gone(under, tx, ty))
++                    return false;
++                if (lost && current == null)
++                    tried = asked;      /* not the same arrow again */
++                if (current != null)
++                    current.no[k] = true;
++                if (++turns > 2 && find(tx, ty) == null)
++                    break;
++            }
+         }
+         synchronized (this) {
+             if (nothing.size() > 200)
+                 nothing.clear();
+-            nothing.add(new Point(tx, ty));
++            /* out of time after a few slow steps isn't the same as nothing there */
++            if (steps >= 12 || System.currentTimeMillis() - began < BUDGET)
++                nothing.add(new Point(tx, ty));
++        }
++        return goHome();
++    }
++
++    /* Whether much more was redrawn than the highlight. */
++    private boolean turned(Button from, int[] was, int[] now) {
++        List parts = changes(was, now);
++        long other = 0;
++        for (int i = 0; i < parts.size(); i++) {
++            Rectangle p = (Rectangle)parts.get(i);
++            long own = from == null ? 0 : size(p.intersection(from.at).isEmpty() ? new Rectangle() : p.intersection(from.at));
++            if (current != null && p.intersects(current.at))
++                own += size(p.intersection(current.at));
++            other += Math.max(0, size(p) - own * 2);
+         }
+-        /* nothing there: leave the highlight as it was */
+-        for (int step = 0; start != null && current != null && current != start && step < MAX_STEPS; step++) {
++        return other > (long)now.length * CELL * CELL / 50;
++    }
++
++    private static boolean within(Rectangle r, int tx) {
++        return tx >= r.x && tx < r.x + r.width;
++    }
++
++    /* a thin line is under its word */
++    private static boolean level(Rectangle r, int ty) {
++        return ty >= r.y - Math.max(0, 48 - r.height) && ty < r.y + r.height;
++    }
++
++    private boolean nearer(Button from, int k, int tx, int ty) {
++        if (from == null || current == null)
++            return true;
++        /* into the column or the row the mouse is in, wherever in it */
++        if (DX[k] != 0 && within(current.at, tx) && !within(from.at, tx))
++            return true;
++        if (DY[k] != 0 && level(current.at, ty) && !level(from.at, ty))
++            return true;
++        /* two that overlap where the mouse is: the one it's more in the middle of */
++        if (current.at.contains(tx, ty) && from.at.contains(tx, ty) && along(current.at, k) > along(from.at, k)) {
++            int mouse = DX[k] * tx + DY[k] * ty;
++            return Math.abs(along(current.at, k) - mouse) < Math.abs(along(from.at, k) - mouse);
++        }
++        return (along(current.at, k) > along(from.at, k)
++                && (DX[k] == 0 || Math.abs(2 * (current.at.y - from.at.y) + current.at.height - from.at.height) < from.at.height)
++                && far(current.at, tx, ty) < far(from.at, tx, ty));
++    }
++
++    /* What is drawn around a place, whatever its colour: what isn't the
++     * commonest one there, a box behind it say. */
++    private boolean[] shape(int tx, int ty) {
++        BDRootWindow w = BDRootWindow.getCurrent();
++        int[] pixels = w == null ? null : w.getBdBackBuffer();
++        if (pixels == null || pixels.length < w.getWidth() * w.getHeight())
++            return null;
++        int width = w.getWidth(), height = w.getHeight();
++        int[] in = new int[160 * 48], sorted = new int[in.length];
++        for (int i = 0; i < in.length; i++) {
++            int px = tx - 80 + i % 160, py = ty - 24 + i / 160;
++            in[i] = px >= 0 && py >= 0 && px < width && py < height ? pixels[py * width + px] : 0;
++            sorted[i] = (in[i] >>> 24) > 64 ? in[i] & 0xf0f0f0 : -1;
++        }
++        java.util.Arrays.sort(sorted);
++        ground = -1;
++        for (int i = 0, from = 0, most = 0; i < sorted.length; i++) {
++            if (sorted[i] != sorted[from])
++                from = i;
++            if (i - from + 1 > most) {
++                most = i - from + 1;
++                ground = sorted[i];
++            }
++        }
++        boolean[] out = new boolean[in.length];
++        for (int i = 0; i < in.length; i++)
++            out[i] = stands(in[i], ground);
++        return out;
++    }
++    private int ground;
++
++    private static boolean stands(int pixel, int ground) {
++        if ((pixel >>> 24) <= 64)
++            return ground != -1;
++        return ground == -1 || Math.abs((pixel >> 16 & 255) - (ground >> 16 & 255)) > 24
++            || Math.abs((pixel >> 8 & 255) - (ground >> 8 & 255)) > 24 || Math.abs((pixel & 255) - (ground & 255)) > 24;
++    }
++
++    /* What stood still, in an outline, while a list went by behind it. */
++    private Rectangle frame(int[] a, int[] b) {
++        BDRootWindow w = BDRootWindow.getCurrent();
++        if (w == null || a == null || b == null || a.length != b.length)
++            return null;
++        int width = w.getWidth(), cols = width / CELL, rows = w.getHeight() / CELL;
++        int[] colour = new int[cols * rows];
++        byte[] kind = new byte[cols * rows];    /* 1: stood still, 2: changed */
++        for (int i = 0; i < kind.length; i++) {
++            int same = 0, other = 0, at = i / cols * CELL * width + i % cols * CELL;
++            for (int y = 0; y < CELL; y++) {
++                for (int px = 0; px < CELL; px++) {
++                    int n = at + y * width + px;
++                    if (a[n] != b[n])
++                        other++;
++                    else if ((b[n] >>> 24) > 64 && bright(b[n])) {
++                        same++;
++                        colour[i] = b[n];
++                    }
++                }
++            }
++            kind[i] = (byte)(same >= 2 * CELL ? 1 : other > 0 ? 2 : 0);
++        }
++        Rectangle best = null;
++        for (int i = 0; i < kind.length; i++) {
++            if (kind[i] != 1)
++                continue;
++            int x0 = cols, x1 = 0, y0 = rows, y1 = 0;
++            List todo = new ArrayList();
++            todo.add(new Integer(i));
++            kind[i] = 3;
++            while (!todo.isEmpty()) {
++                int c = ((Integer)todo.remove(todo.size() - 1)).intValue(), cx = c % cols, cy = c / cols;
++                x0 = Math.min(x0, cx);
++                x1 = Math.max(x1, cx);
++                y0 = Math.min(y0, cy);
++                y1 = Math.max(y1, cy);
++                for (int n = 0; n < 9; n++) {
++                    int nx = cx + n % 3 - 1, ny = cy + n / 3 - 1;
++                    if (nx >= 0 && ny >= 0 && nx < cols && ny < rows && kind[ny * cols + nx] == 1
++                        && !stands(colour[ny * cols + nx], colour[i])) {
++                        kind[ny * cols + nx] = 3;
++                        todo.add(new Integer(ny * cols + nx));
++                    }
++                }
++            }
++            int inside = 0;
++            for (int y = y0 + 1; y < y1; y++)
++                for (int x = x0 + 1; x < x1; x++)
++                    if (kind[y * cols + x] == 2)
++                        inside++;
++            if (x1 - x0 > 5 && y1 - y0 > 5 && inside * 2 > (x1 - x0 - 1) * (y1 - y0 - 1)) {
++                Rectangle r = new Rectangle(x0 * CELL, y0 * CELL, (x1 - x0 + 1) * CELL, (y1 - y0 + 1) * CELL);
++                if (!big(r) && (best == null || size(r) > size(best)))
++                    best = r;
++            }
++        }
++        return best;
++    }
++
++    private static boolean bright(int p) {
++        return Math.max(p >> 16 & 255, Math.max(p >> 8 & 255, p & 255)) > 120;
++    }
++
++    /* Where that went along the arrow's line, or null. */
++    private static Point follow(boolean[] under, int ground, int tx, int ty, int k) {
++        BDRootWindow w = BDRootWindow.getCurrent();
++        int[] pixels = w == null ? null : w.getBdBackBuffer();
++        if (under == null || pixels == null || pixels.length < w.getWidth() * w.getHeight())
++            return null;
++        int width = w.getWidth(), height = w.getHeight(), drawn = 0, best = 0;
++        for (int i = 0; i < under.length; i++)
++            if (under[i])
++                drawn++;
++        int least = drawn / 4;
++        int far = DX[k] != 0 ? width : height;
++        for (int d = -far; d <= far && drawn > 40; d++) {
++            int cx = tx - DX[k] * d, cy = ty - DY[k] * d, off = 0;
++            if (Math.abs(d) < 16 || cx < 0 || cy < 0 || cx >= width || cy >= height)
++                continue;
++            for (int y = 0; y < 48 && off < least; y++) {
++                int wrong = 0, on = 0;
++                for (int x = 0; x < 160; x++) {
++                    int px = cx - 80 + x, py = cy - 24 + y;
++                    boolean is = stands(px >= 0 && py >= 0 && px < width && py < height ? pixels[py * width + px] : 0, ground);
++                    if (is)
++                        on++;
++                    if (is != under[y * 160 + x])
++                        wrong++;
++                }
++                /* a line right across is the highlight under it */
++                if (on < 150)
++                    off += wrong;
++            }
++            if (off < least) {
++                least = off;
++                best = d;
++            }
++        }
++        return best == 0 ? null : new Point(tx - DX[k] * best, ty - DY[k] * best);
++    }
++
++    /* Whether something else is there now, and not because the highlight is. */
++    private boolean gone(boolean[] under, int tx, int ty) {
++        boolean[] now = under == null ? null : shape(tx, ty);
++        if (now == null || (current != null && current.sure && zone(current.at).contains(tx, ty)))
++            return false;
++        int drawn = 0, lost = 0, other = 0;
++        for (int i = 0; i < now.length; i++) {
++            if (under[i]) {
++                drawn++;
++                if (!now[i])
++                    lost++;
++            } else if (now[i]) {
++                other++;
++            }
++        }
++        return drawn > 40 && (lost * 4 > drawn || other > drawn * 2);
++    }
++
++    /* Nothing there: leave the highlight as the viewer sees it. */
++    private boolean goHome() throws InterruptedException {
++        Button start = held > 0 ? home : null;
++        for (int step = 0; start != null && current != null && current != start && step < 14; step++) {
+             synchronized (this) {
+                 if (stopped || userKey >= 0)
+                     return false;
+@@ -264,10 +740,11 @@ class BDMenuPointer implements Runnable {
+             int k = way(current, start);
+             if (k < 0)
+                 break;
++            hide();
+             Button from = current;
+             int[] was = before;
+             Libbluray.pressKey(KEYS[k]);
+-            now = settle(was);
++            int[] now = settle(was);
+             before = now;
+             if (now == null || !arrived(from, k, was, now))
+                 break;
+@@ -275,6 +752,26 @@ class BDMenuPointer implements Runnable {
+         return false;
+     }
+ 
++    /* The way to the nearest arrow that wasn't tried yet, or -1. */
++    private int unknown() {
++        if (current == null || leaves)
++            return -1;
++        List seen = new ArrayList();
++        seen.add(current);
++        for (int i = 0; i < seen.size(); i++) {
++            Button b = (Button)seen.get(i);
++            for (int k = 0; k < 4; k++) {
++                if (b.no[k])
++                    continue;
++                if (b.to[k] == null)
++                    return b == current ? k : way(current, b);
++                if (!seen.contains(b.to[k]))
++                    seen.add(b.to[k]);
++            }
++        }
++        return -1;
++    }
++
+     /* Whether the menu has drawn anything near a place. */
+     private static boolean isDrawn(int tx, int ty) {
+         BDRootWindow w = BDRootWindow.getCurrent();
+@@ -305,20 +802,29 @@ class BDMenuPointer implements Runnable {
+             return -1;
+         }
+         tried = 0;
++        if (!current.sure)
++            return settle();
+         Button goal = find(tx, ty);
+-        if (goal != null) {
++        if (goal == null)
++            goal = guess(tx, ty);
++        if (goal != null && goal != current) {
+             int k = way(current, goal);
+             if (k >= 0)
+                 return k;
++        } else if (goal == null && unknown() < 0 && !leaves) {
++            return -1;      /* every button is known, and none is there */
+         }
+         Rectangle r = zone(current.at);
+         int dx = tx < r.x ? tx - r.x : tx > r.x + r.width ? tx - r.x - r.width : 0;
+         int dy = ty < r.y ? ty - r.y : ty > r.y + r.height ? ty - r.y - r.height : 0;
+         int best = -1, most = 0;
+-        for (int k = 0; k < 4; k++) {
++        for (int i = 0; i < 8; i++) {
++            int k = i & 3;
++            if (current.turns[k] != i > 3 || (i > 3 && best >= 0 && !current.turns[best]))
++                continue;
+             int d = DX[k] * dx + DY[k] * dy;
+             Button to = current.to[k];
+-            if (d <= most || to == current || (to != null && (been.contains(to) || far(to.at, tx, ty) >= far(current.at, tx, ty))))
++            if (d <= most || current.no[k] || to == current || (to != null && (been.contains(to) || far(to.at, tx, ty) >= far(current.at, tx, ty))))
+                 continue;
+             most = d;
+             best = k;
+@@ -327,6 +833,34 @@ class BDMenuPointer implements Runnable {
+     }
+     private int tried = 0;
+ 
++    /* The next arrow to show what of the current button is the highlight. */
++    private int last = -1;
++    private int settle() {
++        /* not first back the way it came, which may be into another box */
++        int[] order = last == DOWN ? new int[] { DOWN, RIGHT, LEFT, UP }
++            : last == UP ? new int[] { UP, RIGHT, LEFT, DOWN } : new int[] { DOWN, UP, RIGHT, LEFT };
++        for (int i = 0; i < 4; i++) {
++            int k = order[i];
++            if (current.to[k] == null && !current.no[k])
++                return k;
++        }
++        return -1;
++    }
++
++    /* An arrow towards the place that wasn't tried from here yet, or -1. */
++    private int untried(int tx, int ty) {
++        Rectangle r = current.at, z = r.height < 48 ? zone(r) : r;
++        if (tx < r.x && current.to[LEFT] == null && !current.no[LEFT])
++            return LEFT;
++        if (tx > r.x + r.width && current.to[RIGHT] == null && !current.no[RIGHT])
++            return RIGHT;
++        if (ty < z.y + z.height / 4 && current.to[UP] == null && !current.no[UP])
++            return UP;
++        if (ty > z.y + z.height * 3 / 4 && current.to[DOWN] == null && !current.no[DOWN])
++            return DOWN;
++        return -1;
++    }
++
+     private static long far(Rectangle r, int x, int y) {
+         long dx = Math.max(0, Math.max(r.x - x, x - r.x - r.width)), dy = Math.max(0, Math.max(r.y - y, y - r.y - r.height));
+         return dx * dx + dy * dy;
+@@ -341,7 +875,7 @@ class BDMenuPointer implements Runnable {
+             Button b = (Button)seen.get(i);
+             for (int k = 0; k < 4; k++) {
+                 Button to = b.to[k];
+-                if (to == null || seen.contains(to))
++                if (to == null || b.no[k] || seen.contains(to))
+                     continue;
+                 int f = i == 0 ? k : ((Integer)first.get(i)).intValue();
+                 if (to == goal)
+@@ -360,11 +894,59 @@ class BDMenuPointer implements Runnable {
+             return false;
+         }
+         List parts = changes(was, now);
++        int[] a = beforePixels, b = beforePixels = pixels();
++        wheel = false;
+         if (parts.isEmpty()) {
+             if (from != null)
+                 from.to[k] = from;
+             return true;
+         }
++        Rectangle beside = beside(parts, from, k);
++        Rectangle moved = beside != null || plain(parts, from) ? null : moved(a, b, k, from == null ? null : from.at);
++        if (moved != null) {
++            if (from != null && from.sure && !mostly) {
++                /* too little to go by: it moved that far from where it was */
++                int off = DX[k] != 0 ? Math.abs(2 * (moved.x - DX[k] * shift - from.at.x) + moved.width - from.at.width)
++                    : Math.abs(2 * (moved.y - DY[k] * shift - from.at.y) + moved.height - from.at.height);
++                if (off * 5 > 4 * (DX[k] != 0 ? from.at.width : from.at.height)) {
++                    moved = new Rectangle(from.at);
++                    moved.translate(DX[k] * shift, DY[k] * shift);
++                }
++            }
++            Rectangle left = new Rectangle(moved);
++            left.translate(-DX[k] * shift, -DY[k] * shift);
++            if (shift < 0 && mostly && (DY[k] != 0 ? moved.height > TALL : moved.width > columns * CELL / 2)) {
++                /* the list came the other way: the highlight stays */
++                wheel = true;
++                stale(parts, from == null ? null : from.at, null);
++                if (from != null)
++                    from.to[k] = from;
++                return true;
++            }
++            if (from == null || !from.sure || !from.at.intersects(left)) {
++                if (from != null && !from.sure) {
++                    from.is(left);
++                } else {
++                    from = button(left);
++                }
++            }
++            stale(parts, left, moved);
++            if (held > 0 && home == null)
++                home = from;
++            current = button(moved);
++            current.sure = true;
++            current.fresh = false;
++            from.to[k] = current;
++            from.leads[k] = current != from;
++            return true;
++        }
++        Button back = wayBack(from, parts, k);
++        /* the next word in the row is more certain than where it once went */
++        if (back != null && (beside == null || mostly(back.at, beside))) {
++            stale(parts, from.at, back.at);
++            from.to[k] = current = back;
++            return true;
++        }
+         Rectangle to = null, old = null;
+         if (from != null) {
+             /* what isn't where it was */
+@@ -372,13 +954,26 @@ class BDMenuPointer implements Runnable {
+                 Rectangle p = (Rectangle)parts.get(i);
+                 if (p.intersects(from.at))
+                     old = p;
+-                else if (to == null || size(p) > size(to))
++                else if (to == null || ahead(from.at, p, k) < ahead(from.at, to, k))
+                     to = p;
+             }
+             if (to == null && parts.size() == 1)
+-                to = beyond((Rectangle)parts.get(0), from.at, k);
++                to = tight(a, b, beyond((Rectangle)parts.get(0), from.at, k), from.at);
++        }
++        boolean known = from != null && from.sure;
++        if (from != null && !from.sure && old != null && to != null && plain(parts, null)) {
++            if (gained(a, b, to) < 0 && gained(a, b, old) > 0)
++                from = null;    /* the other way round, see below */
++            else
++                from.is(old);
+         }
+-        if (to == null || (from != null && old == null)) {
++        if (beside != null) {
++            to = beside;
++            if (old == null)
++                old = from.at;
++        }
++        boolean inside = beside == null && from != null && !from.sure && parts.size() == 1;
++        if (to == null || (from != null && old == null) || (from == null && old != null)) {
+             /* the one furthest along the arrow; the other end is where it came from */
+             to = old = null;
+             for (int i = 0; i < parts.size(); i++) {
+@@ -390,14 +985,315 @@ class BDMenuPointer implements Runnable {
+             }
+             if (parts.size() == 1)
+                 old = null;
++            if (!known && old != null && parts.size() == 2 && gained(a, b, to) < 0 && gained(a, b, old) > 0) {
++                /* round from one end of a row to the other, or into a panel */
++                Rectangle other = to;
++                to = old;
++                old = other;
++            }
+             from = old == null ? null : button(old);
++            if (from != null && from.fresh && big(old))
++                from.sure = false;      /* a whole box that closed */
++        }
++        if (held > 0 && home == null)
++            home = from;
++        if (from != null && parts.size() == 1 && big((Rectangle)parts.get(0)) && ((Rectangle)parts.get(0)).contains(from.at)) {
++            /* the box it was in closed: another arrow shows where it is now */
++            stale(parts, null, null);
++            from.leads[k] = true;
++            current = null;
++            tried = 0;
++            return true;
+         }
++        /* if it may be a whole panel, nothing in it is as it was */
++        boolean panel = beside == null && parts.size() > 2 || inside || big(to);
++        stale(parts, old, panel ? null : to);
+         current = button(to);
+-        if (from != null)
++        if (current.fresh && panel)
++            current.sure = false;
++        current.fresh = false;
++        if (from != null) {
+             from.to[k] = current;
++            from.leads[k] = current != from;
++        }
+         return true;
+     }
+ 
++    /* Only what changed in there, and not the rim of the button it came from. */
++    private static Rectangle tight(int[] a, int[] b, Rectangle r, Rectangle from) {
++        BDRootWindow w = BDRootWindow.getCurrent();
++        if (r == null || w == null || a == null || b == null || a.length != b.length)
++            return r;
++        int width = w.getWidth(), x0 = width, x1 = -1, y0 = a.length, y1 = -1;
++        Rectangle rim = new Rectangle(from.x - 12, from.y - 12, from.width + 24, from.height + 24);
++        for (int y = Math.max(0, r.y); y < r.y + r.height; y++) {
++            for (int px = Math.max(0, r.x); px < r.x + r.width && px < width; px++) {
++                int i = y * width + px;
++                if (i < a.length && a[i] != b[i] && !rim.contains(px, y)) {
++                    x0 = Math.min(x0, px);
++                    x1 = Math.max(x1, px);
++                    y0 = Math.min(y0, y);
++                    y1 = Math.max(y1, y);
++                }
++            }
++        }
++        return x1 - x0 < 8 || y1 - y0 < 2 ? r : new Rectangle(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
++    }
++
++    /* How much more is drawn in a place now than before. */
++    private static int gained(int[] a, int[] b, Rectangle r) {
++        BDRootWindow w = BDRootWindow.getCurrent();
++        if (w == null || a == null || b == null || a.length != b.length)
++            return 0;
++        int width = w.getWidth(), sum = 0;
++        int edge = (r.y + r.height / 2) * width + Math.max(0, r.x - 4);
++        if (edge >= b.length)
++            return 0;
++        int ground = (b[edge] >>> 24) > 64 ? b[edge] : -1;
++        for (int y = r.y; y < r.y + r.height; y++) {
++            for (int px = r.x; px < r.x + r.width; px++) {
++                int i = y * width + px;
++                if (px < width && i < b.length && a[i] != b[i])
++                    sum += (stands(b[i], ground) ? 1 : 0) - (stands(a[i], ground) ? 1 : 0);
++            }
++        }
++        return sum;
++    }
++
++    /* The next word of a row of them, whatever else was redrawn. */
++    private static Rectangle beside(List parts, Button from, int k) {
++        if (from == null || !from.sure || DX[k] == 0 || from.at.height > TALL / 2)
++            return null;
++        Rectangle best = null, f = from.at;
++        boolean was = false;
++        for (int i = 0; i < parts.size(); i++) {
++            Rectangle p = (Rectangle)parts.get(i);
++            int off = Math.abs(2 * (p.y - f.y) + p.height - f.height);
++            if (p.height * 5 > f.height * 8 || p.height * 8 < f.height * 5 || off > f.height)
++                continue;
++            if (p.intersects(f)) {
++                was = true;
++                p = beyond(p, f, k);
++                if (p.width * 2 < f.width)
++                    continue;
++            }
++            if (along(p, k) > along(f, k) && along(p, k) - along(f, k) < 4 * f.width
++                && (best == null || along(p, k) < along(best, k)))
++                best = p;
++        }
++        return was ? best : null;
++    }
++
++    /* More likely a box with buttons in it than one of them. */
++    private boolean big(Rectangle r) {
++        return r.height > columns * CELL / 5 || r.width > columns * CELL / 2;
++    }
++
++    /* Two words that changed, one of them the last button: nothing to puzzle out. */
++    private static boolean plain(List parts, Button from) {
++        if (parts.size() != 2)
++            return false;
++        Rectangle a = (Rectangle)parts.get(0), b = (Rectangle)parts.get(1);
++        return a.height <= TALL / 2 && b.height <= TALL / 2
++            && (from == null || a.intersects(from.at) != b.intersects(from.at));
++    }
++
++    /* More than neighbours that touch. */
++    private static boolean mostly(Rectangle a, Rectangle b) {
++        return a.intersects(b) && size(a.intersection(b)) * 2 > Math.min(size(a), size(b));
++    }
++
++    /* Where the opposite arrow came from, if that changed now, or null. */
++    private synchronized Button wayBack(Button from, List parts, int k) {
++        Button best = null;
++        for (int i = 0; from != null && i < buttons.size(); i++) {
++            Button b = (Button)buttons.get(i);
++            Button to = b.to[k ^ 1];
++            if (b == from || !b.sure || !b.leads[k ^ 1] || (to != from && (DX[k] == 0 || best != null)))
++                continue;
++            for (int n = 0; n < parts.size(); n++)
++                if (mostly((Rectangle)parts.get(n), b.at)) {
++                    best = b;
++                    if (to == from)
++                        return b;
++                }
++        }
++        return best;
++    }
++
++    /* How far away along the arrow, what's behind last. */
++    private static int ahead(Rectangle from, Rectangle p, int k) {
++        int d = along(p, k) - along(from, k);
++        return d > 0 ? d : 10000 - d;
++    }
++
++    /* What else was redrawn has other buttons now. */
++    private synchronized void stale(List parts, Rectangle old, Rectangle to) {
++        for (int i = 0; i < parts.size(); i++) {
++            Rectangle p = (Rectangle)parts.get(i);
++            /* the highlight's own part, but a panel can touch it */
++            boolean own = (old != null && p.intersects(old)) || (to != null && p.intersects(to));
++            for (int j = buttons.size() - 1; j >= 0; j--) {
++                Button b = (Button)buttons.get(j);
++                if (!b.at.intersects(p) || b == current || b == home)
++                    continue;
++                int cx = b.at.x + b.at.width / 2, cy = b.at.y + b.at.height / 2;
++                if (own && (!p.contains(cx, cy) || (old != null && old.contains(cx, cy)) || (to != null && to.contains(cx, cy))))
++                    continue;
++                buttons.remove(j);
++                for (int n = 0; n < buttons.size(); n++)
++                    for (int k = 0; k < 4; k++)
++                        if (((Button)buttons.get(n)).to[k] == b)
++                            ((Button)buttons.get(n)).to[k] = null;
++            }
++        }
++    }
++
++    private int shift;
++    private boolean mostly;     /* nearly all that is new was only shifted */
++
++    /* The place of what was drawn again, the same, further along the arrow (or
++     * back: shift is negative then), or null. */
++    private Rectangle moved(int[] a, int[] b, int k, Rectangle from) {
++        BDRootWindow w = BDRootWindow.getCurrent();
++        if (a == null || b == null || a.length != b.length || w == null || a.length != w.getWidth() * w.getHeight())
++            return null;
++        int width = w.getWidth(), height = w.getHeight(), n = 0;
++        int[] at = new int[a.length / 64 + 1];
++        /* What is new, where it has some shape. Every other line, and fewer if it's much. */
++        for (int step = 2; ; step++) {
++            n = 0;
++            boolean full = false;
++            for (int y = 4; y < height - 4 && !full; y += step)
++                for (int x = 4, i = y * width + 4; x < width - 4; x++, i++)
++                    if (a[i] != b[i] && (b[i] >>> 24) > 64 && (b[i] != b[i + 4 * width] || b[i] != b[i - 4 * width] || b[i] != b[i + 4])) {
++                        if (n == at.length || n == 24000) {
++                            full = true;
++                            break;
++                        }
++                        at[n++] = i;
++                    }
++            if (!full)
++                break;
++        }
++        int unit = DX[k] + DY[k] * width;
++        int far = DX[k] != 0 ? width * 2 / 3 : height * 2 / 3;
++        int[] counts = new int[2 * far + 1];
++        for (int d = -far; d <= far; d++) {
++            if (d > -8 && d < 8)
++                continue;
++            for (int i = 0; i < n; i++)
++                if (same(a, b, at[i], d * unit, width, height, DX[k] != 0 ? d * DX[k] : 0, true))
++                    counts[d + far]++;
++        }
++        Rectangle r = null;
++        for (int round = 0; r == null; round++) {
++            int most = 0;
++            shift = 0;
++            /* The way of the arrow first: where buttons are framed alike, the
++             * others' frame seems to go the other way. */
++            for (int d = far; d >= -far; d--)
++                if (counts[d + far] * (d < 0 ? 4 : 5) > most * (d < 0 && shift > 0 ? 5 : d < 0 ? 4 : 5)) {
++                    most = counts[d + far];
++                    shift = d;
++                }
++            if (most < 60 || round == 12)
++                return null;
++            r = shifted(a, b, at, n, k, width, height, false);
++            if ((DX[k] != 0 ? r.width : r.height) * 2 > Math.abs(shift) * 3)
++                r = shifted(a, b, at, n, k, width, height, true);
++            mostly = most * 2 > n;
++            Rectangle old = new Rectangle(r);
++            old.translate(-DX[k] * shift, -DY[k] * shift);
++            /* A panel redrawn with other words can have some of the same ones
++             * elsewhere. The highlight comes from where it was, and only a list
++             * that scrolled has nearly all of its words again. */
++            if (!mostly && (r.width > width / 2 || (DY[k] != 0 && r.height > TALL) || (from != null && !old.intersects(from)))) {
++                r = null;
++                for (int d = Math.max(-far, shift - 2); d <= Math.min(far, shift + 2); d++)
++                    counts[d + far] = 0;
++            }
++        }
++        return DY[k] != 0 && r.height <= TALL ? whole(r, at, n, width, height) : r;
++    }
++
++    /* All of what was shifted, also where another part of it was before: a
++     * frame's top line can be where its bottom line was. Or without that, for
++     * places apart from each other. */
++    private Rectangle shifted(int[] a, int[] b, int[] at, int n, int k, int width, int height, boolean left) {
++        int unit = DX[k] + DY[k] * width, m = 0;
++        int[] xs = new int[n], ys = new int[n];
++        for (int i = 0; i < n; i++)
++            if (same(a, b, at[i], shift * unit, width, height, DX[k] != 0 ? shift * DX[k] : 0, left)) {
++                xs[m] = at[i] % width;
++                ys[m++] = at[i] / width;
++            }
++        java.util.Arrays.sort(xs, 0, m);
++        java.util.Arrays.sort(ys, 0, m);
++        int cut = m / 40;
++        return new Rectangle(xs[cut], ys[cut], xs[m - 1 - cut] - xs[cut] + 1, ys[m - 1 - cut] - ys[cut] + 1);
++    }
++
++    /* Parts of a frame can differ a little from button to button. Lines as wide
++     * as what was found, close over or under it and new as well, belong to it. */
++    private Rectangle whole(Rectangle r, int[] at, int n, int width, int height) {
++        Rectangle old = new Rectangle(r.x, r.y - shift, r.width, r.height);
++        /* and what is new beside it: lines are as long as their word */
++        int[] column = new int[width];
++        for (int i = 0; i < n; i++) {
++            int x = at[i] % width, y = at[i] / width;
++            if (y >= r.y && y < r.y + r.height && !(y >= old.y && y < old.y + old.height && x >= old.x))
++                column[x]++;
++        }
++        int left = r.x, right = r.x + r.width - 1;
++        for (int x = right + 1; x < width && x - right < LINES; x++)
++            if (column[x] > 0)
++                right = x;
++        for (int x = left - 1; x >= 0 && left - x < LINES; x--)
++            if (column[x] > 0)
++                left = x;
++        r = new Rectangle(left, r.y, right - left + 1, r.height);
++        old = new Rectangle(r.x, r.y - shift, r.width, r.height);
++        int[] row = new int[height];
++        for (int i = 0; i < n; i++) {
++            int x = at[i] % width, y = at[i] / width;
++            if (x >= r.x && x < r.x + r.width && !old.contains(x, y))
++                row[y]++;
++        }
++        int top = r.y, bottom = r.y + r.height - 1;
++        for (int y = bottom + 1, gap = 0; y < height && gap < LINES && y - r.y < TALL; y++, gap++)
++            if (row[y] * 4 > r.width) {
++                bottom = y;
++                gap = 0;
++            }
++        for (int y = top - 1, gap = 0; y >= 0 && gap < LINES && r.y + r.height - y < TALL; y--, gap++)
++            if (row[y] * 4 > r.width) {
++                top = y;
++                gap = 0;
++            }
++        return new Rectangle(r.x, top, r.width, bottom - top + 1);
++    }
++
++    /* Whether what is at i now was at i - o before, and left there. */
++    private static boolean same(int[] a, int[] b, int i, int o, int width, int height, int dx, boolean left) {
++        int j = i - o, x = i % width - dx;
++        if (j < 4 * width || j >= (height - 4) * width || x < 4 || x >= width - 4)
++            return false;
++        return a[j] == b[i] && (!left || a[j] != b[j])
++            && a[j + 4] == b[i + 4] && a[j - 4] == b[i - 4]
++            && a[j + 4 * width] == b[i + 4 * width] && a[j - 4 * width] == b[i - 4 * width];
++    }
++
++    private static int[] pixels() {
++        BDRootWindow w = BDRootWindow.getCurrent();
++        int[] p = w == null ? null : w.getBdBackBuffer();
++        if (p == null || p.length < w.getWidth() * w.getHeight())
++            return null;
++        int[] out = new int[w.getWidth() * w.getHeight()];
++        System.arraycopy(p, 0, out, 0, out.length);
++        return out;
++    }
++
+     private static int along(Rectangle r, int k) {
+         return DX[k] * (r.x + r.width / 2) + DY[k] * (r.y + r.height / 2);
+     }
+@@ -406,35 +1302,57 @@ class BDMenuPointer implements Runnable {
+         return (long)r.width * r.height;
+     }
+ 
+-    /* The old and new places touch: what lies past the old one. */
++    /* The old and new places touch: the bigger part of it that isn't the old
++     * one. (On the other side than the arrow says, if it went round.) */
+     private static Rectangle beyond(Rectangle r, Rectangle old, int k) {
+-        int x0 = r.x, y0 = r.y, x1 = r.x + r.width, y1 = r.y + r.height;
+-        if (k == RIGHT) x0 = Math.min(Math.max(x0, old.x + old.width), x1 - CELL);
+-        if (k == LEFT)  x1 = Math.max(Math.min(x1, old.x), x0 + CELL);
+-        if (k == DOWN)  y0 = Math.min(Math.max(y0, old.y + old.height), y1 - CELL);
+-        if (k == UP)    y1 = Math.max(Math.min(y1, old.y), y0 + CELL);
+-        return new Rectangle(x0, y0, x1 - x0, y1 - y0);
++        if (old.contains(r))
++            return r;
++        int x1 = r.x + r.width, y1 = r.y + r.height, ox1 = old.x + old.width, oy1 = old.y + old.height;
++        if (DX[k] != 0) {
++            if (x1 - ox1 > old.x - r.x)
++                r = new Rectangle(ox1, r.y, x1 - ox1, r.height);
++            else
++                r = new Rectangle(r.x, r.y, Math.max(CELL, old.x - r.x), r.height);
++        } else {
++            if (y1 - oy1 > old.y - r.y)
++                r = new Rectangle(r.x, oy1, r.width, y1 - oy1);
++            else
++                r = new Rectangle(r.x, r.y, r.width, Math.max(CELL, old.y - r.y));
++        }
++        return r;
+     }
+ 
+     private synchronized Button button(Rectangle r) {
++        Button best = null;
++        int least = Integer.MAX_VALUE;
+         for (int i = 0; i < buttons.size(); i++) {
+             Button b = (Button)buttons.get(i);
+             Rectangle o = b.at.intersection(r);
+-            if (!o.isEmpty() && size(o) * 2 > Math.min(size(b.at), size(r)))
+-                return b;
++            if (o.isEmpty() || size(o) * 2 <= Math.min(size(b.at), size(r))
++                || Math.min(size(b.at), size(r)) * 5 < Math.max(size(b.at), size(r)))
++                continue;
++            /* frames of buttons close together overlap */
++            int d = Math.abs(2 * (b.at.y - r.y) + b.at.height - r.height) / 2;
++            if (d < least && (d < 24 || d * 4 < Math.min(b.at.height, r.height))) {
++                least = d;
++                best = b;
++            }
+         }
++        if (best != null)
++            return best;
+         if (buttons.size() > 200)
+             forget();
+         Button b = new Button();
+         b.at = r;
+         buttons.add(b);
++        nothing.clear();
+         return b;
+     }
+ 
+     private synchronized boolean isNothing(int tx, int ty) {
+         for (int i = 0; i < nothing.size(); i++) {
+             Point p = (Point)nothing.get(i);
+-            if (Math.abs(p.x - tx) < 32 && Math.abs(p.y - ty) < 24)
++            if (Math.abs(p.x - tx) < 12 && Math.abs(p.y - ty) < 12)
+                 return true;
+         }
+         return false;
+@@ -485,8 +1403,11 @@ class BDMenuPointer implements Runnable {
+             still = last != null && java.util.Arrays.equals(last, now) ? still + 1 : 0;
+             last = now;
+             long t = System.currentTimeMillis() - start;
+-            if (changed ? still >= 3 || t > 900 : t > 350)
++            /* a panel that slides in may pause between two pictures */
++            int rest = was != null && changedShare(was, now) > 0.03 ? 6 : 3;
++            if (changed ? still >= rest || t > 1200 : t > 350) {
+                 return now;
++            }
+         }
+     }
+ 
+diff --git a/src/libbluray/bdj/java/java/awt/BDRootWindow.java b/src/libbluray/bdj/java/java/awt/BDRootWindow.java
+index 43af410..7c81e6d 100644
+--- a/src/libbluray/bdj/java/java/awt/BDRootWindow.java
++++ b/src/libbluray/bdj/java/java/awt/BDRootWindow.java
+@@ -120,6 +120,9 @@ public class BDRootWindow extends Frame {
+             }
+             changeCount = 0;
+ 
++            if (System.currentTimeMillis() < heldUntil && isVisible())
++                return;     /* drawn by release() */
++
+             if (!isVisible()) {
+                 if (overlay_open) {
+                     logger.info("sync(): close OSD (not visible)");
+@@ -151,6 +154,23 @@ public class BDRootWindow extends Frame {
+         }
+     }
+ 
++    /** Keep what is on the screen for now, at most this long. */
++    void hold(int ms) {
++        synchronized (this) {
++            heldUntil = System.currentTimeMillis() + ms;
++        }
++    }
++
++    void release() {
++        synchronized (this) {
++            if (heldUntil == 0)
++                return;
++            heldUntil = 0;
++            if (isVisible())
++                sync();
++        }
++    }
++
+     private static class RefreshTimerTask extends TimerTask {
+         public RefreshTimerTask(BDRootWindow window) {
+             this.window = window;
+@@ -234,6 +254,7 @@ public class BDRootWindow extends Frame {
+     private transient Timer timer = new Timer();
+     private transient TimerTask timerTask = null;
+     private boolean overlay_open = false;
++    private transient long heldUntil = 0;
+     private Font defaultFont = null;
+ 
+     private static final Logger logger = Logger.getLogger(BDRootWindow.class.getName());
+diff --git a/src/libbluray/decoders/graphics_controller.c b/src/libbluray/decoders/graphics_controller.c
+index b8b7cd4..f9ce2a4 100644
+--- a/src/libbluray/decoders/graphics_controller.c
++++ b/src/libbluray/decoders/graphics_controller.c
+@@ -1818,6 +1818,50 @@ static void _update_selected_button(GRAPHICS_CONTROLLER *gc)
+     }
+ }
+ 
++/* Whether anything of a picture can be seen. */
++static int _is_visible(const BD_PG_OBJECT *object, const BD_PG_PALETTE *palette)
++{
++    const BD_PG_RLE_ELEM *elem = object->img;
++    unsigned y = 0, x = 0;
++
++    if (!elem || !palette) {
++        return 1;
++    }
++    for (; y < object->height; elem++) {
++        if (!elem->len) {
++            /* end of line */
++            y++;
++            x = 0;
++            continue;
++        }
++        x += elem->len;
++        if (x > object->width) {
++            return 1;
++        }
++        if (elem->color < 256 && palette->entry[elem->color].T > 8) {
++            return 1;
++        }
++    }
++    return 0;
++}
++
++/* Whether an arrow of another button of the page leads to this one. */
++static int _is_reachable(const BD_IG_PAGE *page, const BD_IG_BUTTON *button)
++{
++    unsigned ii, jj;
++    for (ii = 0; ii < page->num_bogs; ii++) {
++        for (jj = 0; jj < page->bog[ii].num_buttons; jj++) {
++            const BD_IG_BUTTON *b = &page->bog[ii].button[jj];
++            if (b->id != button->id &&
++                (b->upper_button_id_ref == button->id || b->lower_button_id_ref == button->id ||
++                 b->left_button_id_ref  == button->id || b->right_button_id_ref == button->id)) {
++                return 1;
++            }
++        }
++    }
++    return 0;
++}
++
+ static int _mouse_move(GRAPHICS_CONTROLLER *gc, uint16_t x, uint16_t y, GC_NAV_CMDS *cmds)
+ {
+     PG_DISPLAY_SET *s          = gc->igs;
+@@ -1874,6 +1918,13 @@ static int _mouse_move(GRAPHICS_CONTROLLER *gc, uint16_t x, uint16_t y, GC_NAV_C
+         }
+         if (x < left || y < top || x >= right || y >= bottom)
+             continue;
++        /* a helper of the menu's own, that nobody can see to point at */
++        if (!_is_visible(object, _find_palette(s, page->palette_id_ref)))
++            continue;
++        /* a piece of the menu's background: always looks the same, and no
++         * arrow leads there */
++        if (object == _find_object_for_button(s, button, BTN_NORMAL, NULL) && !_is_reachable(page, button))
++            continue;
+ 
+         if (!near_miss) {
+             found = button;
+-- 
+2.54.0.windows.1
+

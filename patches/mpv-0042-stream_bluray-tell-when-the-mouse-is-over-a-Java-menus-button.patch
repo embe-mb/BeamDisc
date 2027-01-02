@@ -1,0 +1,30 @@
+From 3447fe432347e96625b2e23736412444c33bf059 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Thu, 31 Dec 2026 04:58:20 -0600
+Subject: [PATCH] stream_bluray: tell when the mouse is over a Java menu's
+ button
+
+---
+ stream/stream_bluray.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index 092e595..0c9d983 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -1614,12 +1614,13 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+         case STREAM_NAV_MOUSE_MOVE:
+         case STREAM_NAV_MOUSE_CLICK: {
+             // HDMV: 1 over a button, 0 not, <0 no menu drawn. BD-J menus are
+-            // Java's: libbluray only forwards the event and can't tell.
++            // Java's: 1 over a button libbluray has found by then, else it
++            // can't tell.
+             int r = bd_mouse_select(b->bd, -1, nav->x, nav->y);
+             mp_mutex_lock(&b->overlay_lock);
+             bool bdj = b->bdj_title;
+             mp_mutex_unlock(&b->overlay_lock);
+-            nav->on_button = bdj ? -1 : r > 0;
++            nav->on_button = r > 0 ? 1 : bdj ? -1 : 0;
+             if (nav->action == STREAM_NAV_MOUSE_CLICK)
+                 key = BD_VK_MOUSE_ACTIVATE;
+             break;

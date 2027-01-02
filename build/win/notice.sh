@@ -20,7 +20,9 @@ declare -A OTHER=(
   [libGLESv2.dll]="ANGLE (media_kit)|BSD-3-Clause"
   [d3dcompiler_47.dll]="Microsoft Direct3D shader compiler, redistributable (media_kit)|Microsoft redistributable"
   [vk_swiftshader.dll]="SwiftShader (media_kit)|Apache-2.0"
-  [zlib.dll]="zlib (media_kit)|Zlib"
+  [msvcp140.dll]="Microsoft Visual C++ runtime|Microsoft redistributable"
+  [vcruntime140.dll]="Microsoft Visual C++ runtime|Microsoft redistributable"
+  [vcruntime140_1.dll]="Microsoft Visual C++ runtime|Microsoft redistributable"
 )
 echo "| File | From | Version | License |"
 echo "|---|---|---|---|"

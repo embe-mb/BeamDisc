@@ -1,14 +1,20 @@
+import 'dart:ffi';
 import 'dart:io';
 
+import 'package:ffi/ffi.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
+
+import 'dev_env.dart';
 
 /// The Java that comes with BeamDisc (build/build_jre.sh, and build/android/java
 /// for Android), or null: a build of one's own may not have it.
 Future<String?> bundledJava() async {
   if (Platform.isAndroid) {
     try {
-      return await const MethodChannel('app.beamdisc.beamdisc/android_tv').invokeMethod<String>('discJava');
+      final java = await const MethodChannel('app.beamdisc.beamdisc/android_tv').invokeMethod<String>('discJava');
+      if (java != null) _tellNativeCode(java);
+      return java;
     } on PlatformException {
       return null;
     } on MissingPluginException {
@@ -19,6 +25,28 @@ Future<String?> bundledJava() async {
   final app = File(Platform.resolvedExecutable).parent.path;
   final dir = Directory(Platform.isWindows ? '$app\\jre' : '$app/lib/jre');
   return dir.existsSync() ? dir.path : null;
+}
+
+/// DiscJava.kt has put these in the environment. On an x86 device that runs this
+/// ARM build by translation, though, ARM code has an environment of its own.
+void _tellNativeCode(String java) {
+  final root = File(java).parent; // <the app's data>/no_backup/discjava
+  final data = root.parent.parent.path;
+  final setenv = DynamicLibrary.process().lookupFunction<Int32 Function(Pointer<Utf8>, Pointer<Utf8>, Int32),
+      int Function(Pointer<Utf8>, Pointer<Utf8>, int)>('setenv');
+  final options = devEnv['BEAMDISC_JAVA_OPTIONS'];
+  using((a) {
+    for (final e in {
+      'JAVA_HOME': java,
+      'LIBBLURAY_CP': '${root.path}/jars/',
+      'HOME': '$data/files',
+      'XDG_CACHE_HOME': '$data/cache',
+      'XDG_DATA_HOME': '$data/files/data',
+      if (options != null) 'JAVA_TOOL_OPTIONS': options,
+    }.entries) {
+      setenv(e.key.toNativeUtf8(allocator: a), e.value.toNativeUtf8(allocator: a), 1);
+    }
+  });
 }
 
 /// Load a disc image into mpv.

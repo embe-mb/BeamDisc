@@ -1,0 +1,29 @@
+From 5b1100b118a2b775813334180771a1cd724e0025 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Wed, 30 Dec 2026 18:46:04 -0600
+Subject: [PATCH] demux_disc: send a text subtitle's font again after a seek
+
+---
+ demux/demux_disc.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/demux/demux_disc.c b/demux/demux_disc.c
+index cf50590..f860e40 100644
+--- a/demux/demux_disc.c
++++ b/demux/demux_disc.c
+@@ -237,8 +237,11 @@ static void queue_text_subs(struct demuxer *demuxer, double t)
+             ts->from = t - 120;
+             ts->fonts_sent = false;
+         }
+-        if (ts->seeked)
++        if (ts->seeked) {
+             ts->from = t;
++            // The line they went with may have been thrown away by the seek.
++            ts->fonts_sent = false;
++        }
+         ts->seeked = false;
+         ts->selected = selected;
+         if (!selected)
+-- 
+2.54.0.windows.1
+

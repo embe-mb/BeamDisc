@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../input/focus_glow.dart';
 
 /// A seek bar cut into the title's chapters: one segment per
 /// chapter with a small gap between them. Hovering (mouse), dragging (touch)
@@ -185,7 +186,7 @@ class _ChapterTimelineState extends State<ChapterTimeline> {
             }
             return KeyEventResult.ignored;
           },
-          child: bar,
+          child: GlowHere(child: bar),
         );
       }
 

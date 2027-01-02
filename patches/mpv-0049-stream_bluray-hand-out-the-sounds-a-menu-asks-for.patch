@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Fri, 1 Jan 2027 16:15:14 -0600
+Subject: [PATCH] stream_bluray: hand out the sounds a menu asks for
+
+As the property disc-sound, a WAV file in base64. The player's user plays
+it, over whatever the disc is playing.
+---
+ player/command.c       | 22 +++++++++++++++++++
+ player/discnav.c       |  6 ++++++
+ stream/stream.h        |  8 +++++++
+ stream/stream_bluray.c | 49 ++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 85 insertions(+)
+
+diff --git a/player/command.c b/player/command.c
+index e4526d6..be72ccb 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -32,6 +32,7 @@
+ #include <subrandr/subrandr.h>
+ #endif
+ #include <libavutil/avstring.h>
++#include <libavutil/base64.h>
+ #include <libavutil/common.h>
+ #include <libavutil/timecode.h>
+ 
+@@ -1199,6 +1200,26 @@ static int mp_property_disc_badge_box(void *ctx, struct m_property *prop,
+     return r;
+ }
+ 
++// The sound a disc's menu asked for last: "number:WAV file in base64".
++static int mp_property_disc_sound(void *ctx, struct m_property *prop,
++                                  int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    struct stream *s = disc_nav_get_stream(mpctx);
++    struct stream_nav_state st = {0};
++    struct stream_sound_req req = {0};
++    if (!s || stream_control(s, STREAM_CTRL_GET_NAV_STATE, &st) < 1 ||
++        !st.sound_id || stream_control(s, STREAM_CTRL_GET_SOUND, &req) < 1)
++        return M_PROPERTY_UNAVAILABLE;
++    size_t size = AV_BASE64_SIZE(req.len);
++    char *b64 = talloc_size(req.data, size);
++    av_base64_encode(b64, size, req.data, req.len);
++    char *v = talloc_asprintf(req.data, "%u:%s", (unsigned)st.sound_id, b64);
++    int r = m_property_strdup_ro(action, arg, v);
++    talloc_free(req.data);
++    return r;
++}
++
+ // Whether the disc lets the player jump to its menu right now.
+ static int mp_property_disc_menu_call_allowed(void *ctx, struct m_property *prop,
+                                               int action, void *arg)
+@@ -4951,6 +4972,7 @@ static const struct m_property mp_properties_base[] = {
+     {"disc-menus-failed", mp_property_disc_menus_failed},
+     {"bluray-open", mp_property_bluray_open},
+     {"disc-menu-buttons", mp_property_disc_menu_buttons},
++    {"disc-sound", mp_property_disc_sound},
+     {"disc-pip", mp_property_disc_pip},
+     {"disc-pip-place", mp_property_disc_pip_place},
+     {"disc-pip-available", mp_property_disc_pip_available},
+diff --git a/player/discnav.c b/player/discnav.c
+index b0998ac..77cb8c5 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -83,6 +83,7 @@ struct disc_nav_state {
+ 
+     // Last menu_active pushed through property-change notification.
+     bool last_menu_active;
++    uint32_t sound_id;
+     bool menu_badge;        // last pushed "disc-badge"...
+     float badge[4];         // ...and "disc-badge-box"
+     bool menu_active_seen;
+@@ -847,6 +848,11 @@ void disc_nav_update(struct MPContext *mpctx)
+         mp_notify_property(mpctx, "disc-angle");
+         mp_notify_property(mpctx, "disc-angles");
+     }
++    if (nav.sound_id != st->sound_id) {
++        st->sound_id = nav.sound_id;
++        if (nav.sound_id)
++            mp_notify_property(mpctx, "disc-sound");
++    }
+     bool menu = stream_nav_in_menu(&nav);
+     bool badge = nav.menu_active && nav.menu_badge;
+     if (badge != st->menu_badge) {
+diff --git a/stream/stream.h b/stream/stream.h
+index 184bd52..5c097c5 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -113,6 +113,7 @@ enum stream_ctrl {
+     STREAM_CTRL_GET_PIP,             // struct stream_pip_req*
+     STREAM_CTRL_GET_SECOND_EYE,      // struct stream_second_eye_req*
+     STREAM_CTRL_GET_TEXT_SUB,        // struct stream_text_sub_req*
++    STREAM_CTRL_GET_SOUND,           // struct stream_sound_req*
+ };
+ 
+ // Fetch the still image that a disc (DVD-Audio ASVS) associates with the given
+@@ -127,6 +128,12 @@ struct stream_still_req {
+     int data_size;    //         valid until the next STREAM_CTRL_GET_STILL call
+ };
+ 
++// The sound the disc's menu asked for last, as a WAV file.
++struct stream_sound_req {
++    uint8_t *data;       // output: talloc'ed by the stream, freed by the caller
++    size_t len;
++};
++
+ // Fetch a BGRA snapshot of the disc-menu overlay (used for Blu-ray HDMV).
+ struct stream_nav_overlay_req {
+     int w, h;             // input: caller's plane dimensions; output: actual
+@@ -234,6 +241,7 @@ struct stream_nav_state {
+     // The menu has buttons to press. A DVD can play video from a menu
+     // section (warnings, logos) with none: that is not a menu to the user.
+     bool menu_has_buttons;
++    uint32_t sound_id;  // bumped when a menu asks for a sound (Blu-ray)
+ 
+     // Blu-ray picture-in-picture: the streams of the small video and its
+     // sound, -1 if the title has none, and whether the disc has it on.
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index 670eaa7..1f44b62 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -33,6 +33,7 @@
+ #include <libbluray/bluray-version.h>
+ #include <libbluray/log_control.h>
+ #include <libavutil/common.h>
++#include <libavutil/intreadwrite.h>
+ 
+ #include "config.h"
+ #include "mpv_talloc.h"
+@@ -204,9 +205,45 @@ struct bluray_priv_s {
+     bool is_3d;                         // (overlay_lock)
+     bool has_video_area;                // set by the Java program (overlay_lock)
+     int video_area[8];
++    uint8_t *sound;             // the menu's last sound, a WAV file (overlay_lock)
++    size_t sound_len;
++    uint32_t sound_id;          // bumped with each
+     uint32_t uo_mask;           // BLURAY_UO_* the disc masks (overlay_lock)
+ };
+ 
++// Keep a menu's sound effect for the player, as a WAV file.
++static void bd_keep_sound(stream_t *s, unsigned id)
++{
++    struct bluray_priv_s *b = s->priv;
++    BLURAY_SOUND_EFFECT e = {0};
++    if (bd_get_sound_effect(b->bd, id, &e) != 1 || !e.samples ||
++        e.num_channels < 1 || e.num_channels > 2 ||
++        !e.num_frames || e.num_frames > 48000 * 30)
++        return;
++    uint32_t n = e.num_frames * e.num_channels, size = n * 2;
++    uint8_t *w = talloc_size(b, 44 + size);
++    memcpy(w, "RIFF", 4);
++    AV_WL32(w + 4, 36 + size);
++    memcpy(w + 8, "WAVEfmt ", 8);
++    AV_WL32(w + 16, 16);
++    AV_WL16(w + 20, 1);
++    AV_WL16(w + 22, e.num_channels);
++    AV_WL32(w + 24, 48000);
++    AV_WL32(w + 28, 48000 * 2 * e.num_channels);
++    AV_WL16(w + 32, 2 * e.num_channels);
++    AV_WL16(w + 34, 16);
++    memcpy(w + 36, "data", 4);
++    AV_WL32(w + 40, size);
++    for (uint32_t i = 0; i < n; i++)
++        AV_WL16(w + 44 + i * 2, e.samples[i]);
++    mp_mutex_lock(&b->overlay_lock);
++    talloc_free(b->sound);
++    b->sound = w;
++    b->sound_len = 44 + size;
++    b->sound_id++;
++    mp_mutex_unlock(&b->overlay_lock);
++}
++
+ // Lazy (re-)allocation for an overlay plane's working+publish buffer pair.
+ static bool bd_overlay_ensure(struct bluray_priv_s *priv,
+                               struct bd_overlay_plane *p, int w, int h)
+@@ -1177,6 +1214,9 @@ static int bluray_stream_fill_buffer(stream_t *s, void *buf, int len)
+             b->pip_audio_num = ev.param;
+             mp_mutex_unlock(&b->overlay_lock);
+             break;
++        case BD_EVENT_SOUND_EFFECT:
++            bd_keep_sound(s, ev.param);
++            break;
+         case BD_EVENT_DISCONTINUITY:
+             break;
+         default:
+@@ -1539,6 +1579,14 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+         mp_mutex_unlock(&b->overlay_lock);
+         return req->num ? STREAM_OK : STREAM_UNSUPPORTED;
+     }
++    case STREAM_CTRL_GET_SOUND: {
++        struct stream_sound_req *req = arg;
++        mp_mutex_lock(&b->overlay_lock);
++        req->data = b->sound ? talloc_memdup(NULL, b->sound, b->sound_len) : NULL;
++        req->len = b->sound_len;
++        mp_mutex_unlock(&b->overlay_lock);
++        return req->data ? STREAM_OK : STREAM_ERROR;
++    }
+     case STREAM_CTRL_GET_TEXT_SUB:
+         return bd_get_text_sub(b, arg);
+     case STREAM_CTRL_GET_SECOND_EYE: {
+@@ -1748,6 +1796,7 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+             .active_sub_id = sub_pid,
+             .sub_visible = b->sub_visible,
+             .sub_forced = true,
++            .sound_id = b->sound_id,
+             .angle = b->current_angle + 1,
+             .num_angles = ti ? ti->angle_count : 0,
+             .menu_call_blocked = b->uo_mask & BLURAY_UO_MENU_CALL,
+-- 
+2.54.0.windows.1
+

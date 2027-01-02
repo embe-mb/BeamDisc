@@ -4,9 +4,12 @@ import 'api.dart';
 /// Its discs come from its folder in the library (the server works that out:
 /// [DiscSet.key]); opening it shows them all, by season for a show.
 class TitleGroup {
-  TitleGroup(this.key, Iterable<Disc> discs) : discs = discs.toList()..sort(compareInSet);
+  TitleGroup(this.key, Iterable<Disc> discs, {this.isSeason = false}) : discs = discs.toList()..sort(compareInSet);
 
   final String key;
+
+  /// One season of a show, made by [season].
+  final bool isSeason;
 
   /// In order: by season, then disc number.
   final List<Disc> discs;
@@ -50,6 +53,27 @@ class TitleGroup {
     }
     return s;
   }
+
+  /// A show kept in season folders: its page shows a card for each season.
+  bool get bySeason => tv && discs.any((d) => d.set?.season != null);
+
+  /// A whole show with a poster of its own, apart from its seasons'.
+  bool get wholeShow => bySeason && !isSeason;
+
+  /// The disc that has the show's poster: one the user chose one for (a season
+  /// added since may have none), or else one TMDB's is known for.
+  Disc get showPosterDisc =>
+      discs.where((d) => d.meta.own(Picture.showPoster) != null).firstOrNull ??
+      discs.where((d) => d.meta.local(Picture.showPoster) != null).firstOrNull ??
+      discs.where((d) => d.meta.showPoster != null).firstOrNull ??
+      lead;
+
+  /// One of its [seasons], as a title of its own.
+  TitleGroup season(int? s) => TitleGroup('$key/$s', discs.where((d) => d.set?.season == s), isSeason: true);
+
+  /// "Season 2", or TMDB's name for it ("Book Two: Earth"), for [season]'s.
+  String get seasonTitle =>
+      discs.map((d) => d.meta.seasonName).nonNulls.firstOrNull ?? seasonName(lead.set?.season);
 
   /// The disc the user is part way through, if any.
   Disc? get resumeDisc => discs.where((d) => !d.meta.watched && d.meta.resume != null).firstOrNull;

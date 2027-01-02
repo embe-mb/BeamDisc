@@ -27,6 +27,7 @@ class DiscTrack {
     this.layout = '',
     this.surround = false,
     this.karaoke = false,
+    this.pid,
   });
 
   /// ISO 639 code as on the disc ("en", or "eng" on Blu-ray), or empty.
@@ -52,6 +53,12 @@ class DiscTrack {
   final bool surround;
   final bool karaoke;
 
+  /// Blu-ray: mpv's "src-id" for it (null: an older server).
+  final int? pid;
+
+  /// The number it goes by among the title's tracks of its kind.
+  int? get id => pid ?? ids.firstOrNull;
+
   /// Audio: "Dolby Digital 5.1", "DTS 5.1", "PCM 2.0 Stereo".
   String get sound => name.startsWith('DTS') || name.startsWith('Dolby TrueHD') || name == 'Dolby Digital Plus'
       ? '$name $layout'.trim()
@@ -69,18 +76,25 @@ class DiscTrack {
         layout: (j['layout'] as String?) ?? '',
         surround: j['surround'] == true,
         karaoke: j['karaoke'] == true,
+        pid: (j['pid'] as num?)?.toInt(),
       );
 }
 
 /// Something to pick in a track menu: mpv's track id ("no" for off) and
 /// the name to show.
 class TrackChoice {
-  const TrackChoice(this.id, this.label, [this.detail = '']);
+  const TrackChoice(this.id, this.label, [this.detail = '', this.codec = '', this.lang = '']);
   final String id;
   final String label;
 
   /// Audio: its format and speakers, "Dolby Digital 5.1", or empty.
   final String detail;
+
+  /// Subtitles: mpv's name for what they're made of.
+  final String codec;
+
+  /// Subtitles: the language's code, or empty.
+  final String lang;
 
   @override
   bool operator ==(Object other) => other is TrackChoice && other.id == id && other.label == label;
@@ -88,6 +102,49 @@ class TrackChoice {
   int get hashCode => Object.hash(id, label);
   @override
   String toString() => '$label ($id)';
+}
+
+/// Where always shown subtitles come from: mpv's id of the track, and whether
+/// all of it is meant ([whole]) or only what it marks as forced.
+typedef ForcedSubtitles = ({String id, bool whole});
+
+/// The track to take a disc's always shown subtitles from while subtitles are
+/// off: one in the language of the sound that plays, else (on a
+/// Blu-ray) the one chosen now. Null: none fits.
+///
+/// A DVD can have a track with nothing else, where they aren't marked. [audio] and [subs] are what its
+/// title declares: mpv doesn't know every DVD track's language.
+ForcedSubtitles? forcedSubtitlesFrom(List<Map<String, dynamic>> mpvTracks, {List<DiscTrack>? audio, List<DiscTrack>? subs}) {
+  Map<String, dynamic>? playing(String type) =>
+      mpvTracks.where((t) => t['type'] == type && t['selected'] == true).firstOrNull;
+  final sound = playing('audio');
+  if (subs != null) {
+    final lang = audio?.where((d) => d.ids.contains(sound == null ? null : _srcId(sound))).firstOrNull?.lang ?? sound?['lang'];
+    if (lang == null || lang == '') return null;
+    final mine = subs.where((d) => d.lang == lang).toList();
+    final from = mine.where((d) => d.note == 'forced').firstOrNull ?? mine.where((d) => d.note.isEmpty).firstOrNull;
+    for (final id in from?.ids ?? const <int>[]) {
+      final t = mpvTracks.where((t) => t['type'] == 'sub' && t['codec'] == 'dvd_subtitle' && _srcId(t) == id).firstOrNull;
+      if (t != null) return (id: _id(t), whole: from!.note == 'forced');
+    }
+    return null;
+  }
+  final shown = mpvTracks.where((t) => t['type'] == 'sub' && t['codec'] == 'hdmv_pgs_subtitle');
+  final lang = sound?['lang'];
+  final own = lang == null ? null : shown.where((t) => t['lang'] == lang).firstOrNull;
+  final now = playing('sub');
+  final t = own ?? (now != null && shown.contains(now) ? now : null);
+  return t == null ? null : (id: _id(t), whole: false);
+}
+
+/// The tracks to begin with where the disc doesn't choose: sound in
+/// [language] (a two-letter code), else the disc's first; and the subtitles
+/// that belong to it whatever the viewer picked, if there are any. By their
+/// numbers.
+({int? audio, int? sub}) startingTracks(List<DiscTrack> audio, List<DiscTrack> subs, String language) {
+  final a = audio.where((t) => t.lang == language && t.note.isEmpty).firstOrNull ?? audio.firstOrNull;
+  final s = a == null || a.lang.isEmpty ? null : subs.where((t) => t.note == 'forced' && t.lang == a.lang).firstOrNull;
+  return (audio: a?.id, sub: s?.id);
 }
 
 /// mpv's codec name for the closed captions in MPEG-2 video.
@@ -100,18 +157,20 @@ const _ccCodec = 'eia_608';
 /// known, e.g. a Blu-ray or a menu, and mpv's own list is used). Declared but
 /// empty means the title has none: what mpv still lists then is left over
 /// from the disc's menu, whose highlights are a subtitle stream.
-/// Subtitles don't include "Off": the caller adds it.
+/// Subtitles don't include "Off": the caller adds it. [nameOf]: the names
+/// given to tracks (disc_names.dart), by their number.
 List<TrackChoice> buildTrackChoices({
   required String type,
   required List<Map<String, dynamic>> mpvTracks,
   List<DiscTrack>? declared,
   bool showClosedCaptions = false,
+  String? Function(String type, int id)? nameOf,
 }) {
   final ofType = [
     for (final t in mpvTracks)
       if (t['type'] == type) t
   ];
-  final entries = <({String id, String lang, String note, String sound})>[];
+  final entries = <({String id, String lang, String note, String sound, String codec, String? name})>[];
 
   final usable = declared != null && (declared.isEmpty || declared.any((d) => d.ids.isNotEmpty));
   if (usable) {
@@ -122,41 +181,34 @@ List<TrackChoice> buildTrackChoices({
         if (m != null) {
           used.add(_id(m));
           final note = d.karaoke && d.note.isEmpty ? 'karaoke' : d.note;
-          entries.add((id: _id(m), lang: d.lang, note: note, sound: type == 'audio' ? d.sound : ''));
+          entries.add((id: _id(m), lang: d.lang, note: note, sound: type == 'audio' ? d.sound : '', codec: _codec(m), name: nameOf?.call(type, d.ids.first)));
           break;
         }
       }
     }
+    // A Super Video CD doesn't declare its subtitles: the server may have missed one.
+    for (final t in ofType.where((t) => t['codec'] == 'svcd_subtitle' && !used.contains(_id(t)))) {
+      entries.add((id: _id(t), lang: '', note: '', sound: '', codec: _codec(t), name: nameOf?.call(type, _srcId(t) ?? 0)));
+    }
   } else {
     for (final t in ofType) {
-      if (t['codec'] == _ccCodec) continue;
+      if (t['codec'] == _ccCodec || _isPipSound(t)) continue;
       final channels = (t['demux-channel-count'] as num?)?.toInt() ?? 0;
       entries.add((
         id: _id(t),
         lang: (t['lang'] as String?) ?? '',
         note: '',
         sound: type == 'audio' ? soundName((t['codec'] as String?) ?? '', _layoutOf(channels)) : '',
+        codec: _codec(t),
+        name: switch (_srcId(t)) { final id? => nameOf?.call(type, id), _ => null },
       ));
     }
   }
 
-  // Numbered only where language and purpose are both the same.
-  final names = [
-    for (final e in entries)
-      (language: e.lang.trim().isEmpty ? (type == 'audio' ? 'Audio' : 'Subtitles') : languageName(e.lang), note: noteLabel(e.note))
-  ];
-  final total = <Object, int>{};
-  for (final n in names) {
-    total[n] = (total[n] ?? 0) + 1;
-  }
-  final seen = <Object, int>{};
+  final labels = trackLabels([for (final e in entries) (lang: e.lang, note: e.note, name: e.name)], type);
   final out = <TrackChoice>[];
   for (var i = 0; i < entries.length; i++) {
-    final n = names[i];
-    seen[n] = (seen[n] ?? 0) + 1;
-    final number = total[n]! > 1 ? ' ${seen[n]}' : '';
-    final label = n.note == null ? '${n.language}$number' : '${n.language} (${n.note}$number)';
-    out.add(TrackChoice(entries[i].id, label, entries[i].sound));
+    out.add(TrackChoice(entries[i].id, labels[i], entries[i].sound, type == 'sub' ? entries[i].codec : '', entries[i].lang));
   }
 
   if (type == 'sub' && showClosedCaptions) {
@@ -165,14 +217,49 @@ List<TrackChoice> buildTrackChoices({
         if (t['codec'] == _ccCodec) t
     ];
     for (var i = 0; i < cc.length; i++) {
-      out.add(TrackChoice(_id(cc[i]), cc.length > 1 ? 'Closed captions ${i + 1}' : 'Closed captions'));
+      out.add(TrackChoice(_id(cc[i]), cc.length > 1 ? 'Closed captions ${i + 1}' : 'Closed captions', '', _ccCodec));
     }
   }
   return out;
 }
 
+/// What to call each of a title's tracks of one kind: "English", "English
+/// (Commentary)", or with a name it was given, "English (Interview with the
+/// crew)". Numbered only where language and purpose are both the same.
+List<String> trackLabels(List<({String lang, String note, String? name})> tracks, String type) {
+  final parts = [
+    for (final t in tracks)
+      switch (t.lang.trim().isEmpty ? '' : languageName(t.lang)) {
+        // The name says it all.
+        final l when t.name != null && (l.isEmpty || t.name!.toLowerCase().contains(l.toLowerCase())) => (t.name!, null),
+        final l => (l.isEmpty ? (type == 'audio' ? 'Audio' : 'Subtitles') : l, t.name ?? noteLabel(t.note)),
+      }
+  ];
+  final total = <Object, int>{};
+  for (final p in parts) {
+    total[p] = (total[p] ?? 0) + 1;
+  }
+  final seen = <Object, int>{};
+  return [
+    for (final p in parts)
+      () {
+        final n = seen[p] = (seen[p] ?? 0) + 1;
+        final number = total[p]! > 1 ? ' $n' : '';
+        return p.$2 == null ? '${p.$1}$number' : '${p.$1} (${p.$2}$number)';
+      }()
+  ];
+}
+
+/// Whether [t], of mpv's track-list, is closed captions.
+bool isClosedCaptions(Map<String, dynamic> t) => t['codec'] == _ccCodec;
+
+String _codec(Map<String, dynamic> t) => (t['codec'] as String?) ?? '';
 String _id(Map<String, dynamic> t) => '${t['id']}';
 int? _srcId(Map<String, dynamic> t) => (t['src-id'] as num?)?.toInt();
+
+/// The sound of a Blu-ray's picture-in-picture video. It's heard together
+/// with the film's, not in its place.
+bool _isPipSound(Map<String, dynamic> t) => t['type'] == 'audio' && ((_srcId(t) ?? 0) & ~0x1f) == 0x1a00;
 
 /// What a track is for, as the disc marks it. Null for an ordinary one.
 String? noteLabel(String note) => switch (note) {

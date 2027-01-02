@@ -13,6 +13,8 @@ n=0
 for dll in $(ldd "$PREFIX/bin/libmpv-2.dll" | awk '{print $3}' | grep -iE "^($PREFIX|/ucrt64)/" | sort -u) "$PREFIX/bin/libmpv-2.dll"; do
   cp -f "$dll" "$DEST/"; n=$((n+1))
 done
+# The script engine for HD DVD menus, from build_hdi.sh.
+cp -f "$PREFIX/bin/beamdisc_hdi.dll" "$DEST/"
 cp -f "$ROOT"/build/jars/libbluray-*j2se-*.jar "$DEST/"   # from build/build_bdj_jars.sh
 # The cut-down Java for Blu-ray Java menus, from build/build_jre.sh.
 [ -d "$ROOT/build/jre/windows" ] || { echo "no build/jre/windows: run build/build_jre.sh"; exit 1; }

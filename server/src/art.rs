@@ -34,6 +34,10 @@ fn extension(b: &[u8]) -> Option<&'static str> {
     }
 }
 
+pub fn is_picture(b: &[u8]) -> bool {
+    extension(b).is_some()
+}
+
 /// A name this store gave out: 32 hex digits and one of its extensions.
 pub fn valid_name(name: &str) -> bool {
     name.split_once('.').is_some_and(|(stem, ext)| {

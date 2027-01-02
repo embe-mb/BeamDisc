@@ -1,0 +1,229 @@
+From f5bd21af849cbb8be54ab2328c2066f51895f55d Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Thu, 31 Dec 2026 14:53:31 -0600
+Subject: [PATCH] stream_bluray, discnav: show single-picture playlists for
+ their time
+
+A warning stored as one picture was read at once, and the disc went on to
+the next right away. Hold the disc's program at the end of such a playlist
+till its time is over. Adds disc-still.
+---
+ player/command.c       |  9 ++++++++
+ player/discnav.c       | 25 ++++++++++++++++----
+ stream/stream.h        |  3 ++-
+ stream/stream_bluray.c | 52 ++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 84 insertions(+), 5 deletions(-)
+
+diff --git a/player/command.c b/player/command.c
+index 64116a2..e4526d6 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -1147,6 +1147,14 @@ static int mp_property_current_edition(void *ctx, struct m_property *prop,
+     return m_property_int_ro(action, arg, demuxer->edition);
+ }
+ 
++// The disc holds a picture: nothing moves, but nothing is loading either.
++static int mp_property_disc_still(void *ctx, struct m_property *prop,
++                                  int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    return m_property_bool_ro(action, arg, mpctx->disc_nav_still_frame);
++}
++
+ static int mp_property_disc_menu_active(void *ctx, struct m_property *prop,
+                                         int action, void *arg)
+ {
+@@ -4933,6 +4941,7 @@ static const struct m_property mp_properties_base[] = {
+     {"edition", mp_property_edition},
+     {"current-edition", mp_property_current_edition},
+     {"disc-menu-active", mp_property_disc_menu_active},
++    {"disc-still", mp_property_disc_still},
+     {"disc-badge", mp_property_disc_badge},
+     {"disc-badge-box", mp_property_disc_badge_box},
+     {"disc-menu-pointer", mp_property_disc_menu_pointer},
+diff --git a/player/discnav.c b/player/discnav.c
+index 5572307..efdb182 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -664,7 +664,7 @@ static void update_timed_still(struct MPContext *mpctx, struct stream *s,
+                                struct stream_nav_state *nav, double now)
+ {
+     struct disc_nav_state *st = get_state(mpctx);
+-    if (!nav->still_active || !nav->still_time) {
++    if (!nav->still_active || (!nav->still_time && !nav->still_until)) {
+         st->still_counting = false;
+         return;
+     }
+@@ -675,8 +675,18 @@ static void update_timed_still(struct MPContext *mpctx, struct stream *s,
+         st->still_counted_at = 0;
+         st->still_audio_wait = 0;
+     }
+-    bool video = !mpctx->vo_chain || mpctx->video_status == STATUS_EOF;
+-    bool audio = !mpctx->ao_chain || mpctx->audio_status == STATUS_EOF;
++    bool video = !mpctx->vo_chain || mpctx->video_status == STATUS_EOF ||
++                 (nav->still_until && !mpctx->ao_chain && mpctx->vo_chain->is_sparse &&
++                  mpctx->video_status == STATUS_DRAINING);
++    // Up to the playlist's end, any sound plays along with the picture.
++    bool audio = !mpctx->ao_chain || mpctx->audio_status == STATUS_EOF || nav->still_until;
++    if (!st->still_counted_at && nav->still_until && video && !mpctx->paused) {
++        // From the last picture to where the playlist ends.
++        double pts = mpctx->playback_pts;
++        if (st->still_left <= 0)
++            st->still_left = pts == MP_NOPTS_VALUE ? 0 : nav->still_until - pts;
++        MP_VERBOSE(s, "last picture at %f, %f s left\n", pts, st->still_left);
++    }
+     if (st->still_counted_at)
+         st->still_left -= now - st->still_counted_at;
+     st->still_counted_at = 0;
+@@ -697,7 +707,8 @@ static void update_timed_still(struct MPContext *mpctx, struct stream *s,
+         mp_set_timeout(mpctx, st->still_left);
+         return;
+     }
+-    MP_VERBOSE(s, "timed still over (%d s)\n", nav->still_time);
++    MP_VERBOSE(s, "timed still over (%f s)\n",
++               nav->still_until ? nav->still_until : nav->still_time);
+     st->still_counting = false;
+     struct stream_nav_cmd cmd = {.action = STREAM_NAV_STILL_DONE};
+     stream_control(s, STREAM_CTRL_NAV_CMD, &cmd);
+@@ -721,6 +732,12 @@ void disc_nav_update(struct MPContext *mpctx)
+     if (s && still != mpctx->disc_nav_still_frame)
+         MP_VERBOSE(s, "still_frame %d->%d\n",
+                    mpctx->disc_nav_still_frame, still);
++    if (still != mpctx->disc_nav_still_frame) {
++        mp_notify_property(mpctx, "disc-still");
++        // The disc goes on from here, which takes it a moment.
++        if (!still)
++            st->jump_until = now + 5.0;
++    }
+     mpctx->disc_nav_still_frame = still;
+ 
+     // A jump (button activation, title change) or a boundary still being
+diff --git a/stream/stream.h b/stream/stream.h
+index 757e535..cdbb945 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -156,7 +156,7 @@ enum stream_nav_action {
+     STREAM_NAV_KEY_BLUE,
+     STREAM_NAV_MOUSE_MOVE,     // mouse moved; .x,.y are video-space coords
+     STREAM_NAV_MOUSE_CLICK,    // mouse button activated at .x,.y
+-    STREAM_NAV_STILL_DONE,     // DVD: a timed still was shown long enough
++    STREAM_NAV_STILL_DONE,     // a timed still was shown long enough
+ };
+ 
+ struct stream_nav_cmd {
+@@ -209,6 +209,7 @@ struct stream_nav_state {
+     bool menu_in_title;      // ...and it is a title with buttons (DVD only)
+     bool still_active;       // holding a still frame
+     int  still_time;         // ...for this many seconds, 0 without end
++    double still_until;      // ...or up to this playback time, 0 if not so
+     int  src_w, src_h;       // dimensions of the coordinate space mouse uses
+     struct mp_dvdnav_highlight hl; // focused button highlight (DVD only)
+     uint32_t change_id; // Bumped whenever any of the above changes
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index 0230d50..6a37e02 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -173,6 +173,9 @@ struct bluray_priv_s {
+     bool data_delivered;             // any byte returned from fill_buffer yet
+     bool still_active;               // holding an indefinite still.
+     bool menu_open;                  // HDMV menu, its buttons may be invisible
++    double tail_until;               // see bd_sparse_end(), 0 when not holding
++    uint64_t tail_pos;               // bd_tell() then
++    bool tail_done;                  // held once for this playlist
+     bool still_menu;                 // stills with a menu: the video shows it
+     uint64_t next_read_pos;          // expected bd_tell() of the next read
+     bool read_pos_known;             // next_read_pos is valid
+@@ -511,6 +514,21 @@ static void bd_record_segment(struct bluray_priv_s *b, int64_t pos)
+     MP_TARRAY_APPEND(b, b->segs, b->num_segs, seg);
+ }
+ 
++// A warning is often a single picture with a playlist that lasts 10 seconds.
++// It's read at once, and the disc's program would go on to the next one right
++// away. Tell when the playlist that was just read to its end is like that
++// (under 4 Mbit/s), and how long it lasts: its last picture stays till then.
++static double bd_sparse_end(const struct bluray_priv_s *b)
++{
++    const BLURAY_TITLE_INFO *ti = b->title_info;
++    if (!b->hdmv_mode || b->tail_done || !ti)
++        return 0;
++    double len = BD_TIME_TO_S(ti->duration), bytes = 0;
++    for (unsigned n = 0; n < ti->clip_count; n++)
++        bytes += ti->clips[n].pkt_count * 192.0;
++    return len > 0.5 && bytes < len * 500000 ? len : 0;
++}
++
+ static enum pl_color_system bd_overlay_csp(struct bluray_priv_s *priv)
+ {
+     const BLURAY_CLIP_INFO *ci = bd_current_clip(priv);
+@@ -884,6 +902,18 @@ static int bluray_stream_fill_buffer(stream_t *s, void *buf, int len)
+     if (resync_owed)
+         return 0;
+ 
++    // The disc's program runs only on reads: don't, till the last picture was
++    // shown for its time, or something moved the position.
++    mp_mutex_lock(&b->overlay_lock);
++    if (b->tail_until && bd_tell(b->bd) != b->tail_pos) {
++        b->tail_until = 0;
++        b->still_active = false;
++    }
++    bool tail = b->tail_until > 0;
++    mp_mutex_unlock(&b->overlay_lock);
++    if (tail)
++        return 0;
++
+     int idle_reads = 0;
+     bool hopped = false;
+     while (!mp_cancel_test(s->cancel)) {
+@@ -949,6 +979,15 @@ static int bluray_stream_fill_buffer(stream_t *s, void *buf, int len)
+             mp_mutex_lock(&b->overlay_lock);
+             b->still_active = false;
+             b->clip_open = false;
++            b->tail_until = bd_sparse_end(b);
++            if (b->tail_until) {
++                b->tail_pos = bd_tell(b->bd);
++                b->tail_done = true;
++                b->still_active = true;
++                MP_VERBOSE(s, "end of a sparse playlist, holding it up to %f\n", b->tail_until);
++                mp_mutex_unlock(&b->overlay_lock);
++                return 0;
++            }
+             mp_mutex_unlock(&b->overlay_lock);
+             stalled = true;
+             break;
+@@ -1018,6 +1057,7 @@ static int bluray_stream_fill_buffer(stream_t *s, void *buf, int len)
+             b->seg_pending = true;
+             b->clip_open = true;
+             b->still_menu = false;
++            b->tail_done = false;
+             if (b->hdmv_mode) {
+                 b->discontinuity_id++;
+                 disc_io_moved(b->io);
+@@ -1578,6 +1618,17 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+             return STREAM_UNSUPPORTED;
+         struct stream_nav_cmd *nav = arg;
+         uint32_t key = BD_VK_NONE;
++        if (nav->action != STREAM_NAV_MOUSE_MOVE) {
++            // The viewer goes on, or the time is over.
++            mp_mutex_lock(&b->overlay_lock);
++            if (b->tail_until) {
++                b->tail_until = 0;
++                b->still_active = false;
++            }
++            mp_mutex_unlock(&b->overlay_lock);
++        }
++        if (nav->action == STREAM_NAV_STILL_DONE)
++            return STREAM_OK;
+         switch (nav->action) {
+         case STREAM_NAV_UP:
+             key = BD_VK_UP;
+@@ -1720,6 +1771,7 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+                 memcpy(st->badge, b->ig.visible ? b->ig.box : b->pg.box, sizeof(st->badge));
+             st->menu_has_buttons = st->menu_active;
+             st->still_active = b->still_active;
++            st->still_until = b->tail_until;
+             st->program_running = b->bdj_title && !b->bdj_failed;
+             st->src_w = MPMAX(b->ig.disp_w, b->pg.disp_w);
+             st->src_h = MPMAX(b->ig.disp_h, b->pg.disp_h);
+-- 
+2.54.0.windows.1
+

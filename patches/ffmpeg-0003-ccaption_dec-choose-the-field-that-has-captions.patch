@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "mb." <209380984+embe-mb@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:00:00 +0000
+Subject: [PATCH] avcodec/ccaption_dec: choose the field that has captions
+
+With data_field=auto the decoder took the field of the very first pair it was
+given, even an empty one. On DVDs whose caption blocks start with the even
+field (caption_odd_field_first=0) that pair is padding, so every caption, in
+the odd field, was then skipped. Choose the field by the first valid caption
+code or text instead.
+---
+diff --git a/libavcodec/ccaption_dec.c b/libavcodec/ccaption_dec.c
+--- a/libavcodec/ccaption_dec.c
++++ b/libavcodec/ccaption_dec.c
+@@ -869,12 +869,18 @@
+     for (i = 0; i < len; i += 3) {
+         uint8_t hi, cc_type = bptr[i] & 1;
+ 
+-        if (ctx->data_field < 0)
+-            ctx->data_field = cc_type;
+-
+         if (validate_cc_data_pair(bptr + i, &hi))
+             continue;
+ 
++        /* Choose the field by the first caption code or text, not by padding
++         * or by extended data services (0x01-0x0f): a DVD whose blocks start
++         * with the even field has empty pairs of it before the captions. */
++        if (ctx->data_field < 0) {
++            if ((hi & 0x7f) < 0x10 || (hi & 0x7f) == 0x7f)
++                continue;
++            ctx->data_field = cc_type;
++        }
++
+         if (cc_type != ctx->data_field)
+             continue;
+ 

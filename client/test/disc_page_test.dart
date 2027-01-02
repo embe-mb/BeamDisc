@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:beamdisc/api.dart';
 import 'package:beamdisc/disc_structure.dart';
 import 'package:beamdisc/screens/disc_page.dart';
+import 'package:beamdisc/settings.dart';
 import 'package:beamdisc/titles.dart';
 import 'package:beamdisc/widgets/tech_badges.dart';
 import 'package:flutter/material.dart';
@@ -164,5 +165,31 @@ void main() {
     expect(find.text('Authentic Play'), findsNWidgets(2));
     expect(find.text('Fast Play'), findsNWidgets(2));
     expect(find.text('About Disc 1'), findsOneWidget);
+  });
+
+  testWidgets('a Video CD without menus has one Play button', (tester) async {
+    final v = Disc.fromJson({
+      'id': 'v', 'title': 'A Video CD', 'library': 0, 'path': 'A Video CD/x.cue', 'source': 'iso', 'kind': 'vcd',
+      'size': 1, 'added': 0, 'image': 'i', 'set': null, 'meta': <String, dynamic>{},
+    });
+    DiscStructure made(String menu) => DiscStructure.fromJson({
+      'kind': 'vcd', 'menu': false, 'top_menu': menu, 'main_title': 1, 'disc': 'VCD 2.0', 'lines': '240p',
+      'titles': [{'n': 1, 'seconds': 2639, 'class': 'main', 'aspect': '4:3', 'standard': 'NTSC'}],
+    });
+    await tester.pumpWidget(MaterialApp(home: DiscPage(api: _ReadApi(made('')), title: groupTitles([v]).single, ui: UiMode.tv)));
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Play'), findsOneWidget);
+    expect(find.text('Authentic Play'), findsNothing);
+    expect(find.text('Fast Play'), findsNothing);
+    expect(find.text('BIN/CUE image'), findsOneWidget);
+    expect(find.text('VIDEO CD'), findsOneWidget);
+    // With them, both kinds, in every layout.
+    for (final ui in [UiMode.desktop, UiMode.mobile, UiMode.tv]) {
+      await tester.pumpWidget(MaterialApp(
+          home: DiscPage(key: UniqueKey(), api: _ReadApi(made('pbc')), title: groupTitles([v]).single, ui: ui)));
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Authentic Play'), findsOneWidget);
+      expect(find.text('Fast Play'), findsOneWidget);
+    }
   });
 }

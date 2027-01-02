@@ -6,6 +6,8 @@ import 'package:media_kit/media_kit.dart';
 
 import 'api.dart';
 import 'dev_env.dart';
+import 'input/arrow_focus.dart';
+import 'input/focus_glow.dart';
 import 'input/gamepad.dart';
 import 'licenses.dart';
 import 'screens/connect.dart';
@@ -70,6 +72,15 @@ String? _bundledLibmpv() {
   return f.existsSync() ? f.path : null;
 }
 
+bool _tvFocused(Set<WidgetState> s) =>
+    s.contains(WidgetState.focused) && !s.contains(WidgetState.disabled) && UiScale.mode.value == UiMode.tv;
+
+final _tvButton = ButtonStyle(
+  backgroundColor: WidgetStateProperty.resolveWith((s) => _tvFocused(s) ? Colors.white : null),
+  foregroundColor: WidgetStateProperty.resolveWith((s) => _tvFocused(s) ? Colors.black : null),
+  iconColor: WidgetStateProperty.resolveWith((s) => _tvFocused(s) ? Colors.black : null),
+);
+
 class BeamDiscApp extends StatelessWidget {
   const BeamDiscApp({super.key, this.saved});
   final SavedServer? saved;
@@ -83,13 +94,25 @@ class BeamDiscApp extends StatelessWidget {
     return MaterialApp(
       title: 'BeamDisc',
       debugShowCheckedModeBanner: false,
-      builder: (context, child) => UiScale(child: child ?? const SizedBox.shrink()),
+      builder: (context, child) => PointerHider(
+          child: ArrowsLeaveText(child: CenteredFocus(child: UiScale(child: FocusGlow(child: child ?? const SizedBox.shrink()))))),
       theme: ThemeData(
         colorScheme: scheme,
         scaffoldBackgroundColor: const Color(0xFF0E1014),
         useMaterial3: true,
         // Big, clear focus rings: the app is also driven by TV remotes.
         focusColor: scheme.primary.withValues(alpha: 0.35),
+        // On a TV, the button the remote is on turns white, like the player's
+        // side menu: a tint was too faint to see from across the room.
+        filledButtonTheme: FilledButtonThemeData(style: _tvButton),
+        textButtonTheme: TextButtonThemeData(style: _tvButton),
+        outlinedButtonTheme: OutlinedButtonThemeData(style: _tvButton),
+        // (A ring here: some icons have a colour of their own.)
+        iconButtonTheme: IconButtonThemeData(
+          style: ButtonStyle(
+              side: WidgetStateProperty.resolveWith(
+                  (s) => _tvFocused(s) ? const BorderSide(color: Colors.white, width: 3) : null)),
+        ),
         // Pages fade into each other on every platform.
         pageTransitionsTheme: PageTransitionsTheme(builders: {
           for (final p in TargetPlatform.values) p: const FadePageTransitions(),

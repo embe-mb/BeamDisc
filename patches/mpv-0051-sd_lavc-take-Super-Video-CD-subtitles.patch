@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Fri, 1 Jan 2027 16:47:46 -0600
+Subject: [PATCH 51/52] sd_lavc: take Super Video CD subtitles
+
+---
+ sub/sd_lavc.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/sub/sd_lavc.c b/sub/sd_lavc.c
+index 49126d1..c7e8b46 100644
+--- a/sub/sd_lavc.c
++++ b/sub/sd_lavc.c
+@@ -103,7 +103,9 @@ static int init(struct sd *sd)
+     case AV_CODEC_ID_ARIB_CAPTION:
+         break;
+     default:
+-        return -1;
++        // (By name: FFmpeg itself doesn't have this one.)
++        if (strcmp(sd->codec->codec, "svcd_subtitle") != 0)
++            return -1;
+     }
+ 
+     struct sd_lavc_priv *priv = talloc_zero(NULL, struct sd_lavc_priv);
+-- 
+2.54.0.windows.1
+

@@ -1,4 +1,4 @@
-//! Converts a Blu-ray's film to a smaller picture while it's being watched,
+//! Converts a Blu-ray's or HD DVD's film to a smaller picture while it's being watched,
 //! for connections too slow for the disc itself.
 //!
 //! A separate program does the work on the graphics card (build/ffmpeg): the
@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::hddvd::HdDvd;
 use crate::structure::{be16, be32, u8at, Track};
 
 /// Seconds of film in one piece.
@@ -205,6 +206,9 @@ pub struct Ask {
 struct Film {
     disc: PathBuf,
     iso: bool,
+    /// An HD DVD, and the title's number: its film is one stream, which is
+    /// one clip here.
+    hd: Option<(Arc<HdDvd>, u32)>,
     clips: Vec<Clip>,
     pieces: Vec<Piece>,
     /// Video, sound, and the subtitles if wanted.
@@ -214,6 +218,8 @@ struct Film {
     surround: bool,
     rate: u32,
     uhd: bool,
+    /// An HD DVD's film whose pictures are to be 24 a second, evenly.
+    film24: bool,
     /// Where the chapters start, in seconds.
     chapters: Vec<f64>,
     /// What can be chosen from, and what was.
@@ -242,6 +248,32 @@ fn chapters(b: &[u8], items: &[(String, u32, u32)]) -> Vec<f64> {
 }
 
 impl Film {
+    /// Its sound and subtitles go by the numbers of their streams.
+    fn open_hd(disc: &Path, iso: bool, hd: Arc<HdDvd>, ask: &Ask) -> Result<Film, &'static str> {
+        const BAD: &str = "this title can't be converted";
+        let t = hd.title(ask.title).ok_or("no such title")?;
+        let tracks = |v: &[crate::hddvd::Sound]| v.iter().map(|s| Track { lang: s.lang.clone(), codec: s.codec.into(), pid: s.id, ..Track::default() }).collect::<Vec<_>>();
+        let (audio, subs) = (tracks(&t.audio), tracks(&t.subs));
+        let stream = |pid| Stream { pid, coding: 0 };
+        let mut streams = vec![stream(0)];
+        if !audio.is_empty() {
+            streams.push(stream(audio.iter().find(|a| ask.audio.is_none_or(|p| p == a.pid)).ok_or("no such sound track")?.pid));
+        }
+        if let Some(p) = ask.sub {
+            streams.push(stream(subs.iter().find(|s| s.pid == p).ok_or("no such subtitles")?.pid));
+        }
+        // Its clock starts a second in (hddvd.rs).
+        let ticks = t.seconds * TICKS as f64;
+        if !(1.0..(u32::MAX - 2 * TICKS) as f64).contains(&ticks) {
+            return Err(BAD);
+        }
+        let clips = vec![Clip { name: String::new(), start: TICKS, end: TICKS + ticks as u32 }];
+        let pieces = pieces(&clips).ok_or(BAD)?;
+        let chapters = t.chapters.iter().map(|c| c.0).collect();
+        let film24 = crate::hddvd::Source::new(hd.clone(), ask.title).ok().flatten().and_then(|s| s.is_film().ok()).unwrap_or(false);
+        Ok(Film { disc: disc.to_path_buf(), iso, clips, pieces, streams, format: 0, surround: true, rate: ask.rate, uhd: false, film24, chapters, audio, subs, hd: Some((hd, ask.title)) })
+    }
+
     fn open(disc: &Path, iso: bool, ask: &Ask) -> Result<Film, &'static str> {
         const BAD: &str = "this title can't be converted";
         let fs = crate::discfs::open(disc, iso).map_err(|_| "the disc can't be read")?;
@@ -273,7 +305,7 @@ impl Film {
         let audio = t.audio.into_iter().filter(|a| a.pid != 0).collect();
         let clips: Vec<Clip> = items.into_iter().map(|(name, start, end)| Clip { name, start, end }).collect();
         let pieces = pieces(&clips).ok_or(BAD)?;
-        Ok(Film { disc: disc.to_path_buf(), iso, clips, pieces, streams, format: v.format, surround, rate: ask.rate, uhd: v.coding == 0x24, chapters, audio, subs })
+        Ok(Film { disc: disc.to_path_buf(), iso, clips, pieces, streams, format: v.format, surround, rate: ask.rate, uhd: v.coding == 0x24, film24: false, chapters, audio, subs, hd: None })
     }
 
     fn seconds(&self) -> f64 {
@@ -302,33 +334,49 @@ impl Film {
         // Never larger than the disc's own picture. Standard definition keeps
         // its size: its pixels aren't square.
         let size = match self.format >> 4 {
+            _ if self.hd.is_some() => format!("'min({width},iw)':'min({height},ih)'"),
             4 | 6 | 8 => format!("{width}:{height}"),
             5 => "1280:720".into(),
             _ => "iw:ih".into(),
         };
-        let even = if matches!(self.format >> 4, 1 | 2 | 4) { "bwdif_cuda=send_frame," } else { "" };
+        let even = if self.film24 {
+            ""
+        } else if self.hd.is_some() {
+            // Its tables don't say: only frames marked as interlaced.
+            "bwdif_cuda=send_frame:auto:interlaced,"
+        } else if matches!(self.format >> 4, 1 | 2 | 4) { "bwdif_cuda=send_frame," } else { "" };
         let format = if self.uhd { "p010le" } else { "yuv420p" };
         // Room for the packets around picture and sound.
         let bits = format!("{}k", self.rate * 940 - sound);
         let mut a: Vec<String> = Vec::new();
         let mut add = |s: &str| a.extend(s.split(' ').map(String::from));
-        add("-hide_banner -loglevel error -nostdin -y -copyts -hwaccel cuda -hwaccel_output_format cuda -protocol_whitelist file,pipe -f mpegts -i pipe:0");
+        add("-hide_banner -loglevel error -nostdin -y -copyts -hwaccel cuda -hwaccel_output_format cuda -protocol_whitelist file,pipe -f");
+        add(if self.hd.is_some() { "mpeg" } else { "mpegts" });
+        add("-i pipe:0");
         add(&format!("-ss {:.6} -t {left:.6} -map 0:v:0", p.at as f64 / TICKS as f64));
         if self.streams.len() > 1 {
             add("-map 0:a:0?");
         }
         if self.streams.len() > 2 {
-            add("-map 0:s:0? -c:s copy");
+            // An HD DVD's subtitles are like a DVD's: as pictures of a kind
+            // that a transport stream can carry.
+            add(if self.hd.is_some() { "-map 0:s:0? -c:s dvbsub -s:s 1920x1080" } else { "-map 0:s:0? -c:s copy" });
         }
         add(&format!("-vf {even}scale_cuda={size}:interp_algo=lanczos:format={format}"));
         add(if self.uhd { "-c:v hevc_nvenc -profile:v main10" } else { "-c:v h264_nvenc -profile:v high" });
         add(&format!("-preset p4 -tune hq -rc cbr -b:v {bits} -maxrate {bits} -bufsize {bits} -spatial-aq 1 -rc-lookahead 20 -bf 3"));
+        if self.film24 {
+            add("-r 24000/1001 -fps_mode cfr");
+        }
         add(&format!("-forced-idr 1 -force_key_frames expr:gte(t,n_forced*{PIECE})"));
         // Nothing is made up: stereo stays stereo.
-        add(&format!("-c:a ac3 -b:a {sound}k -ac {}", if surround && self.surround { 6 } else { 2 }));
+        add(&format!("-c:a ac3 -b:a {sound}k"));
+        if !(surround && self.hd.is_some()) {
+            add(&format!("-ac {}", if surround && self.surround { 6 } else { 2 }));
+        }
         add(&format!("-output_ts_offset {:.6} -muxdelay 0 -muxpreload 0 -flush_packets 1 -max_muxing_queue_size 2048", p.film as f64 / TICKS as f64 + START));
         // The m2ts kind of stream: players know Blu-ray subtitles only in it.
-        add(&format!("-f segment -segment_time {PIECE} -segment_format mpegts -segment_format_options mpegts_m2ts_mode=1 -segment_start_number {n} %d.ts"));
+        add(&format!("-f segment -segment_time {PIECE} -segment_format mpegts -segment_format_options mpegts_m2ts_mode={} -segment_start_number {n} %d.ts", self.hd.is_none() as u8));
         a
     }
 }
@@ -479,6 +527,22 @@ impl Session {
         let bad = || io::Error::from(io::ErrorKind::InvalidData);
         let p = self.film.pieces[n];
         let clip = &self.film.clips[p.clip];
+        if let Some((hd, title)) = &self.film.hd {
+            let ids: Vec<u16> = self.film.streams[1..].iter().map(|s| s.pid).collect();
+            let s = crate::hddvd::Source::new(hd.clone(), *title)?.ok_or_else(bad)?;
+            out.write_all(&s.front(&ids))?;
+            // Pictures are due up to a second early, and can be started from
+            // every half a second or so.
+            let mut pack = s.start_at((p.at - clip.start) as f64 / TICKS as f64 - 3.0)?;
+            let (mut keep, mut newest, mut more) = (Vec::new(), n, true);
+            while more && self.may_go_on(&mut newest, end, stop) {
+                keep.clear();
+                more = s.packs(pack, 512, &ids, &mut keep)?;
+                out.write_all(&keep)?;
+                pack += 512;
+            }
+            return Ok(());
+        }
         let disc = crate::discfs::open(&self.film.disc, self.film.iso)?;
         let info = format!("{}.clpi", clip.name);
         let read = |path: &[&str]| disc.read(path, MAX_CLPI).ok().flatten().and_then(|b| entry_points(&b, self.film.streams[0].pid));
@@ -494,17 +558,8 @@ impl Session {
         let (mut raw, mut keep) = (Vec::new(), Vec::new());
         let mut newest = n;
         while group < last {
-            loop {
-                if stop.load(Ordering::SeqCst) {
-                    return Ok(());
-                }
-                while newest + 1 < end && self.file(newest + 1).exists() {
-                    newest += 1;
-                }
-                if newest <= self.want.load(Ordering::SeqCst) + AHEAD {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
+            if !self.may_go_on(&mut newest, end, stop) {
+                return Ok(());
             }
             let which: Vec<u64> = (group * 3..(group + GROUPS).min(last) * 3).collect();
             raw.clear();
@@ -524,6 +579,22 @@ impl Session {
             group += GROUPS;
         }
         Ok(())
+    }
+
+    /// Wait until the player is close enough to the `newest` piece. False: stop.
+    fn may_go_on(&self, newest: &mut usize, end: usize, stop: &AtomicBool) -> bool {
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            while *newest + 1 < end && self.file(*newest + 1).exists() {
+                *newest += 1;
+            }
+            if *newest <= self.want.load(Ordering::SeqCst) + AHEAD {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Whether piece `n` is all there. Some(false): still being made. None:
@@ -744,10 +815,10 @@ impl Converter {
     fn try_out(&self, uhd: bool) -> bool {
         let Some(p) = &self.program else { return false };
         let film = Film {
-            disc: PathBuf::new(), iso: false,
+            disc: PathBuf::new(), iso: false, hd: None,
             clips: vec![Clip { name: String::new(), start: 0, end: TICKS }],
             pieces: vec![Piece { clip: 0, at: 0, len: TICKS, film: 0 }],
-            streams: vec![Stream { pid: 0, coding: 0 }], format: 0x51, surround: false, rate: 2, uhd,
+            streams: vec![Stream { pid: 0, coding: 0 }], format: 0x51, surround: false, rate: 2, uhd, film24: false,
             chapters: vec![], audio: vec![], subs: vec![],
         };
         let mut a = film.arguments(0);
@@ -777,13 +848,16 @@ impl Converter {
     }
 
     /// Start converting a film for a viewer. The one this app had ends.
-    pub fn open(&self, user: &str, player: &str, disc_id: &str, disc: &Path, iso: bool, ask: &Ask) -> Result<Arc<Session>, Refused> {
+    pub fn open(&self, user: &str, player: &str, disc_id: &str, disc: &Path, iso: bool, hd: Option<Arc<HdDvd>>, ask: &Ask) -> Result<Arc<Session>, Refused> {
         let can = self.can();
         let Some(program) = self.program.clone().filter(|_| can.hd) else { return Err(Refused::Unable) };
         if !RATES.contains(&ask.rate) {
             return Err(Refused::Bad("no such quality"));
         }
-        let film = Film::open(disc, iso, ask).map_err(Refused::Bad)?;
+        let film = match hd {
+            Some(h) => Film::open_hd(disc, iso, h, ask),
+            None => Film::open(disc, iso, ask),
+        }.map_err(Refused::Bad)?;
         if film.uhd && !can.uhd {
             return Err(Refused::Unable);
         }
@@ -989,8 +1063,8 @@ mod tests {
     #[test]
     fn choices() {
         let film = |rate, format, uhd| Film {
-            disc: PathBuf::new(), iso: false, clips: vec![clip("00001", 45_000, 10.0)], pieces: pieces(&[clip("00001", 45_000, 10.0)]).unwrap(),
-            streams: vec![Stream { pid: 1, coding: 0x1B }, Stream { pid: 2, coding: 0x81 }], format, surround: true, rate, uhd,
+            disc: PathBuf::new(), iso: false, hd: None, clips: vec![clip("00001", 45_000, 10.0)], pieces: pieces(&[clip("00001", 45_000, 10.0)]).unwrap(),
+            streams: vec![Stream { pid: 1, coding: 0x1B }, Stream { pid: 2, coding: 0x81 }], format, surround: true, rate, uhd, film24: false,
             chapters: vec![], audio: vec![], subs: vec![],
         };
         let a = |f: &Film, n| f.arguments(n).join(" ");
@@ -1001,6 +1075,7 @@ mod tests {
         assert!(s.contains("bwdif_cuda=send_frame,scale_cuda=1280:720") && s.contains("h264_nvenc") && s.contains("-ac 2") && !s.contains("0:s:0"), "{s}");
         assert!(a(&film(10, 0x51, false), 0).contains("scale_cuda=1280:720"));
         assert!(a(&film(10, 0x13, false), 0).contains("scale_cuda=iw:ih"));
+        assert!(s.contains("-f mpegts -i pipe:0") && s.contains("mpegts_m2ts_mode=1"), "{s}");
         assert_eq!(film(2, 0x61, false).playlist().matches(".ts").count(), 4);
         for r in RATES {
             assert!(shape(r).2 < r * 940);

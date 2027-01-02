@@ -45,9 +45,12 @@ build libdvdread "$SRC/libsrc/libdvdread-7.1.1" -Dlibdvdcss=disabled -Denable_do
 # libdvdnav with the stream-callback fix (patches/libdvdnav-0001-*).
 build libdvdnav "$SRC/libsrc/libdvdnav" -Denable_docs=false -Denable_examples=false
 
+# edge264-mvc, linked into libmpv: 3D Blu-rays.
+bash "$OUT/build_edge264mvc.sh" "$SRC/libsrc/edge264-mvc" "$WORK" "$PREFIX"
+
 # mpv with the http(s) disc image patch: only libmpv, the player isn't needed.
 build mpv "$SRC/mpv-src" -Dlibmpv=true -Dcplayer=false -Dtests=false \
-  -Ddvdnav=enabled -Dlibbluray=enabled -Ddvda=enabled -Dlibcurl=auto \
+  -Ddvdnav=enabled -Dlibbluray=enabled -Dedge264mvc=enabled -Ddvda=enabled -Dlibcurl=auto \
   -Dlua=disabled -Djavascript=disabled -Dmanpage-build=disabled -Dhtml-build=disabled -Dpdf-build=disabled
 
 grep -E "dvdnav|libbluray|dvda|curl|libarchive|gl|d3d11" "$WORK/mpv/meson-logs/meson-log.txt" | grep -E "^ *(dvdnav|libbluray|dvda|libcurl|gl|d3d11) *:? *(YES|NO|true|false)" | head

@@ -1,0 +1,810 @@
+read text subtitles for the player to draw
+
+A disc can carry subtitles as text with fonts of its own, each in a separate
+file. libbluray could only draw them itself, without smooth edges or outlines.
+bd_get_text_subtitle() gives the lines of one clip as ASS events with the looks
+and the place that the disc asks for, and the fonts they use.
+
+Also check the size of a preloaded clip after it is known, and only read whole
+units of it.
+
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index 48dc4d0..d6b762a 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -45,6 +45,8 @@
+ #include "hdmv/hdmv_vm.h"
+ #include "hdmv/mobj_parse.h"
+ #include "decoders/graphics_controller.h"
++#include "decoders/graphics_processor.h"
++#include "decoders/textst_ass.h"
+ #include "decoders/hdmv_pids.h"
+ #include "decoders/m2ts_filter.h"
+ #include "decoders/overlay.h"
+@@ -859,12 +861,15 @@ static int _preload_m2ts(BLURAY *bd, BD_PRELOAD *p)
+     memset(&st, 0, sizeof(st));
+     st.clip = p->clip;
+ 
+-    if (st.clip_size > PRELOAD_SIZE_LIMIT) {
+-        BD_DEBUG(DBG_BLURAY|DBG_CRIT, "_preload_m2ts(): too large clip (%" PRId64 ")\n", st.clip_size);
++    if (!_open_m2ts(bd, &st)) {
+         return 0;
+     }
+ 
+-    if (!_open_m2ts(bd, &st)) {
++    /* (the size is only known now) whole units, as they are read below */
++    st.clip_size -= st.clip_size % 6144;
++    if (st.clip_size > PRELOAD_SIZE_LIMIT || !st.clip_size) {
++        BD_DEBUG(DBG_BLURAY|DBG_CRIT, "_preload_m2ts(): too large or empty clip (%" PRId64 ")\n", st.clip_size);
++        _close_m2ts(&st);
+         return 0;
+     }
+ 
+@@ -3098,6 +3103,233 @@ unsigned bd_get_pip_placements(BLURAY *bd, uint32_t playlist, BLURAY_PIP_PLACEME
+     return count;
+ }
+ 
++/*
++ * text subtitles
++ */
++
++#define TEXT_SUBTITLE_SIZE_LIMIT  (32*1024*1024)
++#define TEXT_FONT_SIZE_LIMIT      (64*1024*1024)
++#define TEXT_FONT_COUNT_LIMIT     32
++
++void bd_free_text_subtitle(BLURAY_TEXT_SUBTITLE *sub)
++{
++    unsigned ii;
++
++    if (sub) {
++        for (ii = 0; ii < sub->event_count; ii++) {
++            X_FREE(sub->events[ii].text);
++        }
++        for (ii = 0; ii < sub->font_count; ii++) {
++            X_FREE(sub->fonts[ii].data);
++        }
++        X_FREE(sub->events);
++        X_FREE(sub->fonts);
++        X_FREE(sub);
++    }
++}
++
++static int _text_event_cmp(const void *a, const void *b)
++{
++    const BLURAY_TEXT_EVENT *x = a, *y = b;
++    return x->start < y->start ? -1 : x->start > y->start;
++}
++
++static void _video_frame_size(const MPLS_STN *stn, unsigned *w, unsigned *h, int *bt601)
++{
++    *w = 1920;
++    *h = 1080;
++    *bt601 = 0;
++    switch (stn->num_video ? stn->video[0].format : 0) {
++        case BLURAY_VIDEO_FORMAT_480I:
++        case BLURAY_VIDEO_FORMAT_480P:
++            *w = 720; *h = 480; *bt601 = 1;
++            break;
++        case BLURAY_VIDEO_FORMAT_576I:
++        case BLURAY_VIDEO_FORMAT_576P:
++            *w = 720; *h = 576; *bt601 = 1;
++            break;
++        case BLURAY_VIDEO_FORMAT_720P:
++            *w = 1280; *h = 720;
++            break;
++        case BLURAY_VIDEO_FORMAT_2160P:
++            *w = 3840; *h = 2160;
++            break;
++        default:
++            break;
++    }
++}
++
++static void _add_text_event(BLURAY_TEXT_SUBTITLE *sub, uint64_t start, uint64_t end,
++                            int layer, int forced, char *event)
++{
++    char *text = event ? str_printf("%d,Default,%s,%s", layer, forced ? "forced" : "", event) : NULL;
++
++    X_FREE(event);
++    if (text) {
++        sub->events[sub->event_count].start = start;
++        sub->events[sub->event_count].end   = end;
++        sub->events[sub->event_count].text  = text;
++        sub->event_count++;
++    }
++}
++
++static BLURAY_TEXT_SUBTITLE *_read_text_subtitle(BLURAY *bd, const NAV_TITLE *title, unsigned clip, unsigned stream)
++{
++    const MPLS_PL       *pl = title->pl;
++    const MPLS_STREAM   *s;
++    const MPLS_SUB      *path;
++    const NAV_CLIP      *nav_clip, *main_clip, *sync_clip;
++    const MPLS_SUB_PI   *item;
++    BLURAY_TEXT_SUBTITLE *sub = NULL;
++    TEXTST_ASS_FONT      fonts[TEXT_FONT_COUNT_LIMIT];
++    GRAPHICS_PROCESSOR  *gp;
++    PG_DISPLAY_SET      *set = NULL;
++    BD_PRELOAD           data;
++    unsigned             ii, jj, kk, w, h, count;
++    int                  best = -1, bt601;
++    int64_t              offset, from, to;
++
++    if (clip >= pl->list_count || clip >= title->clip_list.count ||
++        stream >= pl->play_item[clip].stn.num_pg) {
++        return NULL;
++    }
++    s = &pl->play_item[clip].stn.pg[stream];
++    if (s->coding_type != BLURAY_STREAM_TYPE_SUB_TEXT || s->stream_type != 2 ||
++        s->subpath_id >= pl->sub_count || s->subpath_id >= title->sub_path_count) {
++        return NULL;
++    }
++    if (s->char_code != BLURAY_TEXT_CHAR_CODE_UTF8 && s->char_code != BLURAY_TEXT_CHAR_CODE_UTF16BE) {
++        BD_DEBUG(DBG_BLURAY | DBG_CRIT, "text subtitle: character code %d not supported\n", s->char_code);
++        return NULL;
++    }
++
++    /* the file that runs with this clip: started with it, or with one before */
++    path = &pl->sub_path[s->subpath_id];
++    for (ii = 0; ii < path->sub_playitem_count && ii < title->sub_path[s->subpath_id].clip_list.count; ii++) {
++        unsigned at = path->sub_play_item[ii].sync_play_item_id;
++        if (at <= clip && (best < 0 || at >= path->sub_play_item[best].sync_play_item_id)) {
++            best = (int)ii;
++        }
++    }
++    if (best < 0) {
++        return NULL;
++    }
++    item      = &path->sub_play_item[best];
++    nav_clip  = &title->sub_path[s->subpath_id].clip_list.clip[best];
++    main_clip = &title->clip_list.clip[clip];
++    sync_clip = &title->clip_list.clip[item->sync_play_item_id];
++
++    /* its timestamps to playlist time */
++    from   = (int64_t)main_clip->title_time * 2;
++    to     = from + (int64_t)main_clip->duration * 2;
++    offset = 2 * ((int64_t)sync_clip->title_time + item->sync_pts - sync_clip->in_time - item->in_time);
++
++    memset(&data, 0, sizeof(data));
++    data.clip = nav_clip;
++    if (!_preload_m2ts(bd, &data)) {
++        return NULL;
++    }
++    gp = data.clip_size <= TEXT_SUBTITLE_SIZE_LIMIT ? graphics_processor_init() : NULL;
++    if (gp) {
++        graphics_processor_decode_ts(gp, &set, s->pid, data.buf, (unsigned)(data.clip_size / 6144), -1);
++        graphics_processor_free(&gp);
++    }
++    _close_preload(&data);
++
++    if (!set || !set->style || !set->num_dialog) {
++        pg_display_set_free(&set);
++        return NULL;
++    }
++
++    /* up to two regions a dialog, and their backgrounds */
++    sub = calloc(1, sizeof(*sub));
++    if (sub) {
++        sub->events = calloc(4 * (size_t)set->num_dialog, sizeof(*sub->events));
++        sub->fonts  = calloc(TEXT_FONT_COUNT_LIMIT, sizeof(*sub->fonts));
++    }
++    if (!sub || !sub->events || !sub->fonts) {
++        bd_free_text_subtitle(sub);
++        pg_display_set_free(&set);
++        return NULL;
++    }
++
++    /* fonts are referred to by number: keep the place of one that's missing */
++    memset(fonts, 0, sizeof(fonts));
++    count = 0;
++    if (nav_clip->cl) {
++        char  *file;
++        size_t total = 0;
++        for (; count < TEXT_FONT_COUNT_LIMIT && (file = nav_clip_textst_font(nav_clip, (int)count)); count++) {
++            uint8_t *font = NULL;
++            size_t   size = disc_read_file(bd->disc, "BDMV" DIR_SEP "AUXDATA", file, &font);
++            fonts[count].scale = 1;
++            if (font && size && size <= TEXT_FONT_SIZE_LIMIT - total && textst_ass_font(&fonts[count], font, size) == 0) {
++                total += size;
++                sub->fonts[sub->font_count].data = font;
++                sub->fonts[sub->font_count].size = size;
++                sub->font_count++;
++            } else {
++                BD_DEBUG(DBG_BLURAY | DBG_CRIT, "text subtitle: can't use font %s\n", file);
++                X_FREE(font);
++            }
++            X_FREE(file);
++        }
++    }
++
++    _video_frame_size(&pl->play_item[clip].stn, &w, &h, &bt601);
++
++    for (ii = 0; ii < set->num_dialog; ii++) {
++        const BD_TEXTST_DIALOG_PRESENTATION *d = &set->dialog[ii];
++        int64_t start = d->start_pts + offset, end = d->end_pts + offset;
++
++        start = BD_MAX(start, from);
++        end   = BD_MIN(end, to);
++        if (start >= end) {
++            continue;
++        }
++        for (jj = 0; jj < d->region_count; jj++) {
++            const BD_TEXTST_DIALOG_REGION *region = &d->region[jj];
++            const BD_TEXTST_REGION_STYLE  *style = NULL;
++            char *text, *box;
++            for (kk = 0; kk < set->style->region_style_count && !style; kk++) {
++                if (set->style->region_style[kk].region_style_id == region->region_style_id_ref) {
++                    style = &set->style->region_style[kk];
++                }
++            }
++            if (!style) {
++                continue;
++            }
++            text = textst_ass_event(region, style, d->palette_update ? d->palette_update : set->style->palette,
++                                    fonts, count, s->char_code, w, h, bt601, &box);
++            _add_text_event(sub, (uint64_t)start, (uint64_t)end, 0, region->forced_on_flag, box);
++            _add_text_event(sub, (uint64_t)start, (uint64_t)end, 1, region->forced_on_flag, text);
++        }
++    }
++    qsort(sub->events, sub->event_count, sizeof(*sub->events), _text_event_cmp);
++
++    pg_display_set_free(&set);
++    return sub;
++}
++
++BLURAY_TEXT_SUBTITLE *bd_get_text_subtitle(BLURAY *bd, uint32_t playlist, unsigned clip, unsigned stream)
++{
++    BLURAY_TEXT_SUBTITLE *sub;
++    NAV_TITLE *title;
++    char mpls_name[11];
++
++    if (playlist > 99999 || snprintf(mpls_name, sizeof(mpls_name), "%05u.mpls", playlist) != 10) {
++        return NULL;
++    }
++
++    title = nav_title_open(bd->disc, mpls_name, 0);
++    if (!title) {
++        return NULL;
++    }
++    sub = _read_text_subtitle(bd, title, clip, stream);
++    nav_title_close(&title);
++    return sub;
++}
++
+ void bd_free_title_info(BLURAY_TITLE_INFO *title_info)
+ {
+     unsigned int ii;
+diff --git a/src/libbluray/bluray.h b/src/libbluray/bluray.h
+index 29cc52e..ef51f33 100644
+--- a/src/libbluray/bluray.h
++++ b/src/libbluray/bluray.h
+@@ -31,6 +31,7 @@
+ extern "C" {
+ #endif
+ 
++#include <stddef.h>
+ #include <stdint.h>
+ 
+ #ifdef BLURAY_API_EXPORT
+@@ -1127,6 +1128,43 @@ typedef struct bd_pip_placement {
+  */
+ BD_PUBLIC unsigned bd_get_pip_placements(BLURAY *bd, uint32_t playlist, BLURAY_PIP_PLACEMENT **list);
+ 
++/** A line of a text subtitle stream */
++typedef struct bd_text_event {
++    uint64_t start;   /**< media time, 90kHz, ("playlist time") */
++    uint64_t end;
++    char    *text;    /**< ASS event: "Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text".
++                           Name is "forced" if it is to be shown with subtitles off. */
++} BLURAY_TEXT_EVENT;
++
++typedef struct bd_text_font {
++    uint8_t *data;    /**< OpenType font file */
++    size_t   size;
++} BLURAY_TEXT_FONT;
++
++/** A text subtitle stream during one clip */
++typedef struct bd_text_subtitle {
++    unsigned           event_count;
++    BLURAY_TEXT_EVENT *events;       /**< in the order of their start */
++    unsigned           font_count;
++    BLURAY_TEXT_FONT  *fonts;        /**< what the events use, by the names in the files */
++} BLURAY_TEXT_SUBTITLE;
++
++/**
++ *
++ *  Read a text subtitle stream (BLURAY_STREAM_TYPE_SUB_TEXT)
++ *
++ *  Each line says all about how it looks, so a script for them only needs one
++ *  style, "Default", and PlayResX / PlayResY set to the size of the video.
++ *
++ * @param bd  BLURAY object
++ * @param playlist playlist number
++ * @param clip index of the clip (play item) in the playlist
++ * @param stream index in the clip's pg_streams
++ * @return allocated object, NULL if there is nothing or it can't be read
++ */
++BD_PUBLIC BLURAY_TEXT_SUBTITLE *bd_get_text_subtitle(BLURAY *bd, uint32_t playlist, unsigned clip, unsigned stream);
++BD_PUBLIC void bd_free_text_subtitle(BLURAY_TEXT_SUBTITLE *sub);
++
+ /**
+  *
+  *  Get sound effect
+diff --git a/src/libbluray/decoders/textst_ass.c b/src/libbluray/decoders/textst_ass.c
+new file mode 100644
+index 0000000..7e7515e
+--- /dev/null
++++ b/src/libbluray/decoders/textst_ass.c
+@@ -0,0 +1,401 @@
++/*
++ * This file is part of libbluray
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library. If not, see
++ * <http://www.gnu.org/licenses/>.
++ */
++
++#if HAVE_CONFIG_H
++#include "config.h"
++#endif
++
++#include "textst_ass.h"
++
++#include "libbluray/bluray.h"   /* bd_char_code_e */
++
++#include "util/macro.h"
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/*
++ * fonts (sfnt: TrueType and OpenType)
++ */
++
++static unsigned _u16(const uint8_t *p) { return (unsigned)p[0] << 8 | p[1]; }
++static uint32_t _u32(const uint8_t *p) { return (uint32_t)_u16(p) << 16 | _u16(p + 2); }
++
++static const uint8_t *_table(const uint8_t *data, size_t size, const char *tag, size_t *len)
++{
++    unsigned ii, count;
++
++    if (size < 12) {
++        return NULL;
++    }
++    count = _u16(data + 4);
++    for (ii = 0; ii < count && 12 + 16 * (size_t)(ii + 1) <= size; ii++) {
++        const uint8_t *e = data + 12 + 16 * ii;
++        if (!memcmp(e, tag, 4)) {
++            uint32_t off = _u32(e + 8);
++            *len = _u32(e + 12);
++            return off <= size && *len <= size - off ? data + off : NULL;
++        }
++    }
++    return NULL;
++}
++
++int textst_ass_font(TEXTST_ASS_FONT *f, const uint8_t *data, size_t size)
++{
++    const uint8_t *t;
++    size_t   len;
++    unsigned ii, em, height = 0;
++    int      best = 0;
++
++    memset(f, 0, sizeof(*f));
++    f->scale = 1;
++
++    t = _table(data, size, "head", &len);
++    if (!t || len < 20 || !(em = _u16(t + 18))) {
++        return -1;
++    }
++    /* the same measures as libass takes */
++    t = _table(data, size, "OS/2", &len);
++    if (t && len >= 78) {
++        height = _u16(t + 74) + _u16(t + 76);
++    }
++    if (!height) {
++        t = _table(data, size, "hhea", &len);
++        if (t && len >= 8) {
++            height = (unsigned)abs((int16_t)_u16(t + 4)) + (unsigned)abs((int16_t)_u16(t + 6));
++        }
++    }
++    if (height) {
++        f->scale = (double)height / em;
++    }
++    if (f->scale < 0.5 || f->scale > 4) {
++        f->scale = 1;
++    }
++
++    t = _table(data, size, "name", &len);
++    if (!t || len < 6) {
++        return -1;
++    }
++    for (ii = 0; ii < _u16(t + 2) && 6 + 12 * (size_t)(ii + 1) <= len; ii++) {
++        const uint8_t *e = t + 6 + 12 * ii;
++        unsigned platform = _u16(e), lang = _u16(e + 4), id = _u16(e + 6);
++        size_t   n = _u16(e + 8), off = (size_t)_u16(t + 4) + _u16(e + 10), jj, o = 0;
++        int      wide = platform != 1;
++        int      rank = platform == 3 ? (lang == 0x409 ? 3 : 2) : 1;
++
++        /* the family, as plain letters: what a style can ask for by name */
++        if (id != 1 || rank <= best || off > len || n > len - off) {
++            continue;
++        }
++        for (jj = 0; jj + wide < n && o + 1 < sizeof(f->name); jj += 1 + wide) {
++            unsigned c = wide ? _u16(t + off + jj) : t[off + jj];
++            if (c < 0x20 || c > 0x7e || strchr(",\\{}()", (int)c)) {
++                break;
++            }
++            f->name[o++] = (char)c;
++        }
++        if (jj + wide < n || !o) {
++            continue;   /* not in plain letters: another language's entry may be */
++        }
++        f->name[o] = 0;
++        best = rank;
++    }
++
++    return best ? 0 : -1;
++}
++
++/*
++ * text buffer
++ */
++
++typedef struct {
++    char  *buf;
++    size_t len, size;
++    int    error;
++} STR;
++
++#define EVENT_SIZE_LIMIT (256 * 1024)
++
++static void _put(STR *s, const char *data, size_t len)
++{
++    if (s->error) {
++        return;
++    }
++    if (s->len + len + 1 > s->size) {
++        size_t size = 2 * (s->len + len) + 256;
++        char  *tmp  = size > EVENT_SIZE_LIMIT ? NULL : realloc(s->buf, size);
++        if (!tmp) {
++            s->error = 1;
++            return;
++        }
++        s->buf  = tmp;
++        s->size = size;
++    }
++    memcpy(s->buf + s->len, data, len);
++    s->len += len;
++    s->buf[s->len] = 0;
++}
++
++static void BD_ATTR_FORMAT_PRINTF(2, 3) _printf(STR *s, const char *fmt, ...)
++{
++    char    tmp[256];
++    va_list ap;
++    int     len;
++
++    va_start(ap, fmt);
++    len = vsnprintf(tmp, sizeof(tmp), fmt, ap);
++    va_end(ap);
++    if (len > 0 && (size_t)len < sizeof(tmp)) {
++        _put(s, tmp, (size_t)len);
++    } else {
++        s->error = 1;
++    }
++}
++
++/* (printf has the decimal comma of some languages) */
++static void _put_num(STR *s, const char *tag, double v)
++{
++    unsigned n = (unsigned)(v * 100 + 0.5);
++    _printf(s, "%s%u.%02u", tag, n / 100, n % 100);
++}
++
++/* One character. What ASS would take for a command is kept from being one. */
++static void _put_char(STR *s, uint32_t c)
++{
++    char out[4];
++
++    if (c == '\\') {
++        _put(s, "\\\xE2\x81\xA0", 4);   /* with a word joiner behind it */
++    } else if (c == '{' || c == '}') {
++        out[0] = '\\';
++        out[1] = (char)c;
++        _put(s, out, 2);
++    } else if (c < 0x20 || c == 0x7f || (c >= 0xd800 && c < 0xe000) || c > 0x10ffff) {
++        /* not a character */
++    } else if (c < 0x80) {
++        out[0] = (char)c;
++        _put(s, out, 1);
++    } else if (c < 0x800) {
++        out[0] = (char)(0xc0 | c >> 6);
++        out[1] = (char)(0x80 | (c & 0x3f));
++        _put(s, out, 2);
++    } else if (c < 0x10000) {
++        out[0] = (char)(0xe0 | c >> 12);
++        out[1] = (char)(0x80 | (c >> 6 & 0x3f));
++        out[2] = (char)(0x80 | (c & 0x3f));
++        _put(s, out, 3);
++    } else {
++        out[0] = (char)(0xf0 | c >> 18);
++        out[1] = (char)(0x80 | (c >> 12 & 0x3f));
++        out[2] = (char)(0x80 | (c >> 6 & 0x3f));
++        out[3] = (char)(0x80 | (c & 0x3f));
++        _put(s, out, 4);
++    }
++}
++
++static int _put_text(STR *s, const uint8_t *p, unsigned len, int char_code)
++{
++    unsigned ii = 0;
++    int      any = 0;
++
++    while (ii < len) {
++        uint32_t c = p[ii++];
++        if (char_code == BLURAY_TEXT_CHAR_CODE_UTF16BE) {
++            if (ii >= len) {
++                break;
++            }
++            c = c << 8 | p[ii++];
++            if (c >= 0xd800 && c < 0xdc00 && ii + 1 < len && (p[ii] & 0xfc) == 0xdc) {
++                c = 0x10000 + ((c & 0x3ff) << 10) + (_u16(p + ii) & 0x3ff);
++                ii += 2;
++            }
++        } else if (c >= 0x80) {
++            unsigned more = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
++            if (!more || c >= 0xf8 || more > len - ii) {
++                continue;
++            }
++            c &= 0x3fu >> more;
++            for (; more && (p[ii] & 0xc0) == 0x80; more--) {
++                c = c << 6 | (p[ii++] & 0x3f);
++            }
++            if (more) {
++                continue;
++            }
++        }
++        any |= c > 0x20;
++        _put_char(s, c);
++    }
++    return any;
++}
++
++/*
++ * looks
++ */
++
++static int _clip8(double v)
++{
++    return v <= 0 ? 0 : v >= 255 ? 255 : (int)(v + 0.5);
++}
++
++/* \1c&Hbbggrr&\1a&Haa&, for the fill (1) or the outline (3) */
++static void _put_color(STR *s, int which, const BD_PG_PALETTE_ENTRY *c, int bt601)
++{
++    double y  = (c->Y - 16) * 255.0 / 219;
++    double cb = (c->Cb - 128) * 255.0 / 224, cr = (c->Cr - 128) * 255.0 / 224;
++    double kr = bt601 ? 0.299 : 0.2126, kb = bt601 ? 0.114 : 0.0722;
++    double r  = y + 2 * (1 - kr) * cr;
++    double b  = y + 2 * (1 - kb) * cb;
++    double g  = (y - kr * r - kb * b) / (1 - kr - kb);
++
++    _printf(s, "\\%dc&H%02X%02X%02X&\\%da&H%02X&", which, _clip8(b), _clip8(g), _clip8(r),
++            which, 255 - c->T);
++}
++
++static void _put_font(STR *s, const BD_TEXTST_REGION_STYLE *st,
++                      const TEXTST_ASS_FONT *fonts, unsigned num_fonts)
++{
++    const TEXTST_ASS_FONT *f = NULL;
++
++    if (num_fonts) {
++        f = &fonts[st->font_id_ref < num_fonts ? st->font_id_ref : 0];
++    }
++    if (f && f->name[0]) {
++        _printf(s, "\\fn%s", f->name);
++    }
++    _put_num(s, "\\fs", st->font_size * (f ? f->scale : 1));
++}
++
++static void _put_style(STR *s, const BD_TEXTST_REGION_STYLE *st, const BD_PG_PALETTE_ENTRY *palette,
++                       unsigned video_h, int bt601)
++{
++    /* thin, medium, thick: the disc gives no measure */
++    unsigned width = !st->font_style.outline_border ? 0 :
++                     BD_MIN(BD_MAX(st->outline_thickness, 1), 3) + 1;
++
++    _printf(s, "\\b%d\\i%d", st->font_style.bold, st->font_style.italic);
++    _put_num(s, "\\bord", width * video_h / 1080.0);
++    _put_color(s, 3, &palette[st->outline_color], bt601);
++}
++
++char *textst_ass_event(const BD_TEXTST_DIALOG_REGION *region, const BD_TEXTST_REGION_STYLE *style,
++                       const BD_PG_PALETTE_ENTRY *palette,
++                       const TEXTST_ASS_FONT *fonts, unsigned num_fonts,
++                       int char_code, unsigned video_w, unsigned video_h, int bt601, char **box)
++{
++    BD_TEXTST_REGION_STYLE st = *style;
++    const BD_TEXTST_RECT *r = &style->region_info.region;
++    const uint8_t *ptr = (const uint8_t *)region->elem;
++    const BD_PG_PALETTE_ENTRY *bg = &palette[style->region_info.background_color];
++    STR      s = {NULL, 0, 0, 0};
++    unsigned ii, x, y, w, h, halign, valign;
++    int      any = 0;
++
++    *box = NULL;
++
++    /* the text box, inside of the picture */
++    x = BD_MIN((unsigned)r->xpos + style->text_box.xpos, video_w);
++    y = BD_MIN((unsigned)r->ypos + style->text_box.ypos, video_h);
++    w = BD_MIN((unsigned)style->text_box.width,  video_w - x);
++    h = BD_MIN((unsigned)style->text_box.height, video_h - y);
++
++    halign = style->text_halign >= BD_TEXTST_HALIGN_LEFT && style->text_halign <= BD_TEXTST_HALIGN_RIGHT
++           ? style->text_halign : BD_TEXTST_HALIGN_CENTER;
++    valign = style->text_valign == BD_TEXTST_VALIGN_TOP    ? 6 :
++             style->text_valign == BD_TEXTST_VALIGN_MIDDLE ? 3 : 0;
++
++    /* By margins where that can say it: such lines can still be moved */
++    _printf(&s, "%u,%u,%u,,{\\an%u", x, video_w - x - w, valign == 6 ? y : video_h - y - h, valign + halign);
++    if (valign == 3) {
++        _printf(&s, "\\pos(%u,%u)", halign == BD_TEXTST_HALIGN_LEFT ? x :
++                halign == BD_TEXTST_HALIGN_RIGHT ? x + w : x + w / 2, y + h / 2);
++    }
++    _put_font(&s, &st, fonts, num_fonts);
++    _put_style(&s, &st, palette, video_h, bt601);
++    _put_color(&s, 1, &palette[st.font_color], bt601);
++    _printf(&s, "}");
++
++    for (ii = 0; ii < region->elem_count; ii++) {
++        const BD_TEXTST_DATA *e = (const BD_TEXTST_DATA *)ptr;
++        ptr += sizeof(*e);
++
++        switch (e->type) {
++            case BD_TEXTST_DATA_STRING:
++                any |= _put_text(&s, e->data.text.string, e->data.text.length, char_code);
++                ptr += e->data.text.length;
++                break;
++            case BD_TEXTST_DATA_NEWLINE:
++                _put(&s, "\\N", 2);
++                break;
++            case BD_TEXTST_DATA_FONT_ID:
++            case BD_TEXTST_DATA_FONT_SIZE:
++                if (e->type == BD_TEXTST_DATA_FONT_ID) {
++                    st.font_id_ref = e->data.font_id_ref;
++                } else {
++                    st.font_size = e->data.font_size;
++                }
++                _printf(&s, "{");
++                _put_font(&s, &st, fonts, num_fonts);
++                _printf(&s, "}");
++                break;
++            case BD_TEXTST_DATA_FONT_STYLE:
++                st.font_style        = e->data.style.style;
++                st.outline_color     = e->data.style.outline_color;
++                st.outline_thickness = e->data.style.outline_thickness;
++                _printf(&s, "{");
++                _put_style(&s, &st, palette, video_h, bt601);
++                _printf(&s, "}");
++                break;
++            case BD_TEXTST_DATA_FONT_COLOR:
++                st.font_color = e->data.font_color;
++                _printf(&s, "{");
++                _put_color(&s, 1, &palette[st.font_color], bt601);
++                _printf(&s, "}");
++                break;
++            case BD_TEXTST_DATA_RESET_STYLE:
++                st = *style;
++                _printf(&s, "{");
++                _put_font(&s, &st, fonts, num_fonts);
++                _put_style(&s, &st, palette, video_h, bt601);
++                _put_color(&s, 1, &palette[st.font_color], bt601);
++                _printf(&s, "}");
++                break;
++            default:
++                break;
++        }
++    }
++
++    if (s.error || !any) {
++        X_FREE(s.buf);
++        return NULL;
++    }
++
++    if (bg->T && r->width && r->height) {
++        STR b = {NULL, 0, 0, 0};
++        _printf(&b, "0,0,0,,{\\an7\\pos(%u,%u)\\bord0\\shad0", r->xpos, r->ypos);
++        _put_color(&b, 1, bg, bt601);
++        _printf(&b, "\\p1}m 0 0 l %u 0 %u %u 0 %u", r->width, r->width, r->height, r->height);
++        if (b.error) {
++            X_FREE(b.buf);
++        }
++        *box = b.buf;
++    }
++
++    return s.buf;
++}
+diff --git a/src/libbluray/decoders/textst_ass.h b/src/libbluray/decoders/textst_ass.h
+new file mode 100644
+index 0000000..efce0c6
+--- /dev/null
++++ b/src/libbluray/decoders/textst_ass.h
+@@ -0,0 +1,53 @@
++/*
++ * This file is part of libbluray
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library. If not, see
++ * <http://www.gnu.org/licenses/>.
++ */
++
++#if !defined(_TEXTST_ASS_H_)
++#define _TEXTST_ASS_H_
++
++#include "textst.h"
++
++#include "util/attributes.h"
++
++#include <stddef.h>
++#include <stdint.h>
++
++/* What a font file is called, and what makes a size mean the same in ASS as in
++ * TextST: ASS counts from the top of the tallest letter to the bottom of the
++ * lowest, TextST counts the em square. */
++typedef struct {
++    char   name[64];
++    double scale;
++} TEXTST_ASS_FONT;
++
++BD_PRIVATE int  textst_ass_font(TEXTST_ASS_FONT *f, const uint8_t *data, size_t size);
++
++/*
++ * One region of a dialog as the text of an ASS event, with all of its looks
++ * and its place in it: "MarginL,MarginR,MarginV,,{...}text". The script has to
++ * have the size of the video. If the region has a background, *box is set to a
++ * second event for it, to be shown below the text.
++ * NULL: nothing to show, or out of memory. The caller frees both.
++ */
++BD_PRIVATE char *textst_ass_event(const BD_TEXTST_DIALOG_REGION *region,
++                                  const BD_TEXTST_REGION_STYLE *style,
++                                  const BD_PG_PALETTE_ENTRY *palette,
++                                  const TEXTST_ASS_FONT *fonts, unsigned num_fonts,
++                                  int char_code, unsigned video_w, unsigned video_h,
++                                  int bt601, char **box);
++
++#endif // _TEXTST_ASS_H_
+diff --git a/src/meson.build b/src/meson.build
+index 255fbc4..e900dd2 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -25,6 +25,7 @@ libbluray_src = files(
+     'libbluray/bdnav/bdid_parse.c',
+     'libbluray/bdnav/clpi_parse.c',
+     'libbluray/bdnav/index_parse.c',
++    'libbluray/decoders/textst_ass.c',
+     'libbluray/decoders/textst_decode.c',
+     'libbluray/decoders/textst_render.c',
+     'libbluray/decoders/pg_decode.c',

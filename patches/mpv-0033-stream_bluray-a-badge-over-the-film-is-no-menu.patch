@@ -1,0 +1,275 @@
+From 72b0e8f3385d93aef7f2120b3a4e5b92a4628578 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Wed, 30 Dec 2026 04:15:02 -0600
+Subject: [PATCH] stream_bluray: don't take a badge over the film for a menu
+
+A disc's Java program can keep a small badge on screen for the whole film.
+Any visible overlay counted as a menu, so the film was treated as one: no
+controls, no subtitles. An overlay in a box of up to 5% of the picture, over
+a long main title, is a badge ("disc-badge").
+---
+ demux/demux_disc.c     |  4 ++--
+ player/command.c       | 19 +++++++++++++++++--
+ player/discnav.c       | 23 +++++++++++++++--------
+ stream/stream.h        |  7 +++++++
+ stream/stream_bluray.c | 42 ++++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 83 insertions(+), 12 deletions(-)
+
+diff --git a/demux/demux_disc.c b/demux/demux_disc.c
+index bb420cc..1058244 100644
+--- a/demux/demux_disc.c
++++ b/demux/demux_disc.c
+@@ -658,7 +658,7 @@ static void sync_initial_edition(struct demuxer *demuxer)
+         // whichever edition happened to be marked before.
+         demuxer->edition = demuxer->num_editions - 1;
+     }
+-    if (in_disc_nav && nav.menu_active && !nav.menu_in_title)
++    if (in_disc_nav && stream_nav_in_menu(&nav) && !nav.menu_in_title)
+         demuxer->edition = demuxer->num_editions - 1;
+ }
+ 
+@@ -924,7 +924,7 @@ static bool d_read_packet(struct demuxer *demuxer, struct demux_packet **out_pkt
+     bool menu_active = false;
+     struct stream_nav_state nav = {0};
+     if (stream_control(demuxer->stream, STREAM_CTRL_GET_NAV_STATE, &nav) >= 1) {
+-        menu_active = nav.menu_active;
++        menu_active = stream_nav_in_menu(&nav);
+         if (nav.nav_active != p->nav_active) {
+             p->nav_active = nav.nav_active;
+             demux_set_nav_active(demuxer, nav.nav_active);
+diff --git a/player/command.c b/player/command.c
+index 67d2015..0f1a248 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -1156,7 +1156,21 @@ static int mp_property_disc_menu_active(void *ctx, struct m_property *prop,
+     struct stream_nav_state st = {0};
+     if (stream_control(s, STREAM_CTRL_GET_NAV_STATE, &st) < 1)
+         return M_PROPERTY_UNAVAILABLE;
+-    return m_property_bool_ro(action, arg, st.menu_active);
++    return m_property_bool_ro(action, arg, st.menu_active && !st.menu_badge);
++}
++
++// Whether the disc has a small badge over the film, which isn't a menu.
++static int mp_property_disc_badge(void *ctx, struct m_property *prop,
++                                  int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    struct stream *s = disc_nav_get_stream(mpctx);
++    if (!s)
++        return M_PROPERTY_UNAVAILABLE;
++    struct stream_nav_state st = {0};
++    if (stream_control(s, STREAM_CTRL_GET_NAV_STATE, &st) < 1)
++        return M_PROPERTY_UNAVAILABLE;
++    return m_property_bool_ro(action, arg, st.menu_active && st.menu_badge);
+ }
+ 
+ // Whether the disc lets the player jump to its menu right now.
+@@ -1240,7 +1254,7 @@ static int mp_property_disc_menu_buttons(void *ctx, struct m_property *prop,
+     struct stream_nav_state st = {0};
+     if (stream_control(s, STREAM_CTRL_GET_NAV_STATE, &st) < 1)
+         return M_PROPERTY_UNAVAILABLE;
+-    return m_property_bool_ro(action, arg, st.menu_active && st.menu_has_buttons);
++    return m_property_bool_ro(action, arg, st.menu_active && !st.menu_badge && st.menu_has_buttons);
+ }
+ 
+ // The camera angle playing (1-based). Setting it reads on from the playback
+@@ -4863,6 +4877,7 @@ static const struct m_property mp_properties_base[] = {
+     {"edition", mp_property_edition},
+     {"current-edition", mp_property_current_edition},
+     {"disc-menu-active", mp_property_disc_menu_active},
++    {"disc-badge", mp_property_disc_badge},
+     {"disc-menu-pointer", mp_property_disc_menu_pointer},
+     {"disc-angle", mp_property_disc_angle},
+     {"disc-angles", mp_property_disc_angles},
+diff --git a/player/discnav.c b/player/discnav.c
+index 3b684cd..bdc5661 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -82,6 +82,7 @@ struct disc_nav_state {
+ 
+     // Last menu_active pushed through property-change notification.
+     bool last_menu_active;
++    bool menu_badge;        // last pushed "disc-badge"
+     bool menu_active_seen;
+ 
+     // disc-menu-pointer: what the last mouse move found. 0 no button (also
+@@ -324,7 +325,7 @@ static void sync_current_edition(struct MPContext *mpctx, struct stream *s,
+         return;
+ 
+     int desired = demuxer->edition;
+-    if (nav->menu_active && !nav->menu_in_title) {
++    if (stream_nav_in_menu(nav) && !nav->menu_in_title) {
+         desired = demuxer->num_editions - 1;
+     } else {
+         unsigned title;
+@@ -444,9 +445,9 @@ static void sync_disc_track_selection(struct MPContext *mpctx, struct stream *s,
+     // Leaving a menu counts as a jump: the one that led out of it is often
+     // seen while the menu still shows, when subtitles are the menu's.
+     bool hopped = nav->discontinuity_id != st->last_track_disc_id ||
+-                  (st->last_track_menu && !nav->menu_active);
++                  (st->last_track_menu && !stream_nav_in_menu(nav));
+     st->last_track_disc_id = nav->discontinuity_id;
+-    st->last_track_menu = nav->menu_active;
++    st->last_track_menu = stream_nav_in_menu(nav);
+     st->track_sync_seen = true;
+ 
+     // The deselect below leaves aid at "auto", so a stream surfacing later
+@@ -497,7 +498,7 @@ static void sync_disc_track_selection(struct MPContext *mpctx, struct stream *s,
+     if (!first && (hopped ||
+                    nav->active_sub_id != st->last_sub_id ||
+                    nav->sub_visible != st->last_sub_visible) &&
+-        !nav->menu_active && !st->menu_selected_track &&
++        !stream_nav_in_menu(nav) && !st->menu_selected_track &&
+         mpctx->opts->stream_id[0][STREAM_SUB] == -1)
+     {
+         if (nav->sub_visible) {
+@@ -559,7 +560,7 @@ static void sync_disc_track_selection(struct MPContext *mpctx, struct stream *s,
+ static void ensure_menu_sub_selection(struct MPContext *mpctx,
+                                       struct stream_nav_state *nav)
+ {
+-    bool menu_on = nav->menu_active;
++    bool menu_on = stream_nav_in_menu(nav);
+     struct disc_nav_state *st = get_state(mpctx);
+     struct track *cur = mpctx->current_track[0][STREAM_SUB];
+ 
+@@ -788,15 +789,21 @@ void disc_nav_update(struct MPContext *mpctx)
+         mp_notify_property(mpctx, "disc-angle");
+         mp_notify_property(mpctx, "disc-angles");
+     }
+-    bool buttons = nav.menu_active && nav.menu_has_buttons;
++    bool menu = stream_nav_in_menu(&nav);
++    bool badge = nav.menu_active && nav.menu_badge;
++    if (badge != st->menu_badge) {
++        st->menu_badge = badge;
++        mp_notify_property(mpctx, "disc-badge");
++    }
++    bool buttons = menu && nav.menu_has_buttons;
+     if (buttons != st->menu_buttons) {
+         st->menu_buttons = buttons;
+         mp_notify_property(mpctx, "disc-menu-buttons");
+     }
+ 
+-    if (!st->menu_active_seen || nav.menu_active != st->last_menu_active) {
++    if (!st->menu_active_seen || menu != st->last_menu_active) {
+         st->menu_active_seen = true;
+-        st->last_menu_active = nav.menu_active;
++        st->last_menu_active = menu;
+         mp_notify_property(mpctx, "disc-menu-active");
+         // A menu that opened or closed has no button under the mouse until
+         // the next mouse move says otherwise.
+diff --git a/stream/stream.h b/stream/stream.h
+index 837f52d..2bd5143 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -202,6 +202,7 @@ int bluray_open_discs(void);
+ struct stream_nav_state {
+     bool nav_active;         // interactive disc navigation is enabled
+     bool menu_active;        // a selectable menu/highlight is currently visible
++    bool menu_badge;         // ...but it's only a small badge over the film
+     bool menu_in_title;      // ...and it is a title with buttons (DVD only)
+     bool still_active;       // holding a still frame
+     int  still_time;         // ...for this many seconds, 0 without end
+@@ -235,6 +236,12 @@ struct stream_nav_state {
+     bool pip_on, pip_audio_on;
+ };
+ 
++// Whether a menu is up (a badge over the film isn't one).
++static inline bool stream_nav_in_menu(const struct stream_nav_state *st)
++{
++    return st->menu_active && !st->menu_badge;
++}
++
+ // Where the disc shows its picture-in-picture video at a time.
+ struct stream_pip_req {
+     double pts;                 // in
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index b305edf..f4e22a3 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -123,6 +123,7 @@ struct bd_overlay_plane {
+     int w, h;           // current allocation size (0 if unallocated)
+     int disp_w, disp_h; // plane size announced by BD_OVERLAY_INIT
+     bool visible;       // publish has any non-zero alpha pixel
++    bool small;         // what can be seen of it fits a small box
+ };
+ 
+ struct bluray_priv_s {
+@@ -131,6 +132,7 @@ struct bluray_priv_s {
+     bool probing;               // open is an .iso auto-detection probe
+     BLURAY_TITLE_INFO *title_info;
+     int num_titles;
++    uint64_t longest;       // the longest title's duration
+     int current_angle;
+     int current_title;
+     int current_playlist;
+@@ -228,6 +230,43 @@ static void bd_overlay_hide(struct bluray_priv_s *priv, struct bd_overlay_plane
+     priv->nav_change_id++;
+ }
+ 
++// Whether all that can be seen of the plane fits a box of 5% of its size.
++static bool bd_overlay_small(const struct bd_overlay_plane *p)
++{
++    int w = p->disp_w > 0 ? MPMIN(p->disp_w, p->w) : p->w;
++    int h = p->disp_h > 0 ? MPMIN(p->disp_h, p->h) : p->h;
++    int64_t most = (int64_t)w * h / 20;
++    int x0 = w, x1 = -1, y0 = -1;
++    for (int y = 0; y < h; y++) {
++        const uint32_t *row = p->publish + (size_t)y * p->w;
++        int a = 0, b = w - 1;
++        while (a < w && (row[a] >> 24) < 8)
++            a++;
++        if (a == w)
++            continue;
++        while ((row[b] >> 24) < 8)
++            b--;
++        x0 = MPMIN(x0, a);
++        x1 = MPMAX(x1, b);
++        if (y0 < 0)
++            y0 = y;
++        if ((int64_t)(x1 - x0 + 1) * (y - y0 + 1) > most)
++            return false;
++    }
++    return true;
++}
++
++// A disc's Java program can keep a badge up for the whole film (to say that
++// picture-in-picture is to be had, say). Only during a film: a menu's
++// highlight, drawn over buttons that are part of its video, is small too.
++static bool bd_menu_badge(const struct bluray_priv_s *b)
++{
++    return b->bdj_title && !b->still_active && (b->ig.visible || b->pg.visible) &&
++           (!b->ig.visible || b->ig.small) && (!b->pg.visible || b->pg.small) &&
++           b->title_info && b->title_info->duration > 20 * 60 * 90000LL &&
++           b->title_info->duration > b->longest / 2;
++}
++
+ static void bd_overlay_flush(struct bluray_priv_s *priv, struct bd_overlay_plane *p)
+ {
+     if (!p->work)
+@@ -242,6 +281,7 @@ static void bd_overlay_flush(struct bluray_priv_s *priv, struct bd_overlay_plane
+         }
+     }
+     p->visible = any;
++    p->small = any && bd_overlay_small(p);
+     priv->nav_change_id++;
+ }
+ 
+@@ -1521,6 +1561,7 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+             // plane is treated as an active menu.
+             st->nav_active = true;
+             st->menu_active = b->ig.visible || b->pg.visible;
++            st->menu_badge = bd_menu_badge(b);
+             st->menu_has_buttons = st->menu_active;
+             st->still_active = b->still_active;
+             st->program_running = b->bdj_title && !b->bdj_failed;
+@@ -1806,6 +1847,7 @@ static int bluray_stream_open_internal(stream_t *s)
+             continue;
+ 
+         b->title_to_playlist[i] = ti->playlist;
++        b->longest = MPMAX(b->longest, ti->duration);
+ 
+         for (uint32_t c = 0; c < ti->clip_count; c++) {
+             bd_pick_lang(&audio_pick, alang, ti->clips[c].audio_streams,
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,586 @@
+From 5b4088af397cffd5e4c4bfa95c5d59e499d9e1d1 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Wed, 30 Dec 2026 13:55:33 -0600
+Subject: [PATCH] stream_bluray, demux_disc: play a Blu-ray's text subtitles
+
+They are not in the data that is read, and all had the same id: one track that
+showed nothing was listed for all of them. Each is a track of its own now. The
+stream hands over a clip's lines (libbluray's bd_get_text_subtitle), and the
+demuxer delivers them as ASS events as the film gets to them, with the disc's
+fonts. Size, position and --sub-image-color apply as for picture subtitles, and
+so does --sub-forced-events-only.
+---
+ demux/demux_disc.c     | 160 +++++++++++++++++++++++++++++++++++++++++
+ stream/stream.h        |  18 +++++
+ stream/stream_bluray.c |  84 ++++++++++++++++++++--
+ sub/sd_ass.c           |  91 +++++++++++++++++++++--
+ 4 files changed, 345 insertions(+), 8 deletions(-)
+
+diff --git a/demux/demux_disc.c b/demux/demux_disc.c
+index 1058244..da1024f 100644
+--- a/demux/demux_disc.c
++++ b/demux/demux_disc.c
+@@ -21,6 +21,7 @@
+ #include <assert.h>
+ 
+ #include <libavcodec/packet.h>
++#include <libavutil/intreadwrite.h>
+ 
+ #include "common/common.h"
+ #include "common/msg.h"
+@@ -93,6 +94,23 @@ struct priv {
+ 
+     bool is_dvd, is_dvda, is_cdda, is_bd;
+ 
++    // Text subtitles of a Blu-ray. They are not in the data that is read: the
++    // stream hands over all lines of a clip at once, and each is delivered when
++    // the data gets to its time.
++    struct text_sub {
++        struct sh_stream *sh;
++        struct stream_text_sub_req data; // data.ta is NULL: not read yet
++        int next;           // the line that is due next, -1 = to be found
++        double from;        // ... among those that end after this
++        bool selected;
++        bool seeked;        // the data starts at another place now
++        bool fonts_sent;
++    } *text_subs;
++    int num_text_subs;
++    int text_order;         // counts all lines ever delivered
++    struct demux_packet **text_pkts; // due, oldest first
++    int num_text_pkts;
++
+     // DVD-Audio still-image video track.
+     struct sh_stream *still_sh;
+     int last_still_id;
+@@ -125,6 +143,26 @@ static bool arm_dvd_sub_holds(struct priv *p, bool only_disc_id, uint32_t disc_i
+     return any;
+ }
+ 
++static void drop_text_packets(struct priv *p)
++{
++    for (int n = 0; n < p->num_text_pkts; n++)
++        talloc_free(p->text_pkts[n]);
++    p->num_text_pkts = 0;
++}
++
++// Forget the lines that were read: another title plays.
++static void drop_text_subs(struct priv *p)
++{
++    drop_text_packets(p);
++    for (int n = 0; n < p->num_text_subs; n++) {
++        talloc_free(p->text_subs[n].data.ta);
++        p->text_subs[n].data = (struct stream_text_sub_req){0};
++        p->text_subs[n].fonts_sent = false;
++        p->text_subs[n].next = -1;
++        p->text_subs[n].from = -INFINITY;
++    }
++}
++
+ static struct outer_state *get_ostate(struct priv *p, struct sh_stream *sh)
+ {
+     if (sh->index >= p->num_ostate) {
+@@ -176,6 +214,84 @@ static void reselect_streams(demuxer_t *demuxer)
+     arm_dvd_sub_holds(p, false, 0);
+ }
+ 
++// The data got to playback time t: deliver the text lines that start by then.
++static void queue_text_subs(struct demuxer *demuxer, double t)
++{
++    struct priv *p = demuxer->priv;
++
++    for (int n = 0; n < p->num_text_subs; n++) {
++        struct text_sub *ts = &p->text_subs[n];
++        bool selected = demux_stream_is_selected(ts->sh);
++        if (selected && !ts->selected) {
++            // For a new decoder. What is played now can be well behind what is
++            // read, and has to have its lines too.
++            ts->next = -1;
++            ts->from = t - 120;
++            ts->fonts_sent = false;
++        }
++        if (ts->seeked)
++            ts->from = t;
++        ts->seeked = false;
++        ts->selected = selected;
++        if (!selected)
++            continue;
++        if (!ts->data.ta || t < ts->data.start || t >= ts->data.end) {
++            talloc_free(ts->data.ta);
++            ts->data = (struct stream_text_sub_req){
++                .id = ts->sh->demuxer_id, .time = t};
++            ts->next = -1;
++            ts->fonts_sent = false;
++            if (stream_control(demuxer->stream, STREAM_CTRL_GET_TEXT_SUB,
++                               &ts->data) < 1)
++            {
++                ts->data = (struct stream_text_sub_req){0};
++                continue;
++            }
++            MP_VERBOSE(demuxer, "text subtitles 0x%x: %d lines, %d fonts\n",
++                       ts->sh->demuxer_id, ts->data.num_events, ts->data.num_fonts);
++        }
++        if (ts->next < 0) {
++            ts->next = 0;
++            while (ts->next < ts->data.num_events &&
++                   ts->data.events[ts->next].end <= ts->from)
++                ts->next++;
++        }
++        for (; ts->next < ts->data.num_events; ts->next++) {
++            struct stream_text_event *ev = &ts->data.events[ts->next];
++            if (ev->start > t + 1)
++                break;
++            if (ev->end <= ts->from)
++                continue;
++            char *line = talloc_asprintf(NULL, "%d,%s", p->text_order++, ev->text);
++            struct demux_packet *dp =
++                new_demux_packet_from(demuxer->packet_pool, line, strlen(line));
++            talloc_free(line);
++            if (!dp)
++                continue;
++            dp->stream = ts->sh->index;
++            dp->pts = dp->dts = ev->start;
++            dp->duration = ev->end - ev->start;
++            dp->keyframe = true;
++            if (!ts->fonts_sent && dp->avpacket) {
++                // With the first line, each after its size.
++                size_t size = 0;
++                for (int i = 0; i < ts->data.num_fonts; i++)
++                    size += 8 + ts->data.fonts[i].len;
++                uint8_t *sd = size ? av_packet_new_side_data(dp->avpacket,
++                                        AV_PKT_DATA_NEW_EXTRADATA, size) : NULL;
++                for (int i = 0; sd && i < ts->data.num_fonts; i++) {
++                    bstr f = ts->data.fonts[i];
++                    AV_WL64(sd, f.len);
++                    memcpy(sd + 8, f.start, f.len);
++                    sd += 8 + f.len;
++                }
++                ts->fonts_sent = true;
++            }
++            MP_TARRAY_APPEND(p, p->text_pkts, p->num_text_pkts, dp);
++        }
++    }
++}
++
+ static void d_nav_refresh(demuxer_t *demuxer)
+ {
+     struct priv *p = demuxer->priv;
+@@ -334,6 +450,7 @@ static void register_declared_streams(struct demuxer *demuxer)
+         active_audio = nav.active_audio_id;
+ 
+     p->num_decl = 0;
++    drop_text_subs(p);
+     for (int n = 0; n < req.num; n++) {
+         struct stream_decl_stream *d = &req.streams[n];
+         struct sh_stream *sh = find_outer(p, d->type, d->id, 0);
+@@ -341,6 +458,28 @@ static void register_declared_streams(struct demuxer *demuxer)
+             sh = demux_alloc_sh_stream(d->type);
+             sh->demuxer_id = d->id;
+             sh->codec->codec = d->codec;
++            if (d->text_w > 0) {
++                // The lines say themselves what they look like.
++                sh->codec->codec = "ass";
++                sh->codec->extradata = talloc_asprintf(sh,
++                    "[Script Info]\nScriptType: v4.00+\nDiscText: yes\n"
++                    "PlayResX: %d\nPlayResY: %d\nWrapStyle: 2\n"
++                    "ScaledBorderAndShadow: yes\n\n[V4+ Styles]\n"
++                    "Format: Name, Fontname, Fontsize, PrimaryColour, "
++                    "SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
++                    "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
++                    "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, "
++                    "MarginV, Encoding\n"
++                    "Style: Default,sans-serif,%d,&H00FFFFFF,&H00FFFFFF,"
++                    "&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,0,0,0,-1\n\n"
++                    "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, "
++                    "MarginR, MarginV, Effect, Text\n",
++                    d->text_w, d->text_h, d->text_h / 18);
++                sh->codec->extradata_size = strlen(sh->codec->extradata);
++                MP_TARRAY_APPEND(p, p->text_subs, p->num_text_subs,
++                                 (struct text_sub){.sh = sh, .next = -1,
++                                                   .from = -INFINITY});
++            }
+             if (d->type == STREAM_AUDIO && d->id == active_audio) {
+                 MP_VERBOSE(demuxer, "marking audio id 0x%x as default track\n",
+                            active_audio);
+@@ -737,6 +876,14 @@ static void d_seek(demuxer_t *demuxer, double seek_pts, int flags)
+         }
+     }
+ 
++    // The lines around the new position go to an emptied subtitle decoder.
++    drop_text_packets(p);
++    for (int n = 0; n < p->num_text_subs; n++) {
++        p->text_subs[n].next = -1;
++        p->text_subs[n].from = -INFINITY;
++        p->text_subs[n].seeked = true;
++    }
++
+     reset_segments(p);
+ 
+     if (p->slave && p->slave->desc->drop_buffers)
+@@ -921,6 +1068,12 @@ static bool d_read_packet(struct demuxer *demuxer, struct demux_packet **out_pkt
+         return true;
+     }
+ 
++    if (p->num_text_pkts) {
++        *out_pkt = p->text_pkts[0];
++        MP_TARRAY_REMOVE_AT(p->text_pkts, p->num_text_pkts, 0);
++        return true;
++    }
++
+     bool menu_active = false;
+     struct stream_nav_state nav = {0};
+     if (stream_control(demuxer->stream, STREAM_CTRL_GET_NAV_STATE, &nav) >= 1) {
+@@ -1051,6 +1204,12 @@ static bool d_read_packet(struct demuxer *demuxer, struct demux_packet **out_pkt
+     // the segment facts are applied as the data goes by.
+     map_packet(demuxer, sh, pkt);
+ 
++    if (p->num_text_subs && sh->type == STREAM_VIDEO) {
++        double t = pkt->dts != MP_NOPTS_VALUE ? pkt->dts : pkt->pts;
++        if (t != MP_NOPTS_VALUE)
++            queue_text_subs(demuxer, t);
++    }
++
+     // The one-shot menu subpicture must be captured even before any sub
+     // track is selected.
+     bool dvd_sub = p->is_dvd && sh->type == STREAM_SUB;
+@@ -1254,6 +1413,7 @@ static void d_close(demuxer_t *demuxer)
+ {
+     struct priv *p = demuxer->priv;
+     clear_dvd_sub_holds(p);
++    drop_text_subs(p);
+     TA_FREEP(&p->pending_pkt);
+     demux_free(p->slave);
+ }
+diff --git a/stream/stream.h b/stream/stream.h
+index 16bb92f..6b0a978 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -111,6 +111,7 @@ enum stream_ctrl {
+     STREAM_CTRL_GET_STREAMS,         // struct stream_streams_req*
+     STREAM_CTRL_GET_SEGMENTS,        // struct stream_segments_req*
+     STREAM_CTRL_GET_PIP,             // struct stream_pip_req*
++    STREAM_CTRL_GET_TEXT_SUB,        // struct stream_text_sub_req*
+ };
+ 
+ // Fetch the still image that a disc (DVD-Audio ASVS) associates with the given
+@@ -282,12 +283,29 @@ struct stream_decl_stream {
+     int type;           // STREAM_VIDEO, STREAM_AUDIO, STREAM_SUB
+     int id;
+     const char *codec;  // static string, NULL when the disc does not say
++    int text_w, text_h; // a text subtitle stream, not in the data itself: see
++                        // STREAM_CTRL_GET_TEXT_SUB. The size its lines are for.
+ };
+ struct stream_streams_req {
+     struct stream_decl_stream *streams; // out: talloc'd, the caller frees
+     int num;
+ };
+ 
++// The lines of a disc's text subtitles around a point in time, as ASS events.
++struct stream_text_sub_req {
++    int id;             // in: of the declared stream
++    double time;        // in: playback time
++    void *ta;           // out: what all of this belongs to, the caller frees it
++    double start, end;  // out: the time this is all there is for
++    struct stream_text_event {
++        double start, end;
++        const char *text; // "Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text"
++    } *events;          // out: ordered by start
++    int num_events;
++    struct bstr *fonts; // out: font files the lines ask for by name
++    int num_fonts;
++};
++
+ struct stream_stream_id {
+     int type;
+     int id;
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index 98c2c94..d5b31b0 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -291,6 +291,16 @@ static void bd_overlay_flush(struct bluray_priv_s *priv, struct bd_overlay_plane
+     priv->nav_change_id++;
+ }
+ 
++// Text subtitles are each in a file of their own, and all have the same PID
++// there: they get an id that no PID can be.
++#define BD_TEXT_SUB_ID 0x18000
++
++static int bd_sub_id(const BLURAY_CLIP_INFO *ci, int n)
++{
++    return ci->pg_streams[n].coding_type == BLURAY_STREAM_TYPE_SUB_TEXT
++        ? BD_TEXT_SUB_ID + n : ci->pg_streams[n].pid;
++}
++
+ static const BLURAY_CLIP_INFO *bd_current_clip(const struct bluray_priv_s *priv)
+ {
+     const BLURAY_TITLE_INFO *ti = priv->title_info;
+@@ -332,7 +342,8 @@ static bool bd_clip_lang(const BLURAY_CLIP_INFO *ci, struct stream_track_req *re
+         return false;
+     }
+     for (int n = 0; n < count; n++) {
+-        if (si[n].pid == req->id) {
++        int id = req->type == STREAM_SUB ? bd_sub_id(ci, n) : si[n].pid;
++        if (id == req->id) {
+             snprintf(req->name, sizeof(req->name), "%.4s", si[n].lang);
+             return true;
+         }
+@@ -365,6 +376,64 @@ static const char *bd_codec_name(uint8_t coding_type)
+     return NULL;
+ }
+ 
++static void bd_video_size(const BLURAY_CLIP_INFO *ci, int *w, int *h)
++{
++    *w = 1920;
++    *h = 1080;
++    switch (ci->video_stream_count ? ci->video_streams[0].format : 0) {
++    case BLURAY_VIDEO_FORMAT_480I:
++    case BLURAY_VIDEO_FORMAT_480P:  *w = 720;  *h = 480;  break;
++    case BLURAY_VIDEO_FORMAT_576I:
++    case BLURAY_VIDEO_FORMAT_576P:  *w = 720;  *h = 576;  break;
++    case BLURAY_VIDEO_FORMAT_720P:  *w = 1280; *h = 720;  break;
++    case BLURAY_VIDEO_FORMAT_2160P: *w = 3840; *h = 2160; break;
++    }
++}
++
++// Read the text subtitle stream for the clip that plays at req->time.
++static int bd_get_text_sub(struct bluray_priv_s *b, struct stream_text_sub_req *req)
++{
++    int64_t t = MPMAX(req->time, 0) * BD_TIMEBASE;
++    int clip = -1, playlist = -1;
++    int n = req->id - BD_TEXT_SUB_ID;
++
++    mp_mutex_lock(&b->overlay_lock);
++    const BLURAY_TITLE_INFO *ti = b->title_info;
++    for (int c = 0; ti && c < ti->clip_count; c++) {
++        const BLURAY_CLIP_INFO *ci = &ti->clips[c];
++        if (c && t < (int64_t)ci->start_time)
++            break;
++        clip = c;
++        playlist = b->current_playlist;
++        req->start = BD_TIME_TO_S(ci->start_time);
++        req->end = c + 1 < ti->clip_count
++            ? BD_TIME_TO_S(ti->clips[c + 1].start_time) : INFINITY;
++    }
++    bool ok = clip >= 0 && n >= 0 && n < ti->clips[clip].pg_stream_count &&
++              bd_sub_id(&ti->clips[clip], n) == req->id;
++    mp_mutex_unlock(&b->overlay_lock);
++    if (clip < 0)
++        return STREAM_ERROR;
++
++    req->ta = talloc_new(NULL);
++    BLURAY_TEXT_SUBTITLE *sub = ok ? bd_get_text_subtitle(b->bd, playlist, clip, n) : NULL;
++    for (unsigned i = 0; sub && i < sub->event_count; i++) {
++        struct stream_text_event ev = {
++            .start = BD_TIME_TO_S(sub->events[i].start),
++            .end = BD_TIME_TO_S(sub->events[i].end),
++            .text = talloc_strdup(req->ta, sub->events[i].text),
++        };
++        MP_TARRAY_APPEND(req->ta, req->events, req->num_events, ev);
++    }
++    for (unsigned i = 0; sub && i < sub->font_count; i++) {
++        bstr font = {talloc_memdup(req->ta, sub->fonts[i].data, sub->fonts[i].size),
++                     sub->fonts[i].size};
++        MP_TARRAY_APPEND(req->ta, req->fonts, req->num_fonts, font);
++    }
++    bd_free_text_subtitle(sub);
++    return STREAM_OK;
++}
++
+ // Appends the presentation streams of the clip being played to the list.
+ // Runs with overlay_lock held.
+ // The clip and the number (from 0) of the picture-in-picture video the disc
+@@ -410,8 +479,13 @@ static void bd_list_streams(const struct bluray_priv_s *priv, void *ta,
+     for (int l = 0; l < MP_ARRAY_SIZE(lists); l++) {
+         for (int i = 0; i < lists[l].count; i++) {
+             const BLURAY_STREAM_INFO *si = &lists[l].si[i];
+-            MP_TARRAY_APPEND(ta, *list, *num, ((struct stream_decl_stream){
+-                lists[l].type, si->pid, bd_codec_name(si->coding_type)}));
++            struct stream_decl_stream d = {
++                lists[l].type, si->pid, bd_codec_name(si->coding_type)};
++            if (si->coding_type == BLURAY_STREAM_TYPE_SUB_TEXT) {
++                d.id = bd_sub_id(ci, i);
++                bd_video_size(ci, &d.text_w, &d.text_h);
++            }
++            MP_TARRAY_APPEND(ta, *list, *num, d);
+         }
+     }
+ }
+@@ -1362,6 +1436,8 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+         mp_mutex_unlock(&b->overlay_lock);
+         return req->num ? STREAM_OK : STREAM_UNSUPPORTED;
+     }
++    case STREAM_CTRL_GET_TEXT_SUB:
++        return bd_get_text_sub(b, arg);
+     case STREAM_CTRL_GET_PIP: {
+         struct stream_pip_req *req = arg;
+         int rc = STREAM_ERROR;
+@@ -1531,7 +1607,7 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+             if (b->sub_stream_num >= 1 &&
+                 b->sub_stream_num <= ci->pg_stream_count)
+             {
+-                sub_pid = ci->pg_streams[b->sub_stream_num - 1].pid;
++                sub_pid = bd_sub_id(ci, b->sub_stream_num - 1);
+             }
+         }
+         *st = (struct stream_nav_state){
+diff --git a/sub/sd_ass.c b/sub/sd_ass.c
+index c329b61..eb1e88e 100644
+--- a/sub/sd_ass.c
++++ b/sub/sd_ass.c
+@@ -21,7 +21,9 @@
+ #include <math.h>
+ #include <limits.h>
+ 
++#include <libavcodec/packet.h>
+ #include <libavutil/common.h>
++#include <libavutil/intreadwrite.h>
+ #include <ass/ass.h>
+ 
+ #include "mpv_talloc.h"
+@@ -52,6 +54,9 @@ struct sd_ass_priv {
+     struct sd_filter **filters;
+     int num_filters;
+     bool clear_once;
++    bool disc_text;         // a Blu-ray's text subtitles, see demux_disc.c
++    bstr *disc_fonts;       // the fonts that came with them
++    int num_disc_fonts;
+     struct mp_sub_packer *packer;
+     struct sub_bitmap_copy_cache *copy_cache;
+     bstr last_text;
+@@ -259,6 +264,10 @@ static void assobjects_init(struct sd *sd)
+     if (shared_opts->ass_style_override[sd->order])
+         ass_set_style_overrides(ctx->ass_library, opts->ass_style_override_list);
+ 
++    for (int n = 0; n < ctx->num_disc_fonts; n++)
++        ass_add_font(ctx->ass_library, "disc", ctx->disc_fonts[n].start,
++                     ctx->disc_fonts[n].len);
++
+     ctx->ass_track = ass_new_track(ctx->ass_library);
+     ctx->ass_track->track_type = TRACK_TYPE_ASS;
+ 
+@@ -275,6 +284,8 @@ static void assobjects_init(struct sd *sd)
+     }
+     if (extradata)
+         ass_process_codec_private(ctx->ass_track, extradata, extradata_size);
++    ctx->disc_text = !ctx->converter &&
++        bstr_find0((bstr){extradata, extradata_size}, "\nDiscText: yes\n") >= 0;
+ 
+     mp_ass_add_default_styles(sd, ctx->ass_track, opts, shared_opts);
+ 
+@@ -462,6 +473,71 @@ static bool check_packet_seen(struct sd *sd, struct demux_packet *packet)
+     return false;
+ }
+ 
++// The fonts of a disc's text subtitles come with the first line that needs them.
++static void add_disc_fonts(struct sd *sd, struct demux_packet *packet)
++{
++    struct sd_ass_priv *ctx = sd->priv;
++    size_t size = 0;
++    uint8_t *data = packet->avpacket ? av_packet_get_side_data(packet->avpacket,
++                                AV_PKT_DATA_NEW_EXTRADATA, &size) : NULL;
++    bool added = false;
++    while (data && size > 8) {
++        uint64_t len = AV_RL64(data);
++        data += 8;
++        size -= 8;
++        if (len > size || len > INT_MAX)
++            break;
++        bstr font = {data, len};
++        bool known = false;
++        for (int n = 0; n < ctx->num_disc_fonts; n++)
++            known |= bstr_equals(ctx->disc_fonts[n], font);
++        if (!known && sd->opts->use_embedded_fonts) {
++            ass_add_font(ctx->ass_library, "disc", (char *)data, len);
++            MP_TARRAY_APPEND(ctx, ctx->disc_fonts, ctx->num_disc_fonts,
++                             bstrdup(ctx, font));
++            added = true;
++        }
++        data += len;
++        size -= len;
++    }
++    // Fonts are looked for only here.
++    if (added && ctx->ass_renderer) {
++        mp_ass_configure_fonts(ctx->ass_renderer, sd->opts->sub_style,
++                               sd->global, sd->log);
++        ctx->ass_configured = false;
++    }
++}
++
++// A colour chosen for a disc's subtitles goes for those in text form too.
++static void recolor_disc_text(struct sd *sd, struct demux_packet *packet)
++{
++    struct m_color c = sd->opts->sub_image_color;
++    char hex[7];
++    if (!c.a)
++        return;
++    snprintf(hex, sizeof(hex), "%02X%02X%02X", c.b, c.g, c.r);
++    bstr s = {packet->buffer, packet->len};
++    int at;
++    while ((at = bstr_find0(s, "\\1c&H")) >= 0 && s.len >= at + 11) {
++        memcpy(s.start + at + 5, hex, 6);
++        s = bstr_cut(s, at + 11);
++    }
++}
++
++// Whether a line that is shown with subtitles off is due.
++static bool disc_text_forced(struct sd *sd, double pts)
++{
++    struct sd_ass_priv *ctx = sd->priv;
++    long long ms = llrint(pts * 1000);
++    for (int n = 0; ctx->disc_text && n < ctx->ass_track->n_events; n++) {
++        ASS_Event *ev = &ctx->ass_track->events[n];
++        if (ev->Start <= ms && ms < ev->Start + ev->Duration &&
++            ev->Name && strcmp(ev->Name, "forced") == 0)
++            return true;
++    }
++    return false;
++}
++
+ #define UNKNOWN_DURATION (INT_MAX / 1000)
+ 
+ static void decode(struct sd *sd, struct demux_packet *packet)
+@@ -512,6 +588,10 @@ static void decode(struct sd *sd, struct demux_packet *packet)
+         // Note that for this packet format, libass has an internal mechanism
+         // for discarding duplicate (already seen) packets but we check this
+         // anyways for our purposes for ASS subtitles.
++        if (ctx->disc_text) {
++            add_disc_fonts(sd, packet);
++            recolor_disc_text(sd, packet);
++        }
+         packet->seen = check_packet_seen(sd, packet);
+         filter_and_add(sd, packet);
+     }
+@@ -741,8 +821,8 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
+     struct sd_ass_priv *ctx = sd->priv;
+     struct mp_subtitle_opts *opts = sd->opts;
+     struct mp_subtitle_shared_opts *shared_opts = sd->shared_opts;
+-    bool no_ass = !opts->ass_enabled ||
+-        shared_opts->ass_style_override[sd->order] == ASS_STYLE_OVERRIDE_STRIP;
++    bool no_ass = !ctx->disc_text && (!opts->ass_enabled ||
++        shared_opts->ass_style_override[sd->order] == ASS_STYLE_OVERRIDE_STRIP);
+     bool converted = (ctx->is_converted && !lavc_conv_is_styled(ctx->converter)) || no_ass;
+     ASS_Track *track = no_ass ? ctx->shadow_track : ctx->ass_track;
+     ASS_Renderer *renderer = ctx->ass_renderer;
+@@ -758,7 +838,8 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
+     // Currently no supported text sub formats support a distinction between forced
+     // and unforced lines, so we just assume everything's unforced and discard everything.
+     // If we ever see a format that makes this distinction, we can add support here.
+-    if (opts->sub_forced_events_only)
++    // (A Blu-ray's text subtitles do.)
++    if (opts->sub_forced_events_only && !disc_text_forced(sd, pts))
+         goto done;
+ 
+     double scale = dim.display_par;
+@@ -1007,7 +1088,9 @@ static void fill_plaintext(struct sd *sd, double pts)
+ static void reset(struct sd *sd)
+ {
+     struct sd_ass_priv *ctx = sd->priv;
+-    if (sd->opts->sub_clear_on_seek || ctx->clear_once) {
++    // The lines of a disc come again from the new position on, and may be those
++    // of another title.
++    if (sd->opts->sub_clear_on_seek || ctx->clear_once || ctx->disc_text) {
+         ass_flush_events(ctx->ass_track);
+         ctx->num_seen_packets = 0;
+         sd->preload_ok = false;
+-- 
+2.54.0.windows.1
+

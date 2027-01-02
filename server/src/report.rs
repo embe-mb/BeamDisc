@@ -18,6 +18,23 @@ pub type Section = (String, Vec<(String, String)>);
 /// Reads 2048-byte blocks of the film: first block, how many.
 pub type Read<'a> = &'a dyn Fn(u64, u64) -> Vec<u8>;
 
+/// Pictures a second in H.264 or VC-1, by their time stamps (0: can't tell).
+/// Off by a few percent: the stamps are few, and not in the order of display.
+fn picture_rate(pieces: &[&Piece], vc1: bool) -> f64 {
+    let (mut pictures, mut ticks) = (0, 0);
+    for p in pieces {
+        let (Some(a), Some(b)) = (p.stamps.first(), p.stamps.last()) else { continue };
+        let (Some(data), true) = (p.data.get(a.1..b.1), a.0 < b.0 && b.0 - a.0 < 90000 * 60) else { continue };
+        pictures += units(data).iter().filter(|u| match u[..] {
+            [t, ..] if vc1 => t == 0x0D,
+            [t, first, ..] => matches!(t & 31, 1 | 5) && first & 0x80 != 0,
+            _ => false,
+        }).count();
+        ticks += b.0 - a.0;
+    }
+    if ticks == 0 { 0.0 } else { pictures as f64 * 90000.0 / ticks as f64 }
+}
+
 /// What the film is made of, for [`make`].
 pub struct Film<'a> {
     pub title: &'a Title,
@@ -25,6 +42,10 @@ pub struct Film<'a> {
     pub blocks: u64,
     /// A Blu-ray's transport stream, not a DVD's program stream.
     pub bluray: bool,
+    /// A Video CD: blocks are its packs of 2324 bytes.
+    pub vcd: bool,
+    /// An HD DVD: a program stream like a DVD's, with a Blu-ray's formats.
+    pub hddvd: bool,
     pub uhd: bool,
     pub read: Read<'a>,
 }
@@ -55,6 +76,23 @@ fn packet(b: &[u8]) -> Option<(usize, Option<u64>)> {
     Some((at, stamp))
 }
 
+/// A Video CD's packs.
+fn split_vcd(b: &[u8]) -> Pieces {
+    let mut out = Pieces::new();
+    for b in b.chunks_exact(crate::vcd::PACK) {
+        for p in crate::vcd::packets(b) {
+            // Sound is numbered as in a disc's tables and by players.
+            let key = if crate::vcd::is_sound(p.id) { 0x100 } else { 0 } | p.id as u16;
+            let s = out.entry(key).or_default();
+            if let Some(t) = p.pts(b) {
+                s.stamps.push((t, s.data.len()));
+            }
+            s.data.extend_from_slice(&b[p.data.0..p.data.1]);
+        }
+    }
+    out
+}
+
 /// A DVD's packs: one packet in each 2048 bytes.
 fn split_dvd(b: &[u8]) -> Pieces {
     let mut out = Pieces::new();
@@ -69,7 +107,9 @@ fn split_dvd(b: &[u8]) -> Pieces {
                 p += 6 + be16(b, p + 4)? as usize;
             }
             let id = u8at(b, p + 3)?;
-            if !(id == 0xBD || id & 0xF8 == 0xC0 || id == 0xE0) || u8at(b, p + 6)? & 0x30 != 0 {
+            // HD DVD: VC-1 has a number of its own, H.264 is on 0xE2.
+            let film = id == 0xFD && crate::hddvd::extension(b.get(p..)?) == Some(0x55) || id == 0xE2;
+            if !(id == 0xBD || id & 0xF8 == 0xC0 || id == 0xE0 || film) || u8at(b, p + 6)? & 0x30 != 0 {
                 return None;
             }
             let end = (p + 6 + be16(b, p + 4)? as usize).min(b.len());
@@ -81,7 +121,9 @@ fn split_dvd(b: &[u8]) -> Pieces {
             if id == 0xBD {
                 key = u8at(data, 0)? as u16;
                 head = data.get(..data.len().min(8))?;
-                data = data.get(match key { 0x80..=0x8F => 4, 0xA0..=0xA7 => 7, _ => 1 }..)?;
+                data = data.get(match key { 0x80..=0x8F | 0xC0..=0xCF => 4, 0xA0..=0xA7 => 7, 0xB0..=0xBF => 5, _ => 1 }..)?;
+            } else if film {
+                key = 0xE0;
             } else if id != 0xE0 {
                 key = 0x1C0 + (id & 7) as u16;
             }
@@ -608,6 +650,10 @@ fn vc1(pieces: &[&Piece]) -> Option<Video> {
     let (w, h) = (b.get(12)? * 2 + 2, b.get(12)? * 2 + 2);
     b.skip(1)?;
     let interlaced = b.flag()?;
+    // Film is marked as interlaced on many discs, for the repeated fields that
+    // carry it, while its pictures are whole: each says which it is.
+    let pictures = || pieces.iter().flat_map(|p| units(&p.data)).filter(|u| u.first() == Some(&0x0D) && u.len() > 1);
+    let interlaced = interlaced && pictures().filter(|u| u[1] & 0x80 != 0).count() * 10 > pictures().count();
     (profile == 3).then(|| Video {
         format: "VC-1", profile: format!("Advanced@L{level}"), width: w, height: h, depth: 8, chroma: "4:2:0",
         scan: if interlaced { "Interlaced" } else { "Progressive" }, ..Default::default()
@@ -979,7 +1025,7 @@ pub struct Found {
 const PLACES: u64 = 7;
 
 pub fn make(f: &Film) -> Found {
-    let (first, each) = match (f.bluray, f.uhd) { (false, _) => (512, 384), (_, false) => (3072, 1536), _ => (6144, 2304) };
+    let (first, each) = match (f.bluray || f.hddvd, f.uhd) { (false, _) => (512, 384), (_, false) => (3072, 1536), _ => (6144, 2304) };
     let mut stretches = vec![(0, first)];
     stretches.extend((0..PLACES).map(|k| (f.blocks.saturating_mul(2 * k + 1) / (2 * PLACES), each)));
     let mut all: Vec<Pieces> = Vec::new();
@@ -989,13 +1035,13 @@ pub fn make(f: &Film) -> Found {
         let at = if f.bluray { at / 3 * 3 } else { at };
         let b = (f.read)(at, n.min(f.blocks.saturating_sub(at)));
         raw += b.len() as u64;
-        let p = if f.bluray { split_bluray(&b) } else { split_dvd(&b) };
+        let p = if f.bluray { split_bluray(&b) } else if f.vcd { split_vcd(&b) } else { split_dvd(&b) };
         used += p.values().map(|p| p.data.len() as u64).sum::<u64>();
         all.push(p);
     }
     let of = |key: u16| -> Vec<&Piece> { all.iter().filter_map(|p| p.get(&key)).collect() };
     let t = f.title;
-    let total = f.blocks as f64 * 2048.0;
+    let total = f.blocks as f64 * if f.vcd { crate::vcd::PACK as f64 } else { 2048.0 };
     let overall = if t.seconds > 0.0 { total * 8.0 / t.seconds } else { 0.0 };
     let mut out = Found::default();
 
@@ -1020,7 +1066,7 @@ pub fn make(f: &Film) -> Found {
     }
 
     let key = if f.bluray { t.video.pid } else { 0xE0 };
-    let v = match (f.bluray, t.video.coding) {
+    let v = match (f.bluray || f.hddvd, t.video.coding) {
         (false, _) | (_, 1 | 2) => mpeg_video(&of(key)),
         (_, 0x1B | 0x20) => avc(&of(key)),
         (_, 0x24) => hevc(&of(key)),
@@ -1029,10 +1075,10 @@ pub fn make(f: &Film) -> Found {
     };
 
     let mut general = vec![
-        ("Format".to_string(), if f.bluray { "BDAV (Blu-ray Video)" } else { "DVD Video (MPEG-PS)" }.to_string()),
+        ("Format".to_string(), if f.bluray { "BDAV (Blu-ray Video)" } else if f.hddvd { "HD DVD-Video (MPEG-PS)" } else if f.vcd && v.as_ref().is_some_and(|v| v.info == "Version 2") { "Super Video CD (MPEG-2 PS)" } else if f.vcd { "Video CD (MPEG-1 PS)" } else { "DVD Video (MPEG-PS)" }.to_string()),
         ("Size of the film".into(), size(total)),
         ("Duration".into(), duration(t.seconds)),
-        ("Overall bit rate mode".into(), "Variable".into()),
+        ("Overall bit rate mode".into(), if f.vcd && v.as_ref().is_none_or(|v| v.info != "Version 2") { "Constant" } else { "Variable" }.into()),
         ("Overall bit rate".into(), bit_rate(overall as u64)),
     ];
     if let Some(mut v) = v {
@@ -1046,6 +1092,12 @@ pub fn make(f: &Film) -> Found {
             if v.format == "HEVC" && v.colour.is_empty() && t.video.range >> 4 > 0 {
                 v.colour = colours(9, 16, 9);
             }
+        } else if f.hddvd {
+            v.aspect = if v.width * 3 == v.height * 4 { "4:3" } else { "16:9" };
+            // Film's 24 pictures a second are shown as 30, some of them longer.
+            if (20.0..27.0).contains(&picture_rate(&of(key), t.video.coding == 0xEA)) && v.fps != 25.0 && t.video.coding != 2 {
+                v.fps = 24000.0 / 1001.0;
+            }
         } else if let Some(w) = t.wide {
             v.aspect = if w { "16:9" } else { "4:3" };
         }
@@ -1053,7 +1105,7 @@ pub fn make(f: &Film) -> Found {
         // small to matter.)
         let share = if raw > 0 { used as f64 / raw as f64 } else { 0.0 };
         let video_rate = (overall * share - rates.iter().sum::<u64>() as f64).max(0.0);
-        out.lines = format!("{}{}", v.height, if v.scan == "Interlaced" || !f.bluray && v.height > 288 { "i" } else { "p" });
+        out.lines = format!("{}{}", v.height, if v.scan == "Interlaced" || !f.bluray && !f.hddvd && v.height > 288 { "i" } else { "p" });
         out.video = match (v.format, v.info) { ("MPEG Video", "Version 2") => "MPEG-2", ("MPEG Video", _) => "MPEG-1", (x, _) => x };
         let plus = v.hdr.first().is_some_and(|h| h.0 == "HDR10+") || t.video.flags & 0x40 != 0;
         if t.video.range >> 4 > 0 || t.video.layer {

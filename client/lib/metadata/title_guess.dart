@@ -88,6 +88,13 @@ TitleGuess _guess(String name) {
   return TitleGuess(title, year);
 }
 
+/// A folder's or file's name as a title to show: without the year, the
+/// notes and the words about the rip. The name itself if nothing is left.
+String tidyName(String name) {
+  final t = guessTitle(name).title;
+  return t.isEmpty ? name : t;
+}
+
 List<String> _words(String s) =>
     s.toLowerCase().split(RegExp(r'[^a-z0-9]+')).where((w) => w.isNotEmpty).toList();
 

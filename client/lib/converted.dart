@@ -1,4 +1,4 @@
-/// A Blu-ray's film converted by the server to a smaller picture, for
+/// A Blu-ray's or HD DVD's film converted by the server to a smaller picture, for
 /// connections too slow for the disc itself (server/src/convert.rs).
 library;
 
@@ -6,14 +6,18 @@ import 'tracks.dart';
 
 /// What the server can convert, and to which rates (Mbit/s, high to low).
 class ConvertAbility {
-  const ConvertAbility({this.hd = false, this.uhd = false, this.rates = const []});
+  const ConvertAbility({this.hd = false, this.uhd = false, this.hdDvd = false, this.rates = const []});
   final bool hd;
   final bool uhd;
+
+  /// HD DVDs too: servers before 0.1.9 can't.
+  final bool hdDvd;
   final List<int> rates;
 
   factory ConvertAbility.fromJson(Map<String, dynamic> j) => ConvertAbility(
         hd: j['hd'] == true,
         uhd: j['uhd'] == true,
+        hdDvd: j['hddvd'] == true,
         rates: [
           for (final r in (j['rates'] as List? ?? const []))
             if (r is num) r.toInt()
@@ -77,9 +81,9 @@ class Conversion {
   }
 
   /// The tracks to choose from, named as when the disc itself plays.
-  List<TrackChoice> choices(String type) => buildTrackChoices(type: type, mpvTracks: [
+  List<TrackChoice> choices(String type, {String? Function(String type, int id)? nameOf}) => buildTrackChoices(type: type, nameOf: nameOf, mpvTracks: [
         for (final t in type == 'audio' ? audio : subs)
-          {'type': type, 'id': t.pid, 'lang': t.lang, 'codec': t.codec, 'demux-channel-count': t.channels}
+          {'type': type, 'id': t.pid, 'src-id': t.pid, 'lang': t.lang, 'codec': t.codec, 'demux-channel-count': t.channels}
       ]);
 
   /// The chapter at [at], or -1.

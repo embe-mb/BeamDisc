@@ -26,10 +26,10 @@ class TechBadge {
 /// The badges for a disc whose film is [film] (null: no film, only what the
 /// disc itself is). Nothing is guessed: what isn't known has no badge.
 List<TechBadge> badgesFor(DiscStructure s, DiscTitle? film) {
-  final layers = switch (s.disc) { 'DVD-9' || 'BD-50' || 'UHD-50' || 'UHD-66' => 2, 'UHD-100' => 3, _ => 1 };
+  final layers = switch (s.disc) { 'DVD-9' || 'BD-50' || 'HD DVD-30' || 'UHD-50' || 'UHD-66' => 2, 'UHD-100' => 3, _ => 1 };
   final out = <TechBadge>[
     if (s.disc.isNotEmpty)
-      TechBadge(s.disc, const ['', 'SINGLE LAYER', 'DUAL LAYER', 'TRIPLE LAYER'][layers],
+      TechBadge(s.disc.replaceFirst('HD DVD', 'HD'), s.disc.startsWith('HD DVD') ? 'HD DVD' : s.disc == 'SVCD' ? 'SUPER VIDEO CD' : s.disc.startsWith('VCD') ? 'VIDEO CD' : const ['', 'SINGLE LAYER', 'DUAL LAYER', 'TRIPLE LAYER'][layers],
           icon: BadgeIcon.disc, layers: layers),
   ];
   if (film == null) return out;
@@ -60,6 +60,7 @@ List<TechBadge> badgesFor(DiscStructure s, DiscTitle? film) {
     }
   }
   if (film.captions) out.add(const TechBadge('CC', 'CAPTIONS'));
+  if (film.pip) out.add(const TechBadge('PiP', 'PICTURE-IN-PICTURE'));
   return out;
 }
 

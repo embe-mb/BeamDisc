@@ -1,0 +1,56 @@
+From eb93b6ac0589fd5f1561914fa4e986badfb051d2 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Thu, 31 Dec 2026 15:14:09 -0600
+Subject: [PATCH] stream_bluray: choose where a disc's program saves
+
+Adds bluray-saves-dir: bookmarks and settings of BD-J discs go in a folder
+of the caller's, instead of one shared by everybody on the computer.
+---
+ options/options.h      |  1 +
+ stream/stream_bluray.c | 11 +++++++++++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/options/options.h b/options/options.h
+index 536b407..2f33a12 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -172,6 +172,7 @@ struct mp_bluray_opts {
+     int uo_restriction;
+     char *audio_lang, *sub_lang, *menu_lang;
+     char *java_home;
++    char *saves_dir;
+ };
+ 
+ struct dvda_opts {
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index 6a37e02..055e0b4 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -95,6 +95,7 @@ const struct m_sub_options stream_bluray_conf = {
+         {"sub-lang", OPT_STRING(sub_lang)},
+         {"menu-lang", OPT_STRING(menu_lang)},
+         {"java-home", OPT_STRING(java_home), .flags = M_OPT_FILE},
++        {"saves-dir", OPT_STRING(saves_dir), .flags = M_OPT_FILE},
+         {0},
+     },
+     .size = sizeof(struct mp_bluray_opts),
+@@ -1981,6 +1982,16 @@ static int bluray_stream_open_internal(stream_t *s)
+     if (b->opts->java_home && b->opts->java_home[0])
+         bd_set_player_setting_str(bd, BLURAY_PLAYER_JAVA_HOME, b->opts->java_home);
+ 
++    // Where the disc's program keeps bookmarks, settings and scores ("ada"),
++    // and what it downloads ("buda"), like a player's own memory.
++    if (b->opts->saves_dir && b->opts->saves_dir[0]) {
++        char *ada = talloc_asprintf(NULL, "%s/ada/", b->opts->saves_dir);
++        char *buda = talloc_asprintf(ada, "%s/buda/", b->opts->saves_dir);
++        bd_set_player_setting_str(bd, BLURAY_PLAYER_PERSISTENT_ROOT, ada);
++        bd_set_player_setting_str(bd, BLURAY_PLAYER_CACHE_ROOT, buda);
++        talloc_free(ada);
++    }
++
+     if (b->opts->region) {
+         // libbluray defaults this to region B.
+         if (!bd_set_player_setting(bd, BLURAY_PLAYER_SETTING_REGION_CODE,
+-- 
+2.54.0.windows.1
+

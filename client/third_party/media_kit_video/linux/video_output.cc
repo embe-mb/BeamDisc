@@ -52,6 +52,8 @@ static void video_output_dispose(GObject* object) {
   if (self->texture_gl) {
     fl_texture_registrar_unregister_texture(self->texture_registrar,
                                             FL_TEXTURE(self->texture_gl));
+    // The thread mpv draws on uses its context
+    texture_gl_stop(self->texture_gl);
     
     // Free mpv_render_context with our own isolated EGL context current,
     // whatever this thread had current (GDK's GL context on the platform
@@ -153,11 +155,14 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
   mpv_set_option_string(self->handle, "video-sync", "audio");
   // Causes frame drops with `pulse` audio output. (SlotSun/dart_simple_live#42)
   // mpv_set_option_string(self->handle, "video-timing-offset", "0");
-  // BeamDisc: frames are drawn as soon as mpv hands them over (texture_gl.cc),
-  // which is this long before they are due: about what Flutter then takes to
-  // get one on the screen. mpv's own 0.05 would show them early.
-  mpv_set_option_string(self->handle, "video-timing-offset", "0.025");
+  // BeamDisc: how long before a frame is due mpv hands it over to be drawn.
+  // Flutter gets it 25 ms before (texture_gl.cc), so the rest is what the
+  // graphics chip has for it. mpv must let go of the frame before it early
+  // too (mpv-0029), or the next one comes only once that one is due.
+  mpv_set_option_string(self->handle, "video-timing-offset", "0.08");
+  mpv_set_option_string(self->handle, "video-release-offset", "0.04");
   gboolean hardware_acceleration_supported = FALSE;
+  gboolean start_drawing = FALSE;
   // Why an output is drawn in S/W, said in the log
   const gchar* software_reason = "hardware acceleration is off";
   if (self->configuration.enable_hardware_acceleration) {
@@ -232,6 +237,9 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
               // Initialize mpv with our isolated EGL context
               mpv_opengl_init_params gl_init_params{
                   [](auto, auto name) {
+                    if (strcmp(name, "glDrawArrays") == 0) {
+                      return (void*)texture_gl_draw_arrays;
+                    }
                     return (void*)eglGetProcAddress(name);
                   },
                   NULL,
@@ -262,11 +270,11 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
                       if (self->destroyed) {
                         return;
                       }
-                      fl_texture_registrar_mark_texture_frame_available(
-                          self->texture_registrar, FL_TEXTURE(self->texture_gl));
+                      texture_gl_draw(self->texture_gl);
                     },
                     self);
                 hardware_acceleration_supported = TRUE;
+                start_drawing = TRUE;
                 // The path, the windowing system and the OpenGL renderer
                 // (llvmpipe is Mesa's software renderer)
                 g_print(
@@ -292,6 +300,10 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
           // Flutter's context comes back when it was current, GDK's when
           // GDK had made it current, else none
           isolated_egl_leave(self->egl_display, &saved);
+          // Only now can the context be current on another thread
+          if (start_drawing) {
+            texture_gl_start(self->texture_gl);
+          }
           // An output drawn in S/W keeps neither the texture nor the context
           // of the H/W path
           if (!hardware_acceleration_supported) {
@@ -405,6 +417,10 @@ void video_output_set_size(VideoOutput* self, gint64 width, gint64 height) {
   // BeamDisc: a still picture (a disc's menu) has no next frame to pick the
   // new size up, so ask for one.
   video_output_request_frame(self);
+}
+
+mpv_handle* video_output_get_handle(VideoOutput* self) {
+  return self->handle;
 }
 
 mpv_render_context* video_output_get_render_context(VideoOutput* self) {
@@ -542,6 +558,13 @@ gint64 video_output_get_texture_id(VideoOutput* self) {
 
 void video_output_request_frame(VideoOutput* self) {
   if (self->destroyed || self->texture_gl == NULL) {
+    return;
+  }
+  texture_gl_draw(self->texture_gl);
+}
+
+void video_output_mark_frame(VideoOutput* self) {
+  if (self->destroyed) {
     return;
   }
   fl_texture_registrar_mark_texture_frame_available(

@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
+import '../input/arrow_focus.dart';
 import '../api.dart';
+import '../system_insets.dart';
 
 /// Admins: the server's libraries, each a folder of discs under a name.
 class LibrariesScreen extends StatefulWidget {
@@ -118,25 +120,27 @@ class _LibrariesScreenState extends State<LibrariesScreen> {
                     ),
                   )
                 : ListView(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+                    padding: clearOfSystemBars(context, const EdgeInsets.fromLTRB(16, 8, 16, 96)),
                     children: [
                       for (final l in libs)
                         Card(
-                          child: ListTile(
-                            leading: Icon(l.kind == LibraryKind.tv ? Icons.tv_outlined : Icons.movie_outlined),
-                            title: Text(l.name),
-                            subtitle: Text('${l.kind.label} · ${l.path ?? ''}\n'
-                                '${l.discCount} disc${l.discCount == 1 ? '' : 's'}'),
-                            isThreeLine: true,
-                            onTap: () => _edit(l),
-                            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                          child: RowWithButtons(
+                            row: ListTile(
+                              leading: Icon(l.kind == LibraryKind.tv ? Icons.tv_outlined : Icons.movie_outlined),
+                              title: Text(l.name),
+                              subtitle: Text('${l.kind.label} · ${l.path ?? ''}\n'
+                                  '${l.discCount} disc${l.discCount == 1 ? '' : 's'}'),
+                              isThreeLine: true,
+                              onTap: () => _edit(l),
+                            ),
+                            buttons: [
                               IconButton(tooltip: 'Edit', onPressed: () => _edit(l), icon: const Icon(Icons.edit_outlined)),
                               IconButton(
                                 tooltip: 'Remove',
                                 onPressed: () => _remove(l),
                                 icon: Icon(Icons.delete_outline, color: t.colorScheme.error),
                               ),
-                            ]),
+                            ],
                           ),
                         ),
                     ],
@@ -223,19 +227,21 @@ class _LibraryDialogState extends State<_LibraryDialog> {
   Widget _askKind(BuildContext context) => AlertDialog(
         title: const Text('What kind of library?'),
         content: SizedBox(
-          width: 560,
-          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            for (final k in LibraryKind.values) ...[
-              if (k != LibraryKind.values.first) const SizedBox(width: 12),
-              Expanded(child: _KindCard(kind: k, autofocus: k == LibraryKind.movies, onPressed: () => setState(() => _kind = k))),
-            ],
-          ]),
+          width: 480,
+          child: IntrinsicHeight(
+            child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              for (final k in LibraryKind.values) ...[
+                if (k != LibraryKind.values.first) const SizedBox(width: 12),
+                Expanded(child: _KindCard(kind: k, autofocus: k == LibraryKind.movies, onPressed: () => setState(() => _kind = k))),
+              ],
+            ]),
+          ),
         ),
         actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel'))],
       );
 
   Widget _details(BuildContext context) => AlertDialog(
-        title: Text(_isNew ? 'Add ${_kind!.label.toLowerCase()} library' : 'Edit library'),
+        title: Text(_isNew ? _kind == LibraryKind.tv ? 'Add a TV library' : 'Add a movie library' : 'Edit library'),
         content: SizedBox(
           width: 460,
           child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -253,7 +259,10 @@ class _LibraryDialogState extends State<_LibraryDialog> {
               ),
               const SizedBox(height: 16),
             ],
-            _LayoutHint(kind: _kind!),
+            Text(
+                '${_layout(_kind!)} If ${_kind == LibraryKind.tv ? 'a season' : 'a film'} has more than one disc, '
+                'put each in its own folder: Disc 1, Disc 2 and so on.',
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant)),
             const SizedBox(height: 16),
             Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Expanded(
@@ -299,25 +308,12 @@ class _LibraryDialogState extends State<_LibraryDialog> {
       );
 }
 
-/// The folder layout each kind of library expects.
-String layoutFor(LibraryKind k) => switch (k) {
-      LibraryKind.movies => 'Movies\n'
-          '  Film (Year)\n'
-          '    Disc 1.iso\n'
-          '    Disc 2.iso\n'
-          '  Other Film (Year)\n'
-          '    VIDEO_TS',
-      LibraryKind.tv => 'TV Shows\n'
-          '  Show (Year)\n'
-          '    Season 1\n'
-          '      Disc 1.iso\n'
-          '      Disc 2\n'
-          '        VIDEO_TS\n'
-          '    Season 2\n'
-          '      VIDEO_TS',
-    };
+/// How each kind of library is kept in folders.
+String _layout(LibraryKind k) => k == LibraryKind.tv
+    ? 'A folder for each show, with a folder for each season inside it.'
+    : 'A folder for each film.';
 
-/// A big choice button for a kind of library, with its folder layout.
+/// A big choice button for a kind of library.
 class _KindCard extends StatelessWidget {
   const _KindCard({required this.kind, required this.onPressed, this.autofocus = false});
   final LibraryKind kind;
@@ -340,37 +336,8 @@ class _KindCard extends StatelessWidget {
         const SizedBox(height: 10),
         Text(kind.label, style: t.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
         const SizedBox(height: 4),
-        Text(kind == LibraryKind.tv ? 'A folder for each show, a folder for each season.' : 'A folder for each film.',
+        Text(_layout(kind),
             style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant)),
-        const SizedBox(height: 12),
-        Text(layoutFor(kind),
-            style: t.textTheme.bodySmall?.copyWith(fontFamily: 'monospace', color: t.colorScheme.onSurfaceVariant, height: 1.35)),
-      ]),
-    );
-  }
-}
-
-/// How the chosen kind of library is laid out, shown above the folder.
-class _LayoutHint extends StatelessWidget {
-  const _LayoutHint({required this.kind});
-  final LibraryKind kind;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = Theme.of(context);
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(color: t.colorScheme.surfaceContainerHighest, borderRadius: BorderRadius.circular(8)),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(
-            kind == LibraryKind.tv
-                ? 'Each show in its own folder, each season in a folder inside it ("Season 1", "Specials"), '
-                    'the season\'s discs in that.'
-                : 'Each film in its own folder, its discs in that. A film on several discs is one title; '
-                    'its discs are picked on its page.',
-            style: t.textTheme.bodySmall),
-        const SizedBox(height: 8),
-        Text(layoutFor(kind), style: t.textTheme.bodySmall?.copyWith(fontFamily: 'monospace', height: 1.35)),
       ]),
     );
   }

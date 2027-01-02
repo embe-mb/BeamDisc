@@ -1,0 +1,94 @@
+From aaafc57e63d7ba27ce3f3e17a0950c32c79f3a7a Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Mon, 28 Dec 2026 19:52:54 -0600
+Subject: [PATCH] vo: add --video-release-offset
+
+An application that shows frames itself through the render API can take each
+one before it is due. The next one was only drawn once this one's time had
+come, however early --video-timing-offset asked for it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ DOCS/man/options.rst | 6 ++++++
+ options/options.c    | 1 +
+ options/options.h    | 1 +
+ video/out/vo.c       | 8 +++++++-
+ 4 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index 4dbfcc7..7065e01 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -8304,6 +8304,12 @@ Video Sync
+     out. This delay in reaction time to sudden A/V offsets should be the only
+     side effect of turning this option on, for all sound drivers.
+ 
++``--video-release-offset=<seconds>``
++    For client API users using the render API who show frames themselves: how
++    long before its display time a frame is done with (default: 0). The next
++    frame can't be rendered before that, whatever ``--video-timing-offset``
++    says. Not used with display-sync.
++
+ ``--video-timing-offset=<seconds>``
+     Control how long before video display target time the frame should be
+     rendered (default: 0.050). If a video frame should be displayed at a
+diff --git a/options/options.c b/options/options.c
+index 490aa8b..3e4d769 100644
+--- a/options/options.c
++++ b/options/options.c
+@@ -190,6 +190,7 @@ static const m_option_t mp_vo_opt_list[] = {
+     {"display-fps-override", OPT_DOUBLE(display_fps_override),
+         M_RANGE(0, DBL_MAX)},
+     {"video-timing-offset", OPT_DOUBLE(timing_offset), M_RANGE(0.0, 1.0)},
++    {"video-release-offset", OPT_DOUBLE(release_offset), M_RANGE(0.0, 0.1)},
+     {"video-sync", OPT_CHOICE(video_sync,
+         {"audio", VS_DEFAULT},
+         {"display-resample", VS_DISP_RESAMPLE},
+diff --git a/options/options.h b/options/options.h
+index 4ab557a..ec19d2c 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -83,6 +83,7 @@ typedef struct mp_vo_opts {
+ 
+     double display_fps_override;
+     double timing_offset;
++    double release_offset;
+     int video_sync;
+ 
+     struct m_geometry android_surface_size;
+diff --git a/video/out/vo.c b/video/out/vo.c
+index c90a55c..28760e2 100644
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -157,6 +157,7 @@ struct vo_internal {
+     int64_t num_successive_vsyncs;
+ 
+     int64_t flip_queue_offset; // queue flip events at most this much in advance
++    int64_t release_offset;    // --video-release-offset
+     int64_t timing_offset;     // same (but from options; not VO configured)
+ 
+     int64_t delayed_count;
+@@ -232,6 +233,7 @@ static void read_opts(struct vo *vo)
+ 
+     mp_mutex_lock(&in->lock);
+     in->timing_offset = (uint64_t)(MP_TIME_S_TO_NS(vo->opts->timing_offset));
++    in->release_offset = MP_TIME_S_TO_NS(vo->opts->release_offset);
+     mp_mutex_unlock(&in->lock);
+ }
+ 
+@@ -953,7 +955,11 @@ static bool render_frame(struct vo *vo)
+     int64_t end_time = pts + duration;
+ 
+     // Time at which we should flip_page on the VO.
+-    int64_t target = frame->display_synced ? 0 : pts - in->flip_queue_offset;
++    // An application that shows frames itself may take each one before its
++    // time (--video-release-offset): until this one is released, the next
++    // can't be drawn, however early --video-timing-offset asks for it.
++    int64_t target = frame->display_synced ? 0
++                   : pts - in->flip_queue_offset - in->release_offset;
+ 
+     // "normal" strict drop threshold.
+     in->dropped_frame = duration >= 0 && end_time < now;
+-- 
+2.54.0.windows.1
+

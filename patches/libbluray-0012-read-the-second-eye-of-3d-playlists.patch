@@ -1,0 +1,538 @@
+Subject: read the second eye of 3D playlists
+
+The MVC dependent view is in the clips of a sub path that the playlist's
+extension data names. bd_open_second_eye() and bd_get_second_eye() give its
+part of a picture by the picture's decoding time, reading beside the playback.
+
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index 20ac0fe..208e4da 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -50,6 +50,7 @@
+ #include "decoders/hdmv_pids.h"
+ #include "decoders/m2ts_filter.h"
+ #include "decoders/overlay.h"
++#include "decoders/second_eye.h"
+ #include "disc/disc.h"
+ #include "disc/enc_info.h"
+ #include "file/file.h"
+@@ -3133,6 +3134,30 @@ unsigned bd_get_pip_placements(BLURAY *bd, uint32_t playlist, BLURAY_PIP_PLACEME
+     return count;
+ }
+ 
++/*
++ * 3D
++ */
++
++BLURAY_SECOND_EYE *bd_open_second_eye(BLURAY *bd, uint32_t playlist)
++{
++    char mpls_name[11];
++
++    if (!bd || playlist > 99999 || snprintf(mpls_name, sizeof(mpls_name), "%05u.mpls", playlist) != 10) {
++        return NULL;
++    }
++    return second_eye_open(bd->disc, mpls_name);
++}
++
++int bd_get_second_eye(BLURAY_SECOND_EYE *e, unsigned clip, int64_t dts, const uint8_t **data, size_t *size)
++{
++    return e ? second_eye_get(e, clip, dts, data, size) : -1;
++}
++
++void bd_close_second_eye(BLURAY_SECOND_EYE *e)
++{
++    second_eye_close(e);
++}
++
+ /*
+  * text subtitles
+  */
+diff --git a/src/libbluray/bluray.h b/src/libbluray/bluray.h
+index af679a0..21534a8 100644
+--- a/src/libbluray/bluray.h
++++ b/src/libbluray/bluray.h
+@@ -1194,6 +1194,37 @@ typedef struct bd_text_subtitle {
+ BD_PUBLIC BLURAY_TEXT_SUBTITLE *bd_get_text_subtitle(BLURAY *bd, uint32_t playlist, unsigned clip, unsigned stream);
+ BD_PUBLIC void bd_free_text_subtitle(BLURAY_TEXT_SUBTITLE *sub);
+ 
++/** Reads the second eye of a 3D disc's playlist */
++typedef struct bd_second_eye BLURAY_SECOND_EYE;
++
++/**
++ *
++ *  Open the second eye (MVC dependent view) of a 3D playlist
++ *
++ *  It reads the disc on its own, playback goes on as it is. It must be closed
++ *  before bd, and used from one thread at a time.
++ *
++ * @param bd  BLURAY object
++ * @param playlist playlist number
++ * @return allocated object, NULL if the playlist isn't in 3D
++ */
++BD_PUBLIC BLURAY_SECOND_EYE *bd_open_second_eye(BLURAY *bd, uint32_t playlist);
++
++/**
++ *
++ *  Get the second eye's part of a picture
++ *
++ * @param e  BLURAY_SECOND_EYE object
++ * @param clip index of the clip being read. The one before it is fine too,
++ *             the time tells them apart.
++ * @param dts decoding time of the film's picture in the clip, 90 kHz
++ * @param data set to H.264 NAL units with start codes, valid until the next call
++ * @param size set to the number of bytes
++ * @return 1 if there is one, 0 if not, -1 on error
++ */
++BD_PUBLIC int bd_get_second_eye(BLURAY_SECOND_EYE *e, unsigned clip, int64_t dts, const uint8_t **data, size_t *size);
++BD_PUBLIC void bd_close_second_eye(BLURAY_SECOND_EYE *e);
++
+ /**
+  *
+  *  Get sound effect
+diff --git a/src/libbluray/decoders/second_eye.c b/src/libbluray/decoders/second_eye.c
+new file mode 100644
+index 0000000..3e8eaac
+--- /dev/null
++++ b/src/libbluray/decoders/second_eye.c
+@@ -0,0 +1,388 @@
++/*
++ * This file is part of libbluray
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library. If not, see
++ * <http://www.gnu.org/licenses/>.
++ */
++
++/*
++ * The second eye of a 3D disc (MVC dependent view).
++ *
++ * It is a stream of its own, in the clips of a sub path the playlist's
++ * extension data names. Each of its pictures has the decoding time of the
++ * film's picture it belongs to, and is found by that.
++ */
++
++#include "config.h"
++
++#include "second_eye.h"
++
++#include "bdnav/clpi_data.h"
++#include "bdnav/clpi_parse.h"
++#include "bdnav/mpls_data.h"
++#include "bdnav/navigation.h"
++#include "disc/disc.h"
++#include "file/file.h"
++#include "util/logging.h"
++#include "util/macro.h"
++
++#include <stdio.h> // SEEK_
++#include <stdlib.h>
++#include <string.h>
++
++#define UNIT          6144
++#define READ_SIZE     (UNIT * 16)
++#define TS_MASK       ((INT64_C(1) << 33) - 1)
++#define SECOND        INT64_C(90000)
++#define DEFAULT_PID   0x1012
++#define AU_LIMIT      (8*1024*1024)     /* one picture is far below this */
++#define READ_LIMIT    (128*1024*1024)   /* for a single request */
++
++typedef struct {
++    char             name[11];
++    uint32_t         in_time, out_time;     /* 45 kHz */
++    uint16_t         pid;
++    const CLPI_CL   *cl;
++} SE_CLIP;
++
++typedef struct {
++    uint8_t  *data;
++    size_t    size, alloc;
++    int64_t   dts;          /* -1: nothing here */
++} SE_PICTURE;
++
++struct bd_second_eye {
++    BD_DISC    *disc;
++    SE_CLIP    *clips;
++    unsigned    count;
++
++    int         cur;        /* open clip, -1: none */
++    BD_FILE_H  *fp;
++    int64_t     from;       /* the time asked for last */
++    int         at_end;
++
++    uint8_t     buf[READ_SIZE];
++    size_t      len, pos;
++
++    SE_PICTURE  done;       /* the last complete picture */
++    SE_PICTURE  part;       /* the one being read */
++};
++
++/* a - b, over the wrap of the 33 bits */
++static int64_t _ts_diff(int64_t a, int64_t b)
++{
++    int64_t d = (a - b) & TS_MASK;
++    return d > TS_MASK / 2 ? d - TS_MASK - 1 : d;
++}
++
++static void _close_clip(struct bd_second_eye *e)
++{
++    if (e->fp) {
++        file_close(e->fp);
++        e->fp = NULL;
++    }
++    e->cur = -1;
++    e->len = e->pos = 0;
++    e->done.dts = e->part.dts = -1;
++}
++
++static int _seek(struct bd_second_eye *e, int64_t dts)
++{
++    const SE_CLIP *c = &e->clips[e->cur];
++    int64_t  t   = dts / 2 - SECOND / 20;
++    uint32_t spn = 0;
++
++    if (t > (int64_t)c->in_time) {
++        /* the search looks at the map of a normal clip */
++        CLPI_CL cl = *c->cl;
++        if (cl.cpi_ss.num_stream_pid > 0 && cl.cpi_ss.entry) {
++            cl.cpi = cl.cpi_ss;
++        }
++        spn = clpi_lookup_spn(&cl, (uint32_t)t, 1, 0);
++    }
++
++    e->len = e->pos = 0;
++    e->done.dts = e->part.dts = -1;
++    e->at_end = 0;
++    e->from = dts;
++    BD_DEBUG(DBG_BLURAY, "second eye: %s from packet %u\n", c->name, (unsigned)spn);
++
++    return file_seek(e->fp, (int64_t)spn * 192 / UNIT * UNIT, SEEK_SET) >= 0;
++}
++
++static int _open_clip(struct bd_second_eye *e, unsigned n, int64_t dts)
++{
++    _close_clip(e);
++    e->fp = disc_open_stream(e->disc, e->clips[n].name);
++    if (!e->fp) {
++        BD_DEBUG(DBG_BLURAY | DBG_CRIT, "second eye: can't open %s\n", e->clips[n].name);
++        return 0;
++    }
++    e->cur = n;
++    return _seek(e, dts);
++}
++
++static int _append(SE_PICTURE *p, const uint8_t *data, size_t len)
++{
++    if (p->size + len > p->alloc) {
++        size_t   alloc = p->alloc ? p->alloc * 2 : 256 * 1024;
++        uint8_t *tmp;
++        if (p->size + len > AU_LIMIT) {
++            return 0;
++        }
++        tmp = realloc(p->data, alloc);
++        if (!tmp) {
++            return 0;
++        }
++        p->data  = tmp;
++        p->alloc = alloc;
++    }
++    memcpy(p->data + p->size, data, len);
++    p->size += len;
++    return 1;
++}
++
++static int64_t _timestamp(const uint8_t *p)
++{
++    return ((int64_t)(p[0] & 0x0e) << 29) | (p[1] << 22) | ((p[2] & 0xfe) << 14) |
++           (p[3] << 7) | (p[4] >> 1);
++}
++
++static void _finish(struct bd_second_eye *e)
++{
++    SE_PICTURE tmp = e->done;
++    e->done = e->part;
++    e->part = tmp;
++    e->part.dts = -1;
++}
++
++/* Take a transport packet. Returns 1 when that completed a picture. */
++static int _packet(struct bd_second_eye *e, const uint8_t *ts, uint16_t pid)
++{
++    size_t off = 4;
++    int    complete = 0;
++
++    if (ts[0] != 0x47 || (((ts[1] & 0x1f) << 8) | ts[2]) != pid || (ts[1] & 0x80) ||
++        (ts[3] & 0xc0) || !(ts[3] & 0x10)) {
++        return 0;
++    }
++    if (ts[3] & 0x20) {
++        off += 1 + ts[4];
++    }
++
++    if (ts[1] & 0x40) {
++        size_t  head;
++        int64_t dts = -1;
++
++        if (e->part.dts >= 0) {
++            _finish(e);
++            complete = 1;
++        }
++        if (off + 9 > 188 || ts[off] || ts[off + 1] || ts[off + 2] != 1) {
++            return complete;
++        }
++        head = 9 + (size_t)ts[off + 8];
++        if (off + head > 188) {
++            return complete;
++        }
++        if ((ts[off + 7] & 0xc0) == 0xc0 && head >= 19) {
++            dts = _timestamp(&ts[off + 14]);
++        } else if ((ts[off + 7] & 0x80) && head >= 14) {
++            dts = _timestamp(&ts[off + 9]);
++        }
++        off += head;
++        e->part.dts  = dts;
++        e->part.size = 0;
++    }
++
++    if (e->part.dts >= 0 && off < 188 && !_append(&e->part, ts + off, 188 - off)) {
++        BD_DEBUG(DBG_BLURAY | DBG_CRIT, "second eye: dropped a broken picture\n");
++        e->part.dts = -1;
++    }
++    return complete;
++}
++
++/* Read until the next picture is complete. */
++static int _next(struct bd_second_eye *e, size_t *budget)
++{
++    uint16_t pid = e->clips[e->cur].pid;
++
++    while (1) {
++        int64_t got;
++
++        while (e->pos + 192 <= e->len) {
++            const uint8_t *ts = e->buf + e->pos + 4;
++            e->pos += 192;
++            if (_packet(e, ts, pid)) {
++                return 1;
++            }
++        }
++
++        got = *budget >= READ_SIZE ? file_read(e->fp, e->buf, READ_SIZE) : 0;
++        e->pos = 0;
++        e->len = got > 0 ? (size_t)got : 0;
++        if (e->len < 192) {
++            e->len = 0;
++            e->at_end = 1;
++            if (e->part.dts >= 0) {
++                _finish(e);
++                return 1;
++            }
++            return 0;
++        }
++        *budget -= READ_SIZE;
++    }
++}
++
++static int _covers(const SE_CLIP *c, int64_t dts)
++{
++    return c->cl && _ts_diff(dts, (int64_t)c->in_time * 2) > -SECOND &&
++           _ts_diff(dts, (int64_t)c->out_time * 2) < SECOND;
++}
++
++int second_eye_get(struct bd_second_eye *e, unsigned clip, int64_t dts,
++                   const uint8_t **data, size_t *size)
++{
++    size_t  budget = READ_LIMIT;
++    int64_t ahead;
++
++    dts &= TS_MASK;
++
++    /* The film is read a bit ahead, so the caller's clip may be the next one
++     * already. What goes on from the last picture is in the same clip. */
++    ahead = e->cur >= 0 && e->done.dts >= 0 ? _ts_diff(dts, e->done.dts) : -SECOND * 3600;
++    if (ahead < 0 || ahead > SECOND / 2 || e->at_end) {
++        unsigned n = clip;
++        if (n >= e->count || !_covers(&e->clips[n], dts)) {
++            if (n > 0 && n <= e->count && _covers(&e->clips[n - 1], dts)) {
++                n--;
++            } else if (n + 1 < e->count && _covers(&e->clips[n + 1], dts)) {
++                n++;
++            } else {
++                return 0;
++            }
++        }
++        if ((int)n != e->cur) {
++            if (!_open_clip(e, n, dts)) {
++                _close_clip(e);
++                return -1;
++            }
++        } else if (_ts_diff(dts, e->from) < 0 || ahead > SECOND * 2 ||
++                   (ahead < 0 && e->done.dts < 0 && !e->at_end)) {
++            if (!_seek(e, dts)) {
++                _close_clip(e);
++                return -1;
++            }
++        }
++    }
++
++    e->from = dts;
++    while (e->done.dts < 0 || _ts_diff(e->done.dts, dts) < 0) {
++        if (e->at_end || !_next(e, &budget)) {
++            return 0;
++        }
++    }
++    if (e->done.dts != dts) {
++        return 0;
++    }
++
++    *data = e->done.data;
++    *size = e->done.size;
++    return 1;
++}
++
++void second_eye_close(struct bd_second_eye *e)
++{
++    if (e) {
++        unsigned ii;
++        _close_clip(e);
++        for (ii = 0; e->clips && ii < e->count; ii++) {
++            clpi_unref(&e->clips[ii].cl);
++        }
++        X_FREE(e->done.data);
++        X_FREE(e->part.data);
++        X_FREE(e->clips);
++        X_FREE(e);
++    }
++}
++
++struct bd_second_eye *second_eye_open(struct bd_disc *disc, const char *playlist)
++{
++    struct bd_second_eye *e;
++    const MPLS_SUB *path = NULL;
++    NAV_TITLE *title = nav_title_open(disc, playlist, 0);
++    unsigned ii, jj, kk;
++
++    if (!title) {
++        return NULL;
++    }
++    for (ii = 0; ii < title->pl->ext_sub_count && !path; ii++) {
++        const MPLS_SUB *s = &title->pl->ext_sub_path[ii];
++        if (s->type == mpls_sub_path_ss_video && s->sub_playitem_count > 0) {
++            path = s;
++        }
++    }
++    e = path ? calloc(1, sizeof(*e)) : NULL;
++    if (!e) {
++        nav_title_close(&title);
++        return NULL;
++    }
++
++    e->disc     = disc;
++    e->cur      = -1;
++    e->done.dts = e->part.dts = -1;
++    /* one for each play item, the caller counts in those */
++    e->count    = title->pl->list_count;
++    e->clips    = calloc(e->count, sizeof(*e->clips));
++
++    for (ii = 0; e->clips && ii < path->sub_playitem_count; ii++) {
++        const MPLS_SUB_PI *pi = &path->sub_play_item[ii];
++        char name[11];
++        SE_CLIP *c;
++
++        if (pi->sync_play_item_id >= e->count || pi->clip_count < 1) {
++            continue;
++        }
++        c = &e->clips[pi->sync_play_item_id];
++        if (c->cl) {
++            continue;
++        }
++        snprintf(name, sizeof(name), "%.5s.clpi", pi->clip[0].clip_id);
++        c->cl = clpi_get(disc, name);
++        if (!c->cl) {
++            continue;
++        }
++        snprintf(c->name, sizeof(c->name), "%.5s.m2ts", pi->clip[0].clip_id);
++        c->in_time  = pi->in_time;
++        c->out_time = pi->out_time;
++        c->pid      = DEFAULT_PID;
++        for (jj = 0; jj < c->cl->program_ss.num_prog; jj++) {
++            const CLPI_PROG *prog = &c->cl->program_ss.progs[jj];
++            for (kk = 0; kk < prog->num_streams; kk++) {
++                if (prog->streams[kk].coding_type == 0x20) {
++                    c->pid = prog->streams[kk].pid;
++                }
++            }
++        }
++        BD_DEBUG(DBG_BLURAY, "second eye: item %u in %s pid 0x%x, map of %d\n",
++                 (unsigned)pi->sync_play_item_id, c->name, c->pid,
++                 c->cl->cpi_ss.num_stream_pid > 0 && c->cl->cpi_ss.entry ? c->cl->cpi_ss.entry[0].num_ep_fine : -1);
++    }
++    nav_title_close(&title);
++
++    if (!e->clips) {
++        X_FREE(e);
++    }
++    return e;
++}
+diff --git a/src/libbluray/decoders/second_eye.h b/src/libbluray/decoders/second_eye.h
+new file mode 100644
+index 0000000..2a3028e
+--- /dev/null
++++ b/src/libbluray/decoders/second_eye.h
+@@ -0,0 +1,35 @@
++/*
++ * This file is part of libbluray
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library. If not, see
++ * <http://www.gnu.org/licenses/>.
++ */
++
++#if !defined(SECOND_EYE_H_)
++#define SECOND_EYE_H_
++
++#include "util/attributes.h"
++
++#include <stddef.h>
++#include <stdint.h>
++
++struct bd_disc;
++struct bd_second_eye;
++
++BD_PRIVATE struct bd_second_eye *second_eye_open(struct bd_disc *disc, const char *playlist);
++BD_PRIVATE int  second_eye_get(struct bd_second_eye *e, unsigned clip, int64_t dts,
++                               const uint8_t **data, size_t *size);
++BD_PRIVATE void second_eye_close(struct bd_second_eye *e);
++
++#endif // SECOND_EYE_H_
+diff --git a/src/meson.build b/src/meson.build
+index e900dd2..3f63e52 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -25,6 +25,7 @@ libbluray_src = files(
+     'libbluray/bdnav/bdid_parse.c',
+     'libbluray/bdnav/clpi_parse.c',
+     'libbluray/bdnav/index_parse.c',
++    'libbluray/decoders/second_eye.c',
+     'libbluray/decoders/textst_ass.c',
+     'libbluray/decoders/textst_decode.c',
+     'libbluray/decoders/textst_render.c',

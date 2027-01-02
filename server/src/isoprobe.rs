@@ -32,6 +32,9 @@ pub struct Probe {
 }
 
 pub fn probe(path: &Path) -> io::Result<Probe> {
+    if crate::vcd::is_cue_name(&path.to_string_lossy()) {
+        return Ok(Probe { kind: crate::vcd::Vcd::open(path).ok().map(|_| DiscKind::VideoCd), encrypted: None });
+    }
     let f = File::open(path)?;
     let size = f.metadata()?.len();
     let r = Reader { f, size };
@@ -54,6 +57,12 @@ fn probe_folders(path: &Path) -> Probe {
     let list = |d: &str| fs.list(&[d]).ok().flatten().unwrap_or_default();
     if !list("BDMV").is_empty() {
         return Probe { kind: Some(DiscKind::Bluray), encrypted: crate::aacs::check(fs.as_ref()) };
+    }
+    if !list("HVDVD_TS").is_empty() {
+        return match crate::hddvd::HdDvd::open(path, true) {
+            Ok(d) => Probe { kind: Some(DiscKind::HdDvd), encrypted: d.encrypted().ok() },
+            Err(_) => Probe::default(),
+        };
     }
     if list("AUDIO_TS").iter().any(|e| e.name.eq_ignore_ascii_case("AUDIO_TS.IFO")) {
         return Probe { kind: Some(DiscKind::DvdAudio), encrypted: None };

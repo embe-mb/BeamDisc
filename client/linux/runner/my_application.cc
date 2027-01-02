@@ -26,10 +26,11 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
 
 // Size the window so the picture shows at the video's own size, plus the
 // app's controls around it ([extra_w, extra_h], in device pixels), never
-// larger than 90% of the monitor. Left alone while fullscreen or maximised.
-static void fit_video(MyApplication* self, gint video_w, gint video_h, gint extra_w, gint extra_h) {
+// larger than 90% of the monitor. Left alone (FALSE) while fullscreen or
+// maximised.
+static gboolean fit_video(MyApplication* self, gint video_w, gint video_h, gint extra_w, gint extra_h) {
   GtkWindow* w = self->window;
-  if (self->fullscreen || gtk_window_is_maximized(w) || video_w <= 0 || video_h <= 0) return;
+  if (self->fullscreen || gtk_window_is_maximized(w) || video_w <= 0 || video_h <= 0) return FALSE;
   if (!self->size_saved) {
     gtk_window_get_size(w, &self->saved_w, &self->saved_h);
     self->size_saved = TRUE;
@@ -43,9 +44,10 @@ static void fit_video(MyApplication* self, gint video_w, gint video_h, gint extr
   }
   const double ex_w = (double)extra_w / scale, ex_h = (double)extra_h / scale;
   const double room_w = area.width * 0.9 - ex_w, room_h = area.height * 0.9 - ex_h;
-  if (room_w <= 0 || room_h <= 0) return;
+  if (room_w <= 0 || room_h <= 0) return TRUE;
   const double shrink = MIN(1.0, MIN(room_w / video_w, room_h / video_h));
   gtk_window_resize(w, (gint)(video_w * shrink + ex_w + 0.5), (gint)(video_h * shrink + ex_h + 0.5));
+  return TRUE;
 }
 
 static void restore_size(MyApplication* self) {
@@ -91,8 +93,9 @@ static void window_call_cb(FlMethodChannel* channel, FlMethodCall* call,
       response = FL_METHOD_RESPONSE(fl_method_error_response_new(
           "bad_args", "expected [w, h, extraW, extraH]", nullptr));
     } else {
-      fit_video(self, (gint)v[0], (gint)v[1], (gint)v[2], (gint)v[3]);
-      response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
+      g_autoptr(FlValue) done =
+          fl_value_new_bool(fit_video(self, (gint)v[0], (gint)v[1], (gint)v[2], (gint)v[3]));
+      response = FL_METHOD_RESPONSE(fl_method_success_response_new(done));
     }
   } else if (strcmp(name, "restoreSize") == 0) {
     restore_size(self);

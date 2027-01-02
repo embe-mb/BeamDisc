@@ -3,6 +3,9 @@ part of 'player.dart';
 /// Choosing a lower quality: the server converts the film while it plays
 /// (converted.dart). Only the film: the disc's menus need the disc itself.
 extension _Convert on _PlayerScreenState {
+  /// The number the server knows the playing title by.
+  int? get _convertible => _isHdDvd ? _hdTitle : _playlist;
+
   bool get _canConvert {
     final can = _ability;
     return can != null &&
@@ -10,7 +13,7 @@ extension _Convert on _PlayerScreenState {
         can.rates.isNotEmpty &&
         !_menu &&
         !_fastPending &&
-        _playlist != null &&
+        _convertible != null &&
         (_conversion != null || (_programme && _dur >= const Duration(minutes: 5)));
   }
 
@@ -31,7 +34,7 @@ extension _Convert on _PlayerScreenState {
   Future<void> _pickQuality(int? rate) async {
     if (rate == _conversion?.rate || _switching) return;
     if (rate == null) return _backToOriginal();
-    if (_isBluray && !_filmAlone) {
+    if (!_filmAlone) {
       if (_askingQuality || await _confirmLeavingAuthentic() != true) return;
       // The disc may have gone on to something else meanwhile.
       if (!mounted || !_canConvert || _switching) return;
@@ -93,13 +96,13 @@ extension _Convert on _PlayerScreenState {
   /// Play the server's conversion to [rate] from where the film is now. With
   /// [audio] and [sub] other tracks than now; [noSub]: without subtitles.
   Future<void> _convert(int rate, {int? audio, int? sub, bool noSub = false}) async {
-    final playlist = _playlist;
+    final playlist = _convertible;
     if (_switching || _closing || playlist == null || _fatal != null) return;
     _saveResume();
     final at = _pos;
     final paused = !_playing;
     final old = _conversion;
-    final off = noSub || (sub == null && (_subsOff || _sid == 'no'));
+    final off = noSub || (sub == null && _noSubs);
     _set(() => _switching = true);
     _updateSpinner();
     try {
@@ -112,6 +115,7 @@ extension _Convert on _PlayerScreenState {
         widget.api.endConversion(c.id).catchError((_) {});
         return;
       }
+      if (_hd != null) await _hdLeave();
       _set(() {
         _conversion = c;
         _speed.reset();
@@ -124,6 +128,8 @@ extension _Convert on _PlayerScreenState {
         _angles = 1;
       });
       await _mpv.setProperty('disc-menu', 'no');
+      // It has the subtitles chosen, all of them, or none.
+      await _mpv.setProperty('sub-forced-events-only', 'no');
       // One piece at a time: a skip shouldn't have the server start twice.
       await _mpv.setProperty('demuxer-lavf-o', 'http_multiple=0');
       await _mpv.setProperty('demuxer-lavf-analyzeduration', '1');
@@ -195,15 +201,19 @@ extension _Convert on _PlayerScreenState {
     try {
       await _leaveConversion();
       await _mpv.setProperty('disc-menu', 'no');
-      await _mpv.setProperty('options/edition', '$_title');
-      await _loadAt(widget.api.imageUrl(widget.disc), at, paused: paused);
+      if (_isHdDvd) {
+        await _loadAt(widget.api.hdDvdTitleUrl(widget.disc, _hdTitle), at, paused: paused);
+      } else {
+        await _mpv.setProperty('options/edition', '$_title');
+        await _loadAt(widget.api.imageUrl(widget.disc), at, paused: paused);
+      }
       if (!mounted) return;
       for (final (type, option, pid) in [('audio', 'aid', c.playingAudio), ('sub', 'sid', sub)]) {
         final id = await _trackFor(type, pid);
         if (id != null) {
           await _mpv.setProperty(option, id);
         } else if (type == 'sub') {
-          await _mpv.setProperty(option, 'no');
+          await _turnSubsOff();
         }
       }
     } finally {

@@ -35,7 +35,15 @@ void main() {
     expect(s0.seasonLabel, 'Specials');
     final single = disc('Film (1999).iso', null, title: 'Film (1999)');
     expect(single.discLabel, isNull);
-    expect(single.displayTitle, 'Film (1999)');
+    expect(single.displayTitle, 'Film'); // tidied up until matched
+    expect(single.playingTitle, 'Film');
+    expect(d.playingTitle, 'Show · Season 2 · Disc 3');
+    final alone = disc('Film (1999)/FILM_D9.iso', {'key': 'k', 'name': 'Film', 'tv': false, 'label': 'FILM_D9'});
+    expect(alone.playingTitle, 'Film'); // not its file's name
+    final rip = disc('x.iso', null, title: 'The.Long.Summer.1965.COMPLETE.UHD.BLURAY-GROUP');
+    expect(rip.playingTitle, 'The Long Summer');
+    rip.meta = const DiscMeta({'title': 'The Long, Long Summer'});
+    expect(rip.playingTitle, 'The Long, Long Summer');
   });
 
   test('discs of a set sort by season, then disc', () {
@@ -134,9 +142,12 @@ void main() {
   });
 
   test('interface scale follows the display', () {
-    expect(UiScale.scaleFor(UiMode.desktop, 1080, 0), 1.0);
-    expect(UiScale.scaleFor(UiMode.desktop, 1440, 0), closeTo(1.333, 0.001));
-    expect(UiScale.scaleFor(UiMode.desktop, 2160, 0), 2.0);
+    expect(UiScale.scaleFor(UiMode.desktop, 1080, 0), 1.2);
+    expect(UiScale.scaleFor(UiMode.desktop, 1440, 0), 1.6);
+    // A small window keeps room for its layout.
+    expect(UiScale.scaleFor(UiMode.desktop, 1440, 0, windowWidth: 1300), closeTo(1.048, 0.001));
+    expect(UiScale.scaleFor(UiMode.desktop, 1440, 0, windowWidth: 900), 1.0);
+    expect(UiScale.scaleFor(UiMode.desktop, 2160, 0), closeTo(2.4, 0.001));
     expect(UiScale.scaleFor(UiMode.desktop, 768, 0), 1.0); // never smaller on a desktop
     expect(UiScale.scaleFor(UiMode.tv, 720, 0), closeTo(0.667, 0.001));
     expect(UiScale.scaleFor(UiMode.mobile, 2160, 0), 1.0);

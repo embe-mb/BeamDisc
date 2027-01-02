@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Fri, 1 Jan 2027 16:15:14 -0600
+Subject: [PATCH] disc: show a DVD's forced subtitles with subtitles off
+
+A player keeps showing what a disc marks as forced: pictures inside an
+ordinary track, or all of a track that is declared mandatory (signs, for a
+dubbed language).
+---
+ player/discnav.c       | 12 +++++++++---
+ stream/stream_dvdnav.c |  1 +
+ 2 files changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/player/discnav.c b/player/discnav.c
+index 6e9a28f..b0998ac 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -546,13 +546,14 @@ static void sync_disc_track_selection(struct MPContext *mpctx, struct stream *s,
+                          nav->active_sub_id);
+             }
+         } else {
+-            // A Blu-ray player with subtitles off still shows the ones marked
++            // A player with subtitles off still shows the ones marked
+             // as forced (a sign, a few words in another language) from the
+             // chosen stream.
+             struct track *t = !nav->sub_forced ? NULL :
+                 find_track_by_demuxer_id(mpctx, STREAM_SUB, nav->active_sub_id);
+             if (t) {
+-                set_forced_subs_only(mpctx, true);
++                // A DVD can have a whole track of them, with none marked.
++                set_forced_subs_only(mpctx, !t->forced_track);
+                 if (mpctx->current_track[0][STREAM_SUB] != t) {
+                     MP_VERBOSE(s, "disc sub -> only forced ones, "
+                                "demuxer_id 0x%x\n", nav->active_sub_id);
+@@ -562,7 +563,10 @@ static void sync_disc_track_selection(struct MPContext *mpctx, struct stream *s,
+                 MP_VERBOSE(s, "disc sub -> off\n");
+                 mp_switch_track_n(mpctx, 0, STREAM_SUB, NULL, 0);
+             }
+-            st->last_sub_id = nav->active_sub_id;
++            // A DVD's track is only listed once its first subtitle came by:
++            // look for it again until then.
++            st->last_sub_id = nav->sub_forced && !t && nav->active_sub_id >= 0
++                                ? -2 : nav->active_sub_id;
+             st->last_sub_visible = false;
+         }
+     } else if (first) {
+@@ -637,6 +641,8 @@ static void ensure_menu_sub_selection(struct MPContext *mpctx,
+         // Remember the displaced selection only on the first override.
+         if (!st->menu_selected_track)
+             st->menu_saved_track = cur;
++        // (Its highlights needn't be marked as forced.)
++        set_forced_subs_only(mpctx, false);
+         mp_switch_track_n(mpctx, 0, STREAM_SUB, pick, 0);
+         st->menu_selected_track = pick;
+     } else {
+diff --git a/stream/stream_dvdnav.c b/stream/stream_dvdnav.c
+index 3e6de81..fbf85a7 100644
+--- a/stream/stream_dvdnav.c
++++ b/stream/stream_dvdnav.c
+@@ -1491,6 +1491,7 @@ static int control(stream_t *stream, int cmd, void *arg)
+             .active_audio_id = dvd_physical_audio_to_substream(priv, priv->audio_physical),
+             .active_sub_id = priv->sub_physical >= 0 ? 0x20 + priv->sub_physical : -1,
+             .sub_visible = priv->sub_visible,
++            .sub_forced = true,
+             .angle = cur_angle,
+             .num_angles = num_angles,
+             .menu_call_blocked = menu_blocked,
+-- 
+2.54.0.windows.1
+

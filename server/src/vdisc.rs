@@ -42,6 +42,10 @@ pub enum DiscKind {
     DvdVideo,
     DvdAudio,
     Bluray,
+    /// A Video CD, only ever from a BIN/CUE copy (vcd.rs).
+    VideoCd,
+    /// An HD DVD (hddvd.rs).
+    HdDvd,
 }
 
 #[derive(Debug)]

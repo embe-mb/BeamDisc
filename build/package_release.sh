@@ -2,6 +2,7 @@
 # Package a release from builds made at the tag: the downloads, the source
 # archives the GPL asks for, and SHA256SUMS. Output: build/release/<version>/.
 #   build/package_release.sh <version> [msys2 root]
+# A trial run before the tag exists: REF=<commit or tree> build/package_release.sh <version>
 # Needs: server/dist (server/build_in_docker.sh), build/ffmpeg/out (build/ffmpeg:
 # build.sh for Windows, build_in_docker.sh for Linux), the Windows client Release
 # folder (build/win/build_client.ps1), build/linux/out (build/linux/build_in_docker.sh),
@@ -14,7 +15,8 @@ MSYS=${2:-$ROOT/tools/msys64}
 OUT=$ROOT/build/release/$V
 android_abis=(arm64-v8a armeabi-v7a)
 cd "$ROOT"
-git rev-parse -q --verify "refs/tags/v$V" >/dev/null || { echo "tag v$V missing"; exit 1; }
+REF=${REF:-refs/tags/v$V}
+git rev-parse -q --verify "$REF" >/dev/null || { echo "$REF missing"; exit 1; }
 for abi in "${android_abis[@]}"; do
   apk=build/android/out/beamdisc-android-$abi.apk
   [ -s "$apk" ] || { echo "$apk missing; run bash build/android/build_in_docker.sh" >&2; exit 1; }
@@ -50,14 +52,14 @@ for abi in "${android_abis[@]}"; do
 done
 
 # Source: BeamDisc itself, at the tag
-git archive --format=tar.gz --prefix="BeamDisc-$V/" -o "$OUT/BeamDisc-$V-source.tar.gz" "v$V"
+git archive --format=tar.gz --prefix="BeamDisc-$V/" -o "$OUT/BeamDisc-$V-source.tar.gz" "$REF"
 
 # Source: third-party code built into the clients, as build/fetch_sources.sh
 # leaves it (BeamDisc patches applied), plus the original tarballs.
 T=$STAGE/tp/BeamDisc-$V-third-party-source
 mkdir -p "$T/libsrc"
 cp -r build/vendor/mpv-src "$T/"
-for d in libdvdnav libbluray libplacebo libdvdread-7.1.1 ffmpeg-9.1 ffmpeg-9.1.tar.xz libdvdread-7.1.1.tar.xz SDL3-3.4.22 SDL3-3.4.22.tar.gz \
+for d in libdvdnav libbluray edge264-mvc quickjs-0.19.0 quickjs-amalgam-0.19.0.zip libplacebo libdvdread-7.1.1 ffmpeg-9.1 ffmpeg-9.1.tar.xz libdvdread-7.1.1.tar.xz SDL3-3.4.22 SDL3-3.4.22.tar.gz \
     freetype-2.13.3 freetype-2.13.3.tar.xz fribidi-1.0.16 fribidi-1.0.16.tar.xz harfbuzz-11.2.1 harfbuzz-11.2.1.tar.xz libass-0.17.4 libass-0.17.4.tar.xz; do cp -r "build/vendor/libsrc/$d" "$T/libsrc/"; done
 find "$T" -name .git -prune -exec rm -rf {} + ; find "$T" \( -name '*.orig' -o -name '.wraplock' \) -delete
 cp -r patches "$T/patches"
@@ -72,7 +74,7 @@ cat > "$T/README.md" <<TXT
 Third-party source code built into BeamDisc $V (FFmpeg also for the server's
 beamdisc-ffmpeg, see build/ffmpeg), as build/fetch_sources.sh
 fetches it: mpv, libdvdnav, libbluray and FFmpeg with the patches in patches/
-applied, and libudfread (in libbluray), libdvdread, libplacebo, SDL, FreeType,
+applied, and libudfread (in libbluray), edge264-mvc, QuickJS-NG, libdvdread, libplacebo, SDL, FreeType,
 FriBidi, HarfBuzz and libass unchanged. The original tarballs are included
 as downloaded. The media_kit, media_kit_video and media_kit_libs_android_video
 packages are part of BeamDisc's own source (client/third_party). Build
@@ -84,7 +86,7 @@ TXT
 M=$STAGE/ms/BeamDisc-$V-windows-msys2-source
 mkdir -p "$M"
 MSYSTEM=UCRT64 "$MSYS/usr/bin/bash" -lc "cd '$(cygpath -u "$ROOT" 2>/dev/null || echo "$ROOT")'; for d in \$(ls client/build/windows/x64/runner/Release/*.dll | xargs -n1 basename); do
-    case \$d in libmpv-2.dll|avcodec-63.dll|libbluray-4.dll|libdvdnav-4.dll|libdvdread-8.dll) continue;; esac
+    case \$d in libmpv-2.dll|avcodec-63.dll|avformat-63.dll|libbluray-4.dll|libdvdnav-4.dll|libdvdread-8.dll) continue;; esac
     p=\$(pacman -Qqo /ucrt64/bin/\$d 2>/dev/null) || continue
     v=\$(pacman -Q \$p | cut -d' ' -f2); b=\$(sed -n '/%BASE%/{n;p}' /var/lib/pacman/local/\$p-\$v/desc)
     l=\$(pacman -Qi \$p | sed -n 's/^Licenses *: //p'); echo \"\$b|\$v|\$l\"; done | sort -u" > "$STAGE/msys.txt"

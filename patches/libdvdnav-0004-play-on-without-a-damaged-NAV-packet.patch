@@ -1,0 +1,104 @@
+diff --git a/src/dvdnav.c b/src/dvdnav.c
+--- a/src/dvdnav.c
++++ b/src/dvdnav.c
+@@ -402,6 +402,43 @@ static int32_t dvdnav_decode_packet(dvdnav_t *this, uint8_t *p,
+   return 0;
+ }
+ 
++/* Whether a block is a NAV packet: a pack with a system header, PCI and DSI. */
++static int32_t dvdnav_is_nav_packet(const uint8_t *p) {
++  static const uint8_t pack[4] = { 0, 0, 1, 0xba }, sys[4] = { 0, 0, 1, 0xbb },
++                       ps2[4]  = { 0, 0, 1, 0xbf };
++  return !memcmp(p, pack, 4) && !memcmp(p + 14, sys, 4) &&
++         !memcmp(p + 38, ps2, 4) && p[44] == 0 &&
++         !memcmp(p + 1024, ps2, 4) && p[1030] == 1;
++}
++
++/* The NAV packet due at this block is damaged. What follows it usually isn't,
++ * so hand that out block by block until the next NAV packet or the end of the
++ * cell. Returns 0 when that isn't possible. */
++static int32_t dvdnav_play_without_nav(dvdnav_t *this, int64_t block) {
++  const pgc_t *pgc = this->vm->state.pgc;
++  int32_t cell = this->vm->state.cellN;
++  const cell_playback_t *c;
++  int64_t end;
++
++  if (!pgc || !pgc->cell_playback || cell < 1 || cell > pgc->nr_of_cells)
++    return 0;
++  c = &pgc->cell_playback[cell-1];
++  /* The blocks of other angles lie in between */
++  if (c->block_type == BLOCK_TYPE_ANGLE_BLOCK || c->last_sector < c->first_sector)
++    return 0;
++  end = (int64_t)this->position_current.cell_start + (c->last_sector - c->first_sector);
++  if (block < this->position_current.cell_start || block >= end)
++    return 0;
++
++  Log1(this, "Damaged NAV packet at block %u, playing on without it", (unsigned)block);
++  this->vobu.vobu_start  = block;
++  this->vobu.vobu_length = end - block;
++  this->vobu.vobu_next   = SRI_END_OF_CELL;
++  this->vobu.blockN      = 0;
++  this->nav_lost         = 1;
++  return 1;
++}
++
+ /* DSI is used for most angle stuff.
+  * PCI is used for only non-seemless angle stuff
+  */
+@@ -884,6 +921,7 @@ dvdnav_status_t dvdnav_get_next_cache_block(dvdnav_t *this, uint8_t **buf,
+ 
+   /* Have we reached the end of a VOBU? */
+   if (this->vobu.blockN >= this->vobu.vobu_length) {
++    this->nav_lost = 0;
+ 
+     /* Have we reached the end of a cell? */
+     if(this->vobu.vobu_next == SRI_END_OF_CELL) {
+@@ -923,6 +961,12 @@ dvdnav_status_t dvdnav_get_next_cache_block(dvdnav_t *this, uint8_t **buf,
+     }
+     /* Decode nav into pci and dsi. Then get next VOBU info. */
+     if(!dvdnav_decode_packet(this, *buf, &this->dsi, &this->pci)) {
++      if (dvdnav_play_without_nav(this, (int64_t)this->vobu.vobu_start + this->vobu.vobu_next)) {
++        (*event) = DVDNAV_NOP;
++        (*len) = 0;
++        pthread_mutex_unlock(&this->vm_lock);
++        return DVDNAV_STATUS_OK;
++      }
+       printerr("Expected NAV packet but none found.");
+       pthread_mutex_unlock(&this->vm_lock);
+       return DVDNAV_STATUS_ERR;
+@@ -968,6 +1012,24 @@ dvdnav_status_t dvdnav_get_next_cache_block(dvdnav_t *this, uint8_t **buf,
+     pthread_mutex_unlock(&this->vm_lock);
+     return DVDNAV_STATUS_ERR;
+   }
++  if (this->nav_lost) {
++    if (dvdnav_is_nav_packet(*buf)) {
++      /* Found one: go on as if this VOBU was next all along */
++      this->vobu.vobu_start += this->vobu.blockN;
++      this->vobu.vobu_next   = 0;
++      this->vobu.vobu_length = 0;
++      this->vobu.blockN      = 0;
++      (*event) = DVDNAV_NOP;
++      (*len) = 0;
++      pthread_mutex_unlock(&this->vm_lock);
++      return DVDNAV_STATUS_OK;
++    }
++    if (this->vobu.blockN > 16384) { /* 32 MB: not just the NAV packets */
++      printerr("Expected NAV packet but none found.");
++      pthread_mutex_unlock(&this->vm_lock);
++      return DVDNAV_STATUS_ERR;
++    }
++  }
+   (*event) = DVDNAV_BLOCK_OK;
+   (*len) = 2048;
+ 
+diff --git a/src/dvdnav_internal.h b/src/dvdnav_internal.h
+--- a/src/dvdnav_internal.h
++++ b/src/dvdnav_internal.h
+@@ -190,6 +190,7 @@ struct dvdnav_s {
+   vm_position_t position_next;
+   vm_position_t position_current;
+   dvdnav_vobu_t vobu;
++  int nav_lost;                   /* playing on without a NAV packet, looking for the next one */
+ 
+   /* NAV data */
+   pci_t pci;

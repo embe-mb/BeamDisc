@@ -3,6 +3,7 @@
 library;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show rootBundle;
 
 const sourceUrl = 'https://github.com/embe-mb/BeamDisc';
 
@@ -33,7 +34,21 @@ const _native = <(String, String)>[
           'and in the source repository.'),
 ];
 
+/// The fonts closed captions can be shown in.
+const _fonts = ['CourierPrime', 'PTSerif', 'Cousine', 'PTSans', 'ComicNeue', 'Damion', 'AlegreyaSansSC'];
+
 void registerNativeLicenses() {
+  LicenseRegistry.addLicense(() async* {
+    for (final f in _fonts) {
+      yield LicenseEntryWithLineBreaks(['$f (caption font)'], await rootBundle.loadString('assets/fonts/$f-OFL.txt'));
+    }
+    yield LicenseEntryWithLineBreaks(
+        ['edge264-mvc (3D Blu-rays)'], await rootBundle.loadString('assets/licenses/edge264-mvc.txt'));
+    yield LicenseEntryWithLineBreaks(
+        ['QuickJS-NG (HD DVD menus)'], await rootBundle.loadString('assets/licenses/quickjs-ng.txt'));
+    yield LicenseEntryWithLineBreaks(['PDFium (PDFs on DVDs)'], await rootBundle.loadString('assets/licenses/pdfium.txt'));
+    yield LicenseEntryWithLineBreaks(['flag-icons'], await rootBundle.loadString('assets/flags/LICENSE'));
+  });
   LicenseRegistry.addLicense(() => Stream.fromIterable([
         const LicenseEntryWithLineBreaks(['BeamDisc'], legalese),
         for (final (name, text) in _native)

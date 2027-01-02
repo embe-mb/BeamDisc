@@ -22,6 +22,14 @@ class Gamepad with WidgetsBindingObserver {
 
   static Gamepad? _instance;
 
+  /// A pad was the last thing used, rather than the mouse or a finger.
+  static final inUse = ValueNotifier<bool>(false)..addListener(_showFocus);
+
+  /// Flutter hides which control is chosen after a touch, and doesn't see the
+  /// pad that is used next.
+  static void _showFocus() => FocusManager.instance.highlightStrategy =
+      inUse.value ? FocusHighlightStrategy.alwaysTraditional : FocusHighlightStrategy.automatic;
+
   /// Starts reading pads; does nothing where no pad library can be loaded.
   static void start() {
     if (_instance != null) return;
@@ -66,6 +74,7 @@ class Gamepad with WidgetsBindingObserver {
   }
 
   void _send(List<KeyEvent> events) {
+    if (events.any((e) => e is KeyDownEvent)) inUse.value = true;
     for (final e in events) {
       dispatchKeyToFocus(e);
     }

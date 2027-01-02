@@ -30,7 +30,13 @@ use crate::vdisc::DiscKind;
 
 const MAX_DEPTH: usize = 32;
 const MAX_DIRS: usize = 2_000_000;
-const INDEX_MAGIC: &str = "DSIDX 4";
+const INDEX_MAGIC: &str = "DSIDX 6";
+/// Before HD DVDs were known: discs nothing was made of, and folders, are
+/// looked at once more.
+const INDEX_MAGIC_V5: &str = "DSIDX 5";
+// Version 4 only listed .iso files: each folder is read once more, for the
+// .cue files of Video CDs.
+const INDEX_MAGIC_V4: &str = "DSIDX 4";
 /// Before Blu-rays were checked for encryption and images without an ISO 9660
 /// file system were recognised: those are looked at again.
 const INDEX_MAGIC_V3: &str = "DSIDX 3";
@@ -154,6 +160,11 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    #[cfg(test)]
+    pub fn for_test(discs: Vec<Disc>, roots: Vec<LibraryRoot>) -> Catalog {
+        Catalog { discs, roots: Arc::new(roots), ..Default::default() }
+    }
+
     fn new(mut discs: Vec<Disc>, roots: Arc<Vec<LibraryRoot>>) -> Catalog {
         let mut placed: Vec<(String, Option<SetInfo>, String)> = discs.iter().map(|d| {
             let kind = roots.get(d.library).map(|r| r.kind).unwrap_or_default();
@@ -267,6 +278,8 @@ fn kind_code(k: Option<DiscKind>) -> &'static str {
         Some(DiscKind::DvdVideo) => "V",
         Some(DiscKind::DvdAudio) => "A",
         Some(DiscKind::Bluray) => "B",
+        Some(DiscKind::VideoCd) => "C",
+        Some(DiscKind::HdDvd) => "H",
         None => "-",
     }
 }
@@ -276,6 +289,8 @@ fn kind_from_code(s: &str) -> Option<Option<DiscKind>> {
         "V" => Some(DiscKind::DvdVideo),
         "A" => Some(DiscKind::DvdAudio),
         "B" => Some(DiscKind::Bluray),
+        "C" => Some(DiscKind::VideoCd),
+        "H" => Some(DiscKind::HdDvd),
         "-" => None,
         _ => return None,
     })
@@ -342,7 +357,8 @@ impl Index {
         let magic = lines.next()?.ok()?;
         let old = magic == INDEX_MAGIC_V2;
         let recheck = old || magic == INDEX_MAGIC_V3;
-        if magic != INDEX_MAGIC && !recheck {
+        let reread = recheck || magic == INDEX_MAGIC_V4 || magic == INDEX_MAGIC_V5;
+        if magic != INDEX_MAGIC && !reread {
             return None;
         }
         let mut idx = Index::default();
@@ -353,7 +369,7 @@ impl Index {
                 ["D", ..] if old => {}
                 ["D", root, rel, mtime, disc, css, subdirs, isos] => {
                     idx.dirs.insert((unesc(root)?, unesc(rel)?), DirRecord {
-                        mtime: mtime.parse().ok()?,
+                        mtime: if reread { 0 } else { mtime.parse().ok()? },
                         subdirs: split_list(subdirs)?,
                         isos: split_list(isos)?,
                         disc: kind_from_code(disc)?,
@@ -362,7 +378,7 @@ impl Index {
                 }
                 ["I", root, rel, size, mtime, probed, kind, css] => {
                     let kind = kind_from_code(kind)?;
-                    let again = recheck && matches!(kind, None | Some(DiscKind::Bluray));
+                    let again = kind.is_none() && reread || recheck && kind == Some(DiscKind::Bluray);
                     idx.isos.insert((unesc(root)?, unesc(rel)?), IsoRecord {
                         size: size.parse().ok()?,
                         mtime: mtime.parse().ok()?,
@@ -434,7 +450,7 @@ fn is_plain_dir(m: &Metadata) -> bool {
     m.is_dir() && !m.file_type().is_symlink() && !is_reparse(m)
 }
 
-fn is_plain_file(m: &Metadata) -> bool {
+pub fn is_plain_file(m: &Metadata) -> bool {
     m.is_file() && !m.file_type().is_symlink() && !is_reparse(m)
 }
 
@@ -447,8 +463,19 @@ fn skip_dir(name: &str) -> bool {
             .any(|s| s.eq_ignore_ascii_case(name))
 }
 
-fn is_iso_name(name: &str) -> bool {
-    name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".iso")
+/// The size and modification time of a disc image. A cue sheet stands for the
+/// .bin files it names. None for one that isn't there or isn't a plain file,
+/// or a sheet that makes no sense.
+fn image_stamp(path: &Path) -> Option<(u64, i64)> {
+    let plain = |p: &Path| fs::symlink_metadata(p).ok().filter(is_plain_file);
+    let own = plain(path)?;
+    if !crate::vcd::is_cue_name(&path.to_string_lossy()) {
+        return Some((own.len(), mtime_ns(&own)));
+    }
+    crate::vcd::files(path)?.iter().try_fold((0, mtime_ns(&own)), |(size, t), p| {
+        let m = plain(p)?;
+        Some((size + m.len(), t.max(mtime_ns(&m))))
+    })
 }
 
 /// Read a directory: its subdirectories and .iso files, or that it is a disc
@@ -459,6 +486,7 @@ fn list_dir(abs: &Path, skipped: &mut usize) -> io::Result<DirRecord> {
     let mut isos = Vec::new();
     let mut has = (false, None::<PathBuf>, false); // VIDEO_TS, AUDIO_TS path, BDMV
     let mut flat_ifo = false; // VIDEO_TS.IFO right here: a flat DVD folder
+    let mut hd = false; // HVDVD_TS: an HD DVD
     for entry in fs::read_dir(abs)? {
         let Ok(entry) = entry else { continue };
         let Ok(ft) = entry.file_type() else { continue };
@@ -476,10 +504,12 @@ fn list_dir(abs: &Path, skipped: &mut usize) -> io::Result<DirRecord> {
                 has.1 = Some(entry.path());
             } else if name.eq_ignore_ascii_case("BDMV") {
                 has.2 = true;
+            } else if name.eq_ignore_ascii_case("HVDVD_TS") {
+                hd = true;
             } else if !skip_dir(&name) {
                 subdirs.push(name);
             }
-        } else if ft.is_file() && is_iso_name(&name) {
+        } else if ft.is_file() && sets::is_image_name(&name) {
             isos.push(name);
         } else if ft.is_file() && name.eq_ignore_ascii_case("VIDEO_TS.IFO") {
             flat_ifo = true;
@@ -488,6 +518,8 @@ fn list_dir(abs: &Path, skipped: &mut usize) -> io::Result<DirRecord> {
     // Same precedence as the virtual image builder.
     let disc = if has.2 {
         Some(DiscKind::Bluray)
+    } else if hd {
+        Some(DiscKind::HdDvd)
     } else if has.1.as_deref().map(has_audio_ts_ifo).unwrap_or(false) {
         Some(DiscKind::DvdAudio)
     } else if has.0 || flat_ifo {
@@ -496,8 +528,9 @@ fn list_dir(abs: &Path, skipped: &mut usize) -> io::Result<DirRecord> {
         None
     };
     if disc.is_some() {
-        // A disc folder is one disc: nothing inside it is a separate entry.
-        subdirs.clear();
+        // A disc folder is one disc: nothing inside it is a separate entry,
+        // but for a "Disc 2" put next to the first disc's VIDEO_TS.
+        subdirs.retain(|n| sets::is_disc_name(n));
         isos.clear();
     }
     subdirs.sort();
@@ -587,7 +620,7 @@ pub fn scan(roots: &[LibraryRoot], prev: &Index, full: bool, threads: usize)
             (Source::Iso, Some(iso)) => !iso.probed,
             // Disc folders are recognised while scanning; only the encryption
             // check is left for later.
-            (Source::Folder, _) => matches!(f.kind, Some(DiscKind::DvdVideo | DiscKind::Bluray)) && f.css == Css::Unchecked,
+            (Source::Folder, _) => matches!(f.kind, Some(DiscKind::DvdVideo | DiscKind::Bluray | DiscKind::HdDvd)) && f.css == Css::Unchecked,
             _ => false,
         };
         if probe {
@@ -682,12 +715,8 @@ fn process(job: &Job, out: &Mutex<Out>, prev: &Index, root_keys: &[String], full
     }
     for name in rec.isos.iter().filter(|_| !loose) {
         let rel = join_rel(&job.rel, name);
-        let Ok(m) = fs::symlink_metadata(job.abs.join(name)) else { continue };
-        if !is_plain_file(&m) {
-            continue;
-        }
+        let Some((size, mt)) = image_stamp(&job.abs.join(name)) else { continue };
         let ikey = (key.0.clone(), rel.clone());
-        let (size, mt) = (m.len(), mtime_ns(&m));
         let rec = match prev.isos.get(&ikey) {
             Some(r) if !full && r.size == size && r.mtime == mt => *r,
             _ => IsoRecord { size, mtime: if recently(mt) { 0 } else { mt }, probed: false, kind: None,
@@ -751,7 +780,7 @@ fn disc_id(root: &str, rel: &str, seen: &mut HashSet<String>) -> String {
 fn make_title(rel: &str, root: &Path, _source: Source) -> String {
     let base = rel.split('/').find(|s| !s.is_empty()).map(str::to_string)
         .unwrap_or_else(|| root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-    let base = if is_iso_name(&base) { base[..base.len() - 4].to_string() } else { base };
+    let base = if sets::is_image_name(&base) { base[..base.len() - 4].to_string() } else { base };
     let t = if !base.contains(' ') { base.replace(['.', '_'], " ") } else { base };
     let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
     if t.is_empty() { "Untitled disc".to_string() } else { t }
@@ -773,6 +802,8 @@ pub struct Library {
     threads: usize,
     state: Mutex<State>,
     catalog: std::sync::RwLock<Arc<Catalog>>,
+    /// The artwork found beside the discs (localart.rs), from the last scan.
+    local_art: std::sync::RwLock<Arc<crate::localart::LocalArt>>,
     /// Bumped each time a new catalog is published, so clients can tell
     /// when the list of discs has changed.
     version: std::sync::atomic::AtomicU64,
@@ -827,6 +858,7 @@ impl Library {
             threads,
             state: Mutex::new(State { index, ..Default::default() }),
             catalog: std::sync::RwLock::new(Arc::new(Catalog::default())),
+            local_art: Default::default(),
             version: std::sync::atomic::AtomicU64::new(1),
             structures_left: std::sync::atomic::AtomicUsize::new(0),
             scan_lock: Mutex::new(()),
@@ -839,6 +871,10 @@ impl Library {
 
     pub fn catalog(&self) -> Arc<Catalog> {
         self.catalog.read().unwrap().clone()
+    }
+
+    pub fn local_art(&self) -> Arc<crate::localart::LocalArt> {
+        self.local_art.read().unwrap().clone()
     }
 
     /// Report scans and problems to [log] from now on.
@@ -999,6 +1035,12 @@ impl Library {
                 self.probe_isos(to_probe, &roots);
             }
             if current && self.generation.load(Ordering::SeqCst) == generation {
+                let art = crate::localart::find(&self.catalog());
+                let changed = art != **self.local_art.read().unwrap();
+                if changed {
+                    *self.local_art.write().unwrap() = Arc::new(art);
+                    self.version.fetch_add(1, Ordering::SeqCst);
+                }
                 break stats;
             }
             // The library folders changed meanwhile: scan what they are now.
@@ -1035,7 +1077,7 @@ impl Library {
                     format!("css:{}", d.id),
                     d.encrypted,
                     &format!("\"{}\" is copy-protected ({}) and can't be played until it's ripped without the protection", d.title,
-                        if d.kind == Some(DiscKind::Bluray) { "AACS" } else { "CSS" }),
+                        if matches!(d.kind, Some(DiscKind::Bluray | DiscKind::HdDvd)) { "AACS" } else { "CSS" }),
                     Some(&d.id),
                 );
             }
@@ -1068,7 +1110,7 @@ impl Library {
     }
 
     fn read_structure(&self, cat: &Catalog, d: &Disc) -> Option<String> {
-        if !matches!(d.kind, Some(DiscKind::DvdVideo) | Some(DiscKind::Bluray)) {
+        if !matches!(d.kind, Some(DiscKind::DvdVideo | DiscKind::Bluray | DiscKind::VideoCd | DiscKind::HdDvd)) {
             return None;
         }
         let path = cat.path(d);
@@ -1080,9 +1122,20 @@ impl Library {
             if let Some(json) = s.strip_prefix(&header) {
                 return Some(json.to_string());
             }
+            // Only what's read from Blu-rays has changed since.
+            let before = format!("DBSTRUCT {} {fp}\n", crate::structure::VERSION_BUT_BLURAY);
+            if let Some(json) = s.strip_prefix(&before).filter(|_| d.kind != Some(DiscKind::Bluray)) {
+                return Some(json.to_string());
+            }
         }
-        let disc = crate::discfs::open(&path, d.source == Source::Iso).ok()?;
-        let json = crate::structure::read(disc.as_ref()).ok()??.to_json();
+        let json = if d.kind == Some(DiscKind::VideoCd) {
+            crate::structure::read_vcd(&path).ok()?.to_json()
+        } else if d.kind == Some(DiscKind::HdDvd) {
+            crate::structure::read_hddvd(&path, d.source == Source::Iso).ok()?.to_json()
+        } else {
+            let disc = crate::discfs::open(&path, d.source == Source::Iso).ok()?;
+            crate::structure::read(disc.as_ref()).ok()??.to_json()
+        };
         let _ = fs::create_dir_all(&self.structure_dir);
         // Written whole, then renamed: a reader never sees half a file.
         let tmp = file.with_extension(format!("tmp{}", std::process::id()));
@@ -1104,13 +1157,13 @@ impl Library {
                 s.spawn(|| loop {
                     let Some(d) = work.lock().unwrap().next() else { break };
                     let readable = self.structure(&cat, d).is_some()
-                        || !matches!(d.kind, Some(DiscKind::DvdVideo) | Some(DiscKind::Bluray));
+                        || !matches!(d.kind, Some(DiscKind::DvdVideo | DiscKind::Bluray | DiscKind::VideoCd | DiscKind::HdDvd));
                     self.problem(
                         format!("structure:{}", d.id),
                         !readable,
                         &format!("Can't read the menus and titles of \"{}\" ({}). Its index file ({}) is missing or damaged, so the backup is probably incomplete",
                             d.title, d.rel_path,
-                            if d.kind == Some(DiscKind::Bluray) { "BDMV/index.bdmv" } else { "VIDEO_TS.IFO" }),
+                            match d.kind { Some(DiscKind::Bluray) => "BDMV/index.bdmv", Some(DiscKind::VideoCd) => "INFO.VCD", Some(DiscKind::HdDvd) => "ADV_OBJ/VPLST000.XPL", _ => "VIDEO_TS.IFO" }),
                         Some(&d.id),
                     );
                     self.structures_left.fetch_sub(1, Ordering::SeqCst);
@@ -1147,8 +1200,13 @@ impl Library {
                         Source::Iso => match crate::isoprobe::probe(&path) {
                             Ok(p) => {
                                 if p.kind.is_none() {
+                                    let why = if !crate::vcd::is_cue_name(&t.rel) {
+                                        "isn't a DVD, HD DVD or Blu-ray image"
+                                    } else {
+                                        "isn't a Video CD"
+                                    };
                                     self.note(crate::events::Level::Warning, "disc",
-                                        &format!("\"{}\" isn't a DVD or Blu-ray image, so it's left off the shelf", t.rel), None);
+                                        &format!("\"{}\" {why}, so it's left off the shelf", t.rel), None);
                                 }
                                 p
                             }
@@ -1161,7 +1219,10 @@ impl Library {
                         Source::Folder => crate::isoprobe::Probe {
                             kind: None, // already known from the scan
                             encrypted: crate::css::check_folder(&path).ok().flatten().or_else(|| {
-                                // Not a DVD: a Blu-ray folder.
+                                // Not a DVD: an HD DVD or Blu-ray folder.
+                                if let Ok(d) = crate::hddvd::HdDvd::open(&path, false) {
+                                    return d.encrypted().ok();
+                                }
                                 crate::aacs::check(crate::discfs::open(&path, false).ok()?.as_ref())
                             }),
                         },
@@ -1258,6 +1319,10 @@ fn structure_fingerprint(path: &Path, source: Source) -> Option<String> {
         let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).unwrap_or_default();
         (m.len(), t.as_nanos())
     };
+    if crate::vcd::is_cue_name(&path.to_string_lossy()) && source == Source::Iso {
+        let (len, t) = image_stamp(path)?;
+        return Some(format!("{len:x}-{t:x}"));
+    }
     if source == Source::Iso {
         let (len, t) = stamp(&fs::metadata(path).ok()?);
         return Some(format!("{len:x}-{t:x}"));
@@ -1271,7 +1336,7 @@ fn structure_fingerprint(path: &Path, source: Source) -> Option<String> {
     let mut any = false;
     for top in fs::read_dir(path).ok()?.flatten() {
         let name = top.file_name().to_string_lossy().to_ascii_uppercase();
-        if !(name == "VIDEO_TS" || name == "BDMV") || !top.file_type().is_ok_and(|t| t.is_dir()) {
+        if !matches!(name.as_str(), "VIDEO_TS" | "BDMV" | "HVDVD_TS" | "ADV_OBJ") || !top.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
         any = true;
@@ -1387,6 +1452,19 @@ mod tests {
         assert_eq!(make_title("Some Show/Season 1/Disc_1.iso", r, Source::Iso), "Some Show");
         assert_eq!(make_title("Some Film (1999)/Disc 2", r, Source::Folder), "Some Film (1999)");
         assert_eq!(make_title("", Path::new("/x/My_Disc"), Source::Folder), "My Disc");
+    }
+
+    #[test]
+    fn later_discs_beside_the_first() {
+        let dir = std::env::temp_dir().join(format!("beamdisc-beside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for d in ["VIDEO_TS", "Disc 2", "Disc 3", "Extras", "JACKET_P"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let r = list_dir(&dir, &mut 0).unwrap();
+        assert_eq!(r.disc, Some(DiscKind::DvdVideo));
+        assert_eq!(r.subdirs, ["Disc 2", "Disc 3"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

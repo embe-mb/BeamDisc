@@ -1,0 +1,63 @@
+take up an angle at the next clip, and don't report good images as broken
+
+A change of angle was dropped when the clip had no change point left: go on with
+the new angle in the next clip.
+
+An image consumer has to sign off when it has the whole image. Producers report
+an error to those still there after decoding, and a program that checked its
+images a moment later took them for broken and gave up.
+
+diff --git a/src/libbluray/bdj/java/java/awt/BDImageConsumer.java b/src/libbluray/bdj/java/java/awt/BDImageConsumer.java
+index 3f54a29..c44fe3f 100644
+--- a/src/libbluray/bdj/java/java/awt/BDImageConsumer.java
++++ b/src/libbluray/bdj/java/java/awt/BDImageConsumer.java
+@@ -95,6 +95,16 @@ class BDImageConsumer extends BDImage implements ImageConsumer {
+     }
+ 
+     public void imageComplete(int stat) {
++        /* A consumer has to sign off when it has the whole image. Producers
++         * report an error to those still there after decoding, which would make
++         * a good image look broken to a MediaTracker that checks a bit later. */
++        if (stat != SINGLEFRAMEDONE && producer != null) {
++            producer.removeConsumer(this);
++        }
++        if (stat == IMAGEERROR && (status & ImageObserver.ALLBITS) != 0) {
++            return;
++        }
++
+         switch (stat) {
+         case IMAGEERROR:
+             status |= ImageObserver.ERROR;
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index d6b762a..3edc9f8 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -2064,11 +2064,24 @@ static int _bd_read(BLURAY *bd, unsigned char *buf, int len)
+             if (bd->seamless_angle_change) {
+                 if (clip_pkt >= bd->angle_change_pkt) {
+                     if (clip_pkt >= st->clip->end_pkt) {
+-                        st->clip = nav_next_clip(bd->title, st->clip);
+-                        if (!_open_m2ts(bd, st)) {
+-                            return -1;
++                        /* No change point was left in this clip: the next one
++                         * starts with the new angle. */
++                        const NAV_CLIP *next = nav_next_clip(bd->title, st->clip);
++
++                        // split read()'s at clip boundary
++                        if (out_len) {
++                            return out_len;
++                        }
++                        if (next) {
++                            /* (updates the clips in place) */
++                            _change_angle(bd);
++                            st->clip = next;
++                            if (!_open_m2ts(bd, st)) {
++                                return -1;
++                            }
++                            bd->s_pos = (uint64_t)st->clip->title_pkt * 192L;
++                            clip_pkt  = SPN(st->clip_pos);
+                         }
+-                        bd->s_pos = (uint64_t)st->clip->title_pkt * 192L;
+                     } else {
+                         _change_angle(bd);
+                         _clip_seek_time(bd, bd->angle_change_time);

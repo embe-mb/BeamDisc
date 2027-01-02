@@ -39,6 +39,9 @@ enum Kind {
     Imdb,
     /// A path in the film database's image store: "/abc123.jpg".
     ImagePath,
+    /// A path in fanart.tv's image store, folders and all:
+    /// "/fanart/movies/1/moviedisc/some-name.png".
+    FanartPath,
     /// One of a fixed set of words.
     Word(&'static [&'static str]),
     Bool,
@@ -68,7 +71,17 @@ const FIELDS: &[(&str, Kind)] = &[
     ("season_name", Kind::Line(300)),
     ("imdb", Kind::Imdb),
     ("poster", Kind::ImagePath),
+    // A series' own poster, when "poster" is the season's.
+    ("show_poster", Kind::ImagePath),
     ("backdrop", Kind::ImagePath),
+    // The film's name as drawn on its posters, from the film database or
+    // else from fanart.tv; and a picture of the disc itself.
+    ("logo", Kind::ImagePath),
+    ("fanart_logo", Kind::FanartPath),
+    ("disc_art", Kind::FanartPath),
+    // Where logos and disc art have been looked for already (a client's own
+    // number), so that each disc is asked about once.
+    ("artwork", Kind::Digits(4)),
     // Where it came from ("tmdb" or "user"), whether the user changed it
     // (then automatic matching leaves it alone), and when automatic matching
     // last tried and found nothing (unix seconds).
@@ -81,7 +94,22 @@ const FIELDS: &[(&str, Kind)] = &[
 ];
 
 /// The few fields the disc list carries for every disc.
-const SUMMARY: &[&str] = &["title", "year", "poster", "source", "edited", "tried"];
+const SUMMARY: &[&str] = &["title", "year", "tmdb", "media", "poster", "show_poster", "artwork", "source", "edited", "tried",
+    // (to sort by)
+    "runtime", "rating"];
+
+/// The fields that can be changed without sending all the others.
+pub const ARTWORK: &[&str] = &["show_poster", "logo", "fanart_logo", "disc_art", "artwork"];
+
+/// The pictures a user can choose for a disc themselves.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Own {
+    Poster,
+    /// The whole show's, where Poster is one season's.
+    ShowPoster,
+    Logo,
+    DiscArt,
+}
 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Meta {
@@ -90,6 +118,12 @@ pub struct Meta {
     /// the film database's. Set by its own requests, so that looking the film
     /// up again or editing its details leaves it alone.
     pub cover: Option<String>,
+    /// The same, for the whole show, the logo and the picture of the disc.
+    pub own_show_poster: Option<String>,
+    pub own_logo: Option<String>,
+    pub own_disc_art: Option<String>,
+    /// The artwork beside the disc (localart.rs): never stored here.
+    pub local: Vec<(&'static str, String)>,
     pub watched: bool,
     /// Unix seconds when it was last marked watched.
     pub watched_at: i64,
@@ -100,6 +134,27 @@ pub struct Meta {
 impl Meta {
     pub fn get(&self, key: &str) -> Option<&str> {
         self.fields.get(key).map(|s| s.as_str())
+    }
+
+    pub fn own(&self, which: Own) -> &Option<String> {
+        match which {
+            Own::Poster => &self.cover,
+            Own::ShowPoster => &self.own_show_poster,
+            Own::Logo => &self.own_logo,
+            Own::DiscArt => &self.own_disc_art,
+        }
+    }
+
+    /// The chosen pictures, by the names they're stored and sent under.
+    fn pictures(&self) -> impl Iterator<Item = (&'static str, &String)> {
+        [("cover", &self.cover), ("own_show_poster", &self.own_show_poster), ("own_logo", &self.own_logo), ("own_disc_art", &self.own_disc_art)]
+            .into_iter()
+            .filter_map(|(k, v)| v.as_ref().map(|v| (k, v)))
+    }
+
+    /// The chosen pictures' names in art.rs's store.
+    pub fn picture_names(&self) -> Vec<String> {
+        self.pictures().map(|(_, v)| v.clone()).collect()
     }
 
     fn json(&self, keys: Option<&[&str]>) -> String {
@@ -116,8 +171,11 @@ impl Meta {
             };
             parts.push(format!("{}:{val}", string(k)));
         }
-        if let Some(c) = &self.cover {
-            parts.push(format!("\"cover\":{}", string(c)));
+        for (k, name) in self.pictures() {
+            parts.push(format!("{}:{}", string(k), string(name)));
+        }
+        for (k, name) in &self.local {
+            parts.push(format!("{}:{}", string(k), string(name)));
         }
         parts.push(format!("\"watched\":{}", self.watched));
         if self.watched_at > 0 {
@@ -143,6 +201,11 @@ impl Meta {
         self
     }
 
+    pub fn with_local(mut self, art: &crate::localart::LocalArt, id: &str) -> Meta {
+        self.local = art.of(id).map(|(k, n)| (k, n.clone())).collect();
+        self
+    }
+
     /// Every field, for one disc.
     pub fn to_json(&self) -> String {
         self.json(None)
@@ -158,8 +221,8 @@ impl Meta {
         for (k, v) in &self.fields {
             s += &format!("{k}={}\n", encode(v));
         }
-        if let Some(c) = &self.cover {
-            s += &format!("cover={c}\n");
+        for (k, name) in self.pictures() {
+            s += &format!("{k}={name}\n");
         }
         if self.watched {
             s += &format!("watched=1\nwatched_at={}\n", self.watched_at);
@@ -174,6 +237,9 @@ impl Meta {
             let Some(v) = decode(v) else { continue };
             match k {
                 "cover" => m.cover = Some(v).filter(|v| crate::art::valid_name(v)),
+                "own_show_poster" => m.own_show_poster = Some(v).filter(|v| crate::art::valid_name(v)),
+                "own_logo" => m.own_logo = Some(v).filter(|v| crate::art::valid_name(v)),
+                "own_disc_art" => m.own_disc_art = Some(v).filter(|v| crate::art::valid_name(v)),
                 "watched" => m.watched = v == "1",
                 "watched_at" => m.watched_at = v.parse().unwrap_or(0),
                 _ => {
@@ -221,7 +287,7 @@ pub fn parse_form(body: &[u8]) -> Result<BTreeMap<&'static str, String>, Invalid
         let k = form_decode(k).ok_or(Invalid::Body)?;
         let v = form_decode(v).ok_or(Invalid::Body)?;
         // Older apps send back every field they were given.
-        if k == "cover" {
+        if matches!(k.as_str(), "cover" | "own_show_poster" | "own_logo" | "own_disc_art") || k.starts_with("local_") {
             continue;
         }
         let Some((key, kind)) = FIELDS.iter().find(|(f, _)| *f == k) else {
@@ -265,6 +331,13 @@ fn check(kind: Kind, v: &str) -> Result<String, ()> {
             !stem.is_empty() && stem.len() <= 80
                 && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
                 && matches!(ext, "jpg" | "jpeg" | "png" | "webp")
+        }
+        Kind::FanartPath => {
+            let (stem, ext) = v.rsplit_once('.').unwrap_or(("", ""));
+            v.len() <= 200 && matches!(ext, "png" | "jpg")
+                && stem.strip_prefix("/fanart/").is_some_and(|rest| rest.split('/').all(|part| {
+                    !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                }))
         }
         Kind::Word(words) => words.contains(&v),
         Kind::Bool => v == "0" || v == "1" || v == "true" || v == "false",
@@ -318,11 +391,11 @@ fn form_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn encode(s: &str) -> String {
+pub(crate) fn encode(s: &str) -> String {
     s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A")
 }
 
-fn decode(s: &str) -> Option<String> {
+pub(crate) fn decode(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -339,12 +412,12 @@ fn decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 /// Disc ids are hex (library.rs); anything else never names a file.
-fn safe_id(id: &str) -> bool {
+pub(crate) fn safe_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -384,19 +457,32 @@ impl MetaStore {
         self.update(id, |m| m.fields = fields)
     }
 
+    /// Replace the artwork fields alone (see ARTWORK).
+    pub fn set_artwork(&self, id: &str, fields: BTreeMap<&'static str, String>) -> io::Result<Meta> {
+        self.update(id, |m| {
+            m.fields.retain(|k, _| !ARTWORK.contains(k));
+            m.fields.extend(fields.into_iter().filter(|(k, _)| ARTWORK.contains(k)));
+        })
+    }
+
     /// Forget the metadata fields (watched state stays).
     pub fn clear(&self, id: &str) -> io::Result<Meta> {
         self.update(id, |m| m.fields.clear())
     }
 
-    /// The poster the user chose for this disc (None: the film database's).
-    pub fn set_cover(&self, id: &str, cover: Option<String>) -> io::Result<Meta> {
-        self.update(id, |m| m.cover = cover)
+    /// The picture the user chose for this disc (None: the usual one).
+    pub fn set_own(&self, id: &str, which: Own, name: Option<String>) -> io::Result<Meta> {
+        self.update(id, |m| match which {
+            Own::Poster => m.cover = name,
+            Own::ShowPoster => m.own_show_poster = name,
+            Own::Logo => m.own_logo = name,
+            Own::DiscArt => m.own_disc_art = name,
+        })
     }
 
-    /// Whether any disc uses this poster.
-    pub fn cover_used(&self, name: &str) -> bool {
-        self.all.lock().unwrap().values().any(|m| m.cover.as_deref() == Some(name))
+    /// Whether any disc uses this picture.
+    pub fn picture_used(&self, name: &str) -> bool {
+        self.all.lock().unwrap().values().any(|m| m.pictures().any(|(_, n)| n == name))
     }
 
     /// Delete everything stored for these discs.
@@ -525,17 +611,58 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bd-cover-{}", std::process::id()));
         let name = format!("{}.jpg", "0a".repeat(16));
         let s = MetaStore::open(&dir);
-        s.set_cover("ab12", Some(name.clone())).unwrap();
+        s.set_own("ab12", Own::Poster, Some(name.clone())).unwrap();
         // An older app sends the field back with the rest.
-        s.set_fields("ab12", parse_form(format!("title=A&poster=%2Fx.jpg&cover={name}").as_bytes()).unwrap()).unwrap();
+        s.set_fields("ab12", parse_form(format!("title=A&poster=%2Fx.jpg&cover={name}&local_cover=local-1.jpg").as_bytes()).unwrap()).unwrap();
         s.clear("ab12").unwrap();
         let s = MetaStore::open(&dir);
         assert_eq!(s.get("ab12").cover.as_deref(), Some(name.as_str()));
         assert!(s.get("ab12").summary_json().contains(&format!("\"cover\":\"{name}\"")));
-        assert!(s.cover_used(&name));
-        s.set_cover("ab12", None).unwrap();
-        assert!(!s.cover_used(&name));
+        assert!(s.picture_used(&name));
+        s.set_own("ab12", Own::Poster, None).unwrap();
+        assert!(!s.picture_used(&name));
         assert_eq!(Meta::from_file("cover=../../x.jpg\n").cover, None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn artwork_changes_alone() {
+        let dir = std::env::temp_dir().join(format!("bd-artwork-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let own = format!("{}.png", "0b".repeat(16));
+        let s = MetaStore::open(&dir);
+        s.set_fields("ab12", parse_form(b"title=A&logo=%2Fold.png").unwrap()).unwrap();
+        s.set_own("ab12", Own::DiscArt, Some(own.clone())).unwrap();
+        // A show's poster and its season's are apart.
+        s.set_own("ab12", Own::ShowPoster, Some(own.clone())).unwrap();
+        assert_eq!(s.get("ab12").cover, None);
+        assert!(s.get("ab12").summary_json().contains("own_show_poster"));
+        assert_eq!(Meta::from_file(&s.get("ab12").to_file()).own_show_poster.as_deref(), Some(own.as_str()));
+        s.set_own("ab12", Own::ShowPoster, None).unwrap();
+        // The other fields stay, even if some are sent along.
+        s.set_artwork("ab12", parse_form(b"title=B&disc_art=%2Ffanart%2Fmovies%2F1%2Fmoviedisc%2Fa-1.png&artwork=2").unwrap()).unwrap();
+        let m = MetaStore::open(&dir).get("ab12");
+        assert_eq!((m.get("title"), m.get("logo")), (Some("A"), None));
+        assert_eq!(m.get("disc_art"), Some("/fanart/movies/1/moviedisc/a-1.png"));
+        assert_eq!(m.own_disc_art.as_deref(), Some(own.as_str()));
+        assert!(m.summary_json().contains("\"artwork\":2") && !m.summary_json().contains("disc_art\":\"/"));
+        assert_eq!(m.picture_names(), [own.clone()]);
+        assert!(s.picture_used(&own));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_list_has_what_it_sorts_by() {
+        let m = Meta::from_file("title=A\nruntime=97\nrating=7.7\noverview=Long\n").summary_json();
+        assert!(m.contains("runtime") && m.contains("7.7") && !m.contains("Long"), "{m}");
+    }
+
+    #[test]
+    fn fanart_paths_stay_in_their_store() {
+        for bad in ["/x.png", "/fanart/", "/fanart/.png", "/fanart/../a.png", "/fanart//a.png", "/fanart/a.svg", "//evil/fanart/a.png",
+                    "/fanart/a.png?x", "https://assets.fanart.tv/fanart/a.png", "/fanart/a/b.c.png"] {
+            assert!(check(Kind::FanartPath, bad).is_err(), "{bad}");
+        }
+        assert!(check(Kind::FanartPath, "/fanart/some-film-5f1.png").is_ok());
     }
 }

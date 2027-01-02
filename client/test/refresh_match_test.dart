@@ -34,6 +34,19 @@ void main() {
     expect(pickRefresh(fps: ntsc, current: 59, rates: [59, 75]), isNull);
   });
 
+  test('frames that already sit evenly on the screen', () {
+    expect(fitsScreen(41708, 60), isTrue); // film, 3:2
+    expect(fitsScreen(42200, 60), isTrue); // as measured, a little off
+    expect(fitsScreen(41708, 120), isTrue);
+    expect(fitsScreen(33367, 60), isTrue);
+    expect(fitsScreen(40000, 60), isFalse); // PAL film
+    expect(fitsScreen(40000, 50), isTrue);
+    expect(fitsScreen(41708, 75), isFalse);
+    expect(fitsScreen(16683, 60), isFalse); // every refresh: nothing to save
+    expect(fitsScreen(37000, 60), isFalse); // between two
+    expect(fitsScreen(0, 60), isFalse);
+  });
+
   test('disc frame rates', () {
     expect(discFps(bluray: false, height: 480), closeTo(59.94, 0.01));
     expect(discFps(bluray: false, height: 576), 50);

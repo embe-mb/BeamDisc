@@ -1,0 +1,110 @@
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index e0043a4..48dc4d0 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -3036,6 +3036,68 @@ BLURAY_TITLE_INFO* bd_get_playlist_info(BLURAY *bd, uint32_t playlist, unsigned
+     return _get_mpls_info(bd, 0, playlist, angle);
+ }
+ 
++static unsigned _fill_pip_placements(const MPLS_PL *pl, BLURAY_PIP_PLACEMENT *out)
++{
++    unsigned ii, jj, count = 0;
++
++    for (ii = 0; ii < pl->ext_pip_data_count; ii++) {
++        const MPLS_PIP_METADATA *m = &pl->ext_pip_data[ii];
++        const MPLS_STN *stn;
++
++        if (m->timeline_type != pip_timeline_sync_mainpath || m->clip_ref >= pl->list_count) {
++            continue;
++        }
++        stn = &pl->play_item[m->clip_ref].stn;
++        /* stream type 3: in the main clip, on a sub-path */
++        if (m->secondary_video_ref >= stn->num_secondary_video ||
++            stn->secondary_video[m->secondary_video_ref].stream_type != 3) {
++            continue;
++        }
++
++        for (jj = 0; jj < m->data_count; jj++, count++) {
++            if (out) {
++                out[count].clip           = m->clip_ref;
++                out[count].stream         = m->secondary_video_ref;
++                out[count].time           = (uint64_t)m->data[jj].time * 2;
++                out[count].x              = m->data[jj].xpos;
++                out[count].y              = m->data[jj].ypos;
++                out[count].scale          = m->data[jj].scale_factor;
++                out[count].luma_key       = m->luma_key_flag;
++                out[count].luma_key_limit = m->upper_limit_luma_key;
++            }
++        }
++    }
++
++    return count;
++}
++
++unsigned bd_get_pip_placements(BLURAY *bd, uint32_t playlist, BLURAY_PIP_PLACEMENT **list)
++{
++    NAV_TITLE *title;
++    char mpls_name[11];
++    unsigned count;
++
++    *list = NULL;
++
++    if (playlist > 99999 || snprintf(mpls_name, sizeof(mpls_name), "%05u.mpls", playlist) != 10) {
++        return 0;
++    }
++
++    title = nav_title_open(bd->disc, mpls_name, 0);
++    if (!title) {
++        return 0;
++    }
++
++    count = _fill_pip_placements(title->pl, NULL);
++    if (count) {
++        *list = calloc(count, sizeof(**list));
++        count = *list ? _fill_pip_placements(title->pl, *list) : 0;
++    }
++
++    nav_title_close(&title);
++    return count;
++}
++
+ void bd_free_title_info(BLURAY_TITLE_INFO *title_info)
+ {
+     unsigned int ii;
+diff --git a/src/libbluray/bluray.h b/src/libbluray/bluray.h
+index 95d551a..29cc52e 100644
+--- a/src/libbluray/bluray.h
++++ b/src/libbluray/bluray.h
+@@ -1101,6 +1101,32 @@ BD_PUBLIC int bd_read_skip_still(BLURAY *bd);
+  */
+ BD_PUBLIC BLURAY_TITLE_INFO* bd_get_playlist_info(BLURAY *bd, uint32_t playlist, unsigned angle);
+ 
++/** Where the disc puts a picture-in-picture video, from a point in a clip on */
++typedef struct bd_pip_placement {
++    uint32_t clip;            /**< index of the clip (play item) in the playlist */
++    uint32_t stream;          /**< index in the clip's sec_video_streams */
++    uint64_t time;            /**< clip time it applies from, 90kHz (see in_time of the clip) */
++    uint16_t x;               /**< left edge, in pixels of the main video */
++    uint16_t y;               /**< top edge, in pixels of the main video */
++    uint8_t  scale;           /**< 1: as it is, 2: half, 3: quarter, 4: one and a half, 5: full screen */
++    uint8_t  luma_key;        /**< dark pixels are see-through */
++    uint8_t  luma_key_limit;  /**< the brightest luma that is */
++} BLURAY_PIP_PLACEMENT;
++
++/**
++ *
++ *  Get the placement of a playlist's picture-in-picture videos
++ *
++ *  Only of those that are in the same stream as the main video, and run with
++ *  it. Entries of one stream are in the order of their time.
++ *
++ * @param bd  BLURAY object
++ * @param playlist playlist number
++ * @param list set to an array the caller releases with free(), or to NULL
++ * @return number of entries
++ */
++BD_PUBLIC unsigned bd_get_pip_placements(BLURAY *bd, uint32_t playlist, BLURAY_PIP_PLACEMENT **list);
++
+ /**
+  *
+  *  Get sound effect

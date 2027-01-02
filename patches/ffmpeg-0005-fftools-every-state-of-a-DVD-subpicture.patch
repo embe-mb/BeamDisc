@@ -1,0 +1,83 @@
+Subject: [PATCH] fftools: convert every state of a DVD subpicture
+
+The DVD subpicture decoder returns a subpicture that changes while it is
+shown (a fade, a staged reveal) as several subtitles, the later ones when
+it is asked again with an empty packet (ffmpeg-0001). ffmpeg only asked at
+the end of the file, so a subtitle that fades in vanished after its first
+step. Ask after every subpicture, with its time stamp.
+
+And a subtitle without an end time was cleared right after it was drawn
+when converted to DVB subtitles: leave it up until the next one.
+
+Only for the server's converter (build/ffmpeg).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/fftools/ffmpeg_dec.c
++++ b/fftools/ffmpeg_dec.c
+@@ -631,8 +631,8 @@
+     return process_subtitle(dp, dp->sub_heartbeat);
+ }
+ 
+-static int transcode_subtitles(DecoderPriv *dp, const AVPacket *pkt,
+-                               AVFrame *frame)
++static int transcode_subtitle(DecoderPriv *dp, const AVPacket *pkt,
++                              AVFrame *frame, int *got)
+ {
+     AVPacket *flush_pkt = NULL;
+     AVSubtitle subtitle;
+@@ -668,6 +668,7 @@
+         return exit_on_error ? ret : 0;
+     }
+ 
++    *got = got_output;
+     if (!got_output)
+         return pkt ? 0 : AVERROR_EOF;
+ 
+@@ -689,6 +690,32 @@
+     return process_subtitle(dp, frame);
+ }
+ 
++static int transcode_subtitles(DecoderPriv *dp, const AVPacket *pkt,
++                               AVFrame *frame)
++{
++    int got = 0;
++    int ret = transcode_subtitle(dp, pkt, frame, &got);
++
++    /* A DVD subpicture that changes while it is shown is several subtitles:
++     * the decoder keeps the others until it is asked with an empty packet. */
++    if (ret >= 0 && got && pkt && pkt->size &&
++        dp->dec_ctx->codec_id == AV_CODEC_ID_DVD_SUBTITLE) {
++        AVPacket *more = av_packet_alloc();
++        if (!more)
++            return AVERROR(ENOMEM);
++        more->pts       = pkt->pts;
++        more->time_base = pkt->time_base;
++        while (ret >= 0 && got) {
++            av_frame_unref(frame);
++            got = 0;
++            ret = transcode_subtitle(dp, more, frame, &got);
++        }
++        av_packet_free(&more);
++    }
++
++    return ret;
++}
++
+ static int packet_decode(DecoderPriv *dp, AVPacket *pkt, AVFrame *frame)
+ {
+     AVCodecContext *dec = dp->dec_ctx;
+--- a/fftools/ffmpeg_enc.c
++++ b/fftools/ffmpeg_enc.c
+@@ -470,8 +470,10 @@
+     /* Note: DVB subtitle need one packet to draw them and one other
+        packet to clear them */
+     /* XXX: signal it in the codec context ? */
++    /* (without an end, it stays until the next one) */
+     if (enc->codec_id == AV_CODEC_ID_DVB_SUBTITLE)
+-        nb = 2;
++        nb = !sub->end_display_time ||
++             sub->end_display_time == UINT32_MAX ? 1 : 2;
+     else if (enc->codec_id == AV_CODEC_ID_ASS)
+         nb = FFMAX(sub->num_rects, 1);
+     else

@@ -1,0 +1,383 @@
+let BD-J applications resize and move the video
+
+The size and place that an application asked for (AWTVideoSizeControl,
+BackgroundVideoPresentationControl) were only remembered.
+bd_register_video_area_proc() passes them to the player, which has to do the
+scaling. The area ends with the player or the title.
+
+Also use the vertical factor for the height, and report the size and the clip
+region of the source as such.
+
+diff --git a/src/libbluray/bdj/java/org/videolan/Libbluray.java b/src/libbluray/bdj/java/org/videolan/Libbluray.java
+index 672981a..8819b9a 100644
+--- a/src/libbluray/bdj/java/org/videolan/Libbluray.java
++++ b/src/libbluray/bdj/java/org/videolan/Libbluray.java
+@@ -658,6 +658,12 @@ public class Libbluray {
+         return selectRateN(nativePointer, rate, start ? 1 : 2) == 1 ? true : false;
+     }
+ 
++    /* All in parts of 1: the place on the screen, and what part of the video goes there */
++    public static void setVideoArea(float x, float y, float w, float h,
++                                    float srcX, float srcY, float srcW, float srcH) {
++        setVideoAreaN(nativePointer, x, y, w, h, srcX, srcY, srcW, srcH);
++    }
++
+     /*
+      * Register access
+      */
+@@ -899,6 +905,8 @@ public class Libbluray {
+     private static native void setKeyInterestN(long np, int mask);
+     private static native long tellTimeN(long np);
+     private static native int selectRateN(long np, float rate, int reason);
++    private static native void setVideoAreaN(long np, float x, float y, float w, float h,
++                                             float srcX, float srcY, float srcW, float srcH);
+     private static native int writeRegN(long np, int is_psr, int num, int value, int psr_value_mask);
+     private static native int readRegN(long np, int is_psr, int num);
+     private static native int setVirtualPackageN(long np, String vpPath, boolean psrBackup);
+diff --git a/src/libbluray/bdj/java/org/videolan/media/content/playlist/BackgroundVideoPresentationControlImpl.java b/src/libbluray/bdj/java/org/videolan/media/content/playlist/BackgroundVideoPresentationControlImpl.java
+index ae6464c..5eac25e 100644
+--- a/src/libbluray/bdj/java/org/videolan/media/content/playlist/BackgroundVideoPresentationControlImpl.java
++++ b/src/libbluray/bdj/java/org/videolan/media/content/playlist/BackgroundVideoPresentationControlImpl.java
+@@ -29,6 +29,7 @@ import org.dvb.media.BackgroundVideoPresentationControl;
+ import org.dvb.media.VideoTransformation;
+ import org.havi.ui.HScreenPoint;
+ import org.havi.ui.HScreenRectangle;
++import org.videolan.Libbluray;
+ import org.videolan.StreamInfo;
+ import org.videolan.TIClip;
+ 
+@@ -56,7 +57,7 @@ public class BackgroundVideoPresentationControlImpl extends VideoControl
+     public boolean setVideoTransformation(VideoTransformation transform) {
+         if (transform == null)
+             return false;
+-        setClipRegion(transform.getClipRegion());
++        setSourceArea(transform.getClipRegion());
+         HScreenPoint pos = transform.getVideoPosition();
+         float[] scales = transform.getScalingFactors();
+         Dimension vd = getInputVideoSize();
+@@ -64,7 +65,7 @@ public class BackgroundVideoPresentationControlImpl extends VideoControl
+         setVideoArea(new HScreenRectangle(
+                                           pos.x, pos.y,
+                                           vd.width * scales[0] / sd.width,
+-                                          vd.height * scales[0] / sd.height));
++                                          vd.height * scales[1] / sd.height));
+         return true;
+     }
+ 
+@@ -105,11 +106,11 @@ public class BackgroundVideoPresentationControlImpl extends VideoControl
+     }
+ 
+     public Dimension getSourceVideoSize() {
+-        return getVideoSize();
++        return getInputVideoSize();
+     }
+ 
+     public boolean setSize(AWTVideoSize size) {
+-        setClipRegion(size.getSource());
++        setSourceArea(size.getSource());
+         setVideoArea(getNormalizedRectangle(getScreenSize(), size.getDestination()));
+         return true;
+     }
+@@ -139,5 +140,26 @@ public class BackgroundVideoPresentationControlImpl extends VideoControl
+         return new AWTVideoSize(sr, dr);
+     }
+ 
++    protected void applyArea() {
++        HScreenRectangle dst = getActiveVideoArea();
++        HScreenRectangle src = getSourceArea();
++        synchronized (BackgroundVideoPresentationControlImpl.class) {
++            active = this;
++            Libbluray.setVideoArea(dst.x, dst.y, dst.width, dst.height,
++                                   src.x, src.y, src.width, src.height);
++        }
++    }
++
++    /* The player is gone: back to the whole screen, unless another one has taken over. */
++    protected void release() {
++        synchronized (BackgroundVideoPresentationControlImpl.class) {
++            if (active == this) {
++                active = null;
++                Libbluray.setVideoArea(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
++            }
++        }
++    }
++
++    private static BackgroundVideoPresentationControlImpl active = null;
+     private Handler player;
+ }
+diff --git a/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java b/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java
+index 70325e7..7f4a2c3 100644
+--- a/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java
++++ b/src/libbluray/bdj/java/org/videolan/media/content/playlist/Handler.java
+@@ -168,6 +168,9 @@ public class Handler extends BDHandler {
+                     return new ConnectionErrorEvent(this);
+                 }
+ 
++                /* each player has a video area of its own */
++                ((BackgroundVideoPresentationControlImpl)controls[2]).applyArea();
++
+                 updateTime(new Time(Libbluray.tellTime() * TO_SECONDS));
+ 
+                 currentLocator = new BDLocator(sourceLocator.toExternalForm());
+@@ -199,6 +202,11 @@ public class Handler extends BDHandler {
+         }
+     }
+ 
++    protected ControllerErrorEvent doClose() {
++        ((BackgroundVideoPresentationControlImpl)controls[2]).release();
++        return super.doClose();
++    }
++
+     protected ControllerErrorEvent doStop(boolean eof) {
+         Libbluray.selectRate(0.0f, false);
+         if (!eof) {
+diff --git a/src/libbluray/bdj/java/org/videolan/media/content/playlist/VideoControl.java b/src/libbluray/bdj/java/org/videolan/media/content/playlist/VideoControl.java
+index 32185ec..afa7757 100644
+--- a/src/libbluray/bdj/java/org/videolan/media/content/playlist/VideoControl.java
++++ b/src/libbluray/bdj/java/org/videolan/media/content/playlist/VideoControl.java
+@@ -73,9 +73,16 @@ public abstract class VideoControl extends StreamControl implements VideoPresent
+     }
+ 
+     protected void setVideoArea(HScreenRectangle rectangle) {
+-        org.videolan.Logger.unimplemented("VideoControl", "setVideoArea");
+         dstArea = rectangle;
+-        // TODO
++        applyArea();
++    }
++
++    /* Tell the player where to show the video. Only the main video can be moved. */
++    protected void applyArea() {
++    }
++
++    protected HScreenRectangle getSourceArea() {
++        return srcArea;
+     }
+ 
+     public Dimension getInputVideoSize() {
+@@ -111,10 +118,16 @@ public abstract class VideoControl extends StreamControl implements VideoPresent
+     }
+ 
+     public Rectangle getClipRegion() {
+-        return getRectangle(getVideoSize(), srcArea);
++        return getRectangle(getInputVideoSize(), srcArea);
+     }
+ 
+     public Rectangle setClipRegion(Rectangle clipRect) {
++        Rectangle r = setSourceArea(clipRect);
++        applyArea();
++        return r;
++    }
++
++    protected Rectangle setSourceArea(Rectangle clipRect) {
+         Dimension vd = getInputVideoSize();
+         if ((vd.width == 0) || (vd.height == 0))
+             return new Rectangle(0, 0);
+@@ -123,9 +136,6 @@ public abstract class VideoControl extends StreamControl implements VideoPresent
+         else
+             srcArea = new HScreenRectangle(0.0f, 0.0f, 1.0f, 1.0f);
+ 
+-        //TODO
+-        org.videolan.Logger.unimplemented("VideoControl", "setClipRegion");
+-
+         return getRectangle(vd, srcArea);
+     }
+ 
+diff --git a/src/libbluray/bdj/native/org_videolan_Libbluray.c b/src/libbluray/bdj/native/org_videolan_Libbluray.c
+index f88000a..e96738f 100644
+--- a/src/libbluray/bdj/native/org_videolan_Libbluray.c
++++ b/src/libbluray/bdj/native/org_videolan_Libbluray.c
+@@ -354,6 +354,34 @@ JNIEXPORT jint JNICALL Java_org_videolan_Libbluray_selectRateN(JNIEnv * env,
+     return 1;
+ }
+ 
++/* NaN and infinity end up at the lower limit */
++static float _limit(jfloat v, float lo, float hi)
++{
++    return v > lo ? (v < hi ? v : hi) : lo;
++}
++
++JNIEXPORT void JNICALL Java_org_videolan_Libbluray_setVideoAreaN(JNIEnv * env,
++        jclass cls, jlong np, jfloat x, jfloat y, jfloat w, jfloat h,
++        jfloat src_x, jfloat src_y, jfloat src_w, jfloat src_h) {
++    BLURAY* bd = (BLURAY*)(intptr_t)np;
++    BLURAY_VIDEO_AREA area;
++
++    BD_DEBUG(DBG_JNI, "setVideoAreaN(%.3f,%.3f %.3fx%.3f from %.3f,%.3f %.3fx%.3f)\n",
++             (float)x, (float)y, (float)w, (float)h,
++             (float)src_x, (float)src_y, (float)src_w, (float)src_h);
++
++    area.x     = _limit(x, -4, 4);
++    area.y     = _limit(y, -4, 4);
++    area.w     = _limit(w, 0, 4);
++    area.h     = _limit(h, 0, 4);
++    area.src_x = _limit(src_x, 0, 1);
++    area.src_y = _limit(src_y, 0, 1);
++    area.src_w = _limit(src_w, 0, 1 - area.src_x);
++    area.src_h = _limit(src_h, 0, 1 - area.src_y);
++
++    bdpriv_set_video_area(bd, &area);
++}
++
+ JNIEXPORT jint JNICALL Java_org_videolan_Libbluray_readRegN(JNIEnv * env,
+         jclass cls, jlong np, jint is_psr, jint num) {
+     BLURAY* bd = (BLURAY*)(intptr_t)np;
+@@ -711,6 +739,11 @@ Java_org_videolan_Libbluray_methods[] =
+         CC("(J)J"),
+         VC(Java_org_videolan_Libbluray_tellTimeN),
+     },
++    {
++        CC("setVideoAreaN"),
++        CC("(JFFFFFFFF)V"),
++        VC(Java_org_videolan_Libbluray_setVideoAreaN),
++    },
+     {
+         CC("selectRateN"),
+         CC("(JFI)I"),
+diff --git a/src/libbluray/bdj/native/org_videolan_Libbluray.h b/src/libbluray/bdj/native/org_videolan_Libbluray.h
+index b119464..db59089 100644
+--- a/src/libbluray/bdj/native/org_videolan_Libbluray.h
++++ b/src/libbluray/bdj/native/org_videolan_Libbluray.h
+@@ -212,6 +212,14 @@ JNIEXPORT jlong JNICALL Java_org_videolan_Libbluray_tellTimeN
+ JNIEXPORT jint JNICALL Java_org_videolan_Libbluray_selectRateN
+   (JNIEnv *, jclass, jlong, jfloat, jint);
+ 
++/*
++ * Class:     org_videolan_Libbluray
++ * Method:    setVideoAreaN
++ * Signature: (JFFFFFFFF)V
++ */
++JNIEXPORT void JNICALL Java_org_videolan_Libbluray_setVideoAreaN
++  (JNIEnv *, jclass, jlong, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat);
++
+ /*
+  * Class:     org_videolan_Libbluray
+  * Method:    writeRegN
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index 3edc9f8..20ac0fe 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -175,6 +175,11 @@ struct bluray {
+     bd_argb_overlay_proc_f argb_overlay_proc;
+     BD_ARGB_BUFFER      *argb_buffer;
+     BD_MUTEX             argb_buffer_mutex;
++
++    /* video area set by BD-J application */
++    void                *video_area_proc_handle;
++    bd_video_area_proc_f video_area_proc;
++    BD_MUTEX             video_area_mutex;
+ };
+ 
+ /* Stream Packet Number = byte offset / 192. Avoid 64-bit division. */
+@@ -1376,6 +1381,15 @@ void bdpriv_unlock_osd_buffer(BLURAY *bd)
+     bd_mutex_unlock(&bd->argb_buffer_mutex);
+ }
+ 
++void bdpriv_set_video_area(BLURAY *bd, const BLURAY_VIDEO_AREA *area)
++{
++    bd_mutex_lock(&bd->video_area_mutex);
++    if (bd->video_area_proc) {
++        bd->video_area_proc(bd->video_area_proc_handle, area);
++    }
++    bd_mutex_unlock(&bd->video_area_mutex);
++}
++
+ /*
+  * handle graphics updates from BD-J layer
+  */
+@@ -1480,6 +1494,7 @@ static void _stop_bdj(BLURAY *bd)
+ {
+     if (bd->bdjava != NULL) {
+         bdj_process_event(bd->bdjava, BDJ_EVENT_STOP, 0);
++        bdpriv_set_video_area(bd, NULL);
+         _queue_event(bd, BD_EVENT_STILL, 0);
+         _queue_event(bd, BD_EVENT_KEY_INTEREST_TABLE, 0);
+     }
+@@ -1521,6 +1536,7 @@ BLURAY *bd_init(void)
+ 
+     bd_mutex_init(&bd->mutex);
+     bd_mutex_init(&bd->argb_buffer_mutex);
++    bd_mutex_init(&bd->video_area_mutex);
+ 
+     env = getenv("LIBBLURAY_PERSISTENT_STORAGE");
+     if (env) {
+@@ -1649,6 +1665,7 @@ void bd_close(BLURAY *bd)
+ 
+     bd_mutex_destroy(&bd->mutex);
+     bd_mutex_destroy(&bd->argb_buffer_mutex);
++    bd_mutex_destroy(&bd->video_area_mutex);
+ 
+     BD_DEBUG(DBG_BLURAY, "BLURAY destroyed!\n");
+ 
+@@ -4500,6 +4517,20 @@ void bd_register_argb_overlay_proc(BLURAY *bd, void *handle, bd_argb_overlay_pro
+     bd_mutex_unlock(&bd->argb_buffer_mutex);
+ }
+ 
++void bd_register_video_area_proc(BLURAY *bd, void *handle, bd_video_area_proc_f func)
++{
++    if (!bd) {
++        return;
++    }
++
++    bd_mutex_lock(&bd->video_area_mutex);
++
++    bd->video_area_proc        = func;
++    bd->video_area_proc_handle = handle;
++
++    bd_mutex_unlock(&bd->video_area_mutex);
++}
++
+ int bd_get_sound_effect(BLURAY *bd, unsigned sound_id, BLURAY_SOUND_EFFECT *effect)
+ {
+     if (!bd || !effect) {
+diff --git a/src/libbluray/bluray.h b/src/libbluray/bluray.h
+index ef51f33..af679a0 100644
+--- a/src/libbluray/bluray.h
++++ b/src/libbluray/bluray.h
+@@ -1025,6 +1025,35 @@ BD_PUBLIC void bd_register_overlay_proc(BLURAY *bd, void *handle, bd_overlay_pro
+  */
+ BD_PUBLIC void bd_register_argb_overlay_proc(BLURAY *bd, void *handle, bd_argb_overlay_proc_f func, struct bd_argb_buffer_s *buf);
+ 
++/** Where a BD-J application wants the video, in parts of 1 */
++typedef struct bd_video_area {
++    float x, y, w, h;                  /**< place on the screen */
++    float src_x, src_y, src_w, src_h;  /**< part of the video to show there */
++} BLURAY_VIDEO_AREA;
++
++/**
++ * Video area handler
++ *
++ * @param handle opaque handle that was given to bd_register_video_area_proc()
++ * @param area   new area, NULL for the whole video on the whole screen
++ */
++typedef void (*bd_video_area_proc_f)(void *handle, const BLURAY_VIDEO_AREA *area);
++
++/**
++ *  Register handler for the size and place of the video in BD-J titles
++ *
++ *  An application can show the video in a small part of the screen, next to its
++ *  menu. The overlay planes are not affected.
++ *
++ *  Callback function can be called at any time by a thread created by Java VM.
++ *  Only one call is executed at a time.
++ *
++ * @param bd  BLURAY object
++ * @param handle  application-specific handle that will be passed to handler function
++ * @param func  handler function pointer, NULL to unregister
++ */
++BD_PUBLIC void bd_register_video_area_proc(BLURAY *bd, void *handle, bd_video_area_proc_f func);
++
+ 
+ /*
+  * Playback with on-disc menus
+diff --git a/src/libbluray/bluray_internal.h b/src/libbluray/bluray_internal.h
+index 73b6984..fd3bc64 100644
+--- a/src/libbluray/bluray_internal.h
++++ b/src/libbluray/bluray_internal.h
+@@ -87,4 +87,7 @@ BD_PRIVATE void                     bdpriv_unlock_osd_buffer(struct bluray *bd);
+ BD_PRIVATE void  bdpriv_bdj_osd_cb(struct bluray *bd, const unsigned *img, int w, int h,
+                                    int x0, int y0, int x1, int y1);
+ 
++struct bd_video_area;
++BD_PRIVATE void  bdpriv_set_video_area(struct bluray *bd, const struct bd_video_area *area);
++
+ #endif  /* _BLURAY_INTERNAL_H_ */

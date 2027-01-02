@@ -8,12 +8,13 @@
 /// menu, and the menus themselves.
 library;
 
+import 'disc_names.dart';
 import 'tracks.dart';
 
 enum TitleClass { main, extra, clip, loop, interactive }
 
 class DiscTitle {
-  DiscTitle(this.n, this.seconds, this.cls, {this.audio = const [], this.subs = const [], this.aspect, this.standard = '', this.captions = false, this.letterbox = false, this.chapterNames = const []});
+  DiscTitle(this.n, this.seconds, this.cls, {this.audio = const [], this.subs = const [], this.aspect, this.standard = '', this.captions = false, this.letterbox = false, this.chapterNames = const [], this.pip = false, this.stereo = false, this.sameAs = const [], this.chapters = 0});
 
   /// DVD: title number (1-based). Blu-ray: playlist number (00800.mpls = 800).
   final int n;
@@ -42,6 +43,18 @@ class DiscTitle {
   /// own text gives them. Empty strings, and chapters past the end, have none.
   final List<String> chapterNames;
 
+  /// How many chapters it has (0: not known).
+  final int chapters;
+
+  /// Blu-ray: a small second picture can be shown over it.
+  final bool pip;
+
+  /// Blu-ray: other playlists that play exactly the same.
+  final List<int> sameAs;
+
+  /// Blu-ray: it's in 3D.
+  final bool stereo;
+
   static List<DiscTrack> _tracks(Object? v) => [
         for (final t in (v as List? ?? const []))
           if (t is Map) DiscTrack.fromJson(t.cast<String, dynamic>()),
@@ -62,6 +75,10 @@ class DiscTitle {
         standard: (j['standard'] as String?) ?? '',
         captions: j['captions'] == true,
         letterbox: j['letterbox'] == true,
+        chapters: (j['chapters'] as num?)?.toInt() ?? 0,
+        pip: j['pip'] == true,
+        stereo: j['stereo'] == true,
+        sameAs: [for (final n in (j['same_as'] as List? ?? const [])) if (n is num) n.toInt()],
         chapterNames: [for (final n in (j['chapter_names'] as List? ?? const [])) n is String ? n : ''],
         aspect: switch (j['aspect']) { '4:3' => '4:3', '16:9' => '16:9', _ => null },
       );
@@ -69,7 +86,7 @@ class DiscTitle {
 
 class DiscStructure {
   DiscStructure(this.isBluray, this.titles, {this.hasMenu = true, this.film, this.skippable, this.regions = const [],
-      this.disc = '', this.lines = '', this.hdr = '', this.bytes = 0, this.report = const [], this.javaMenus = false});
+      this.disc = '', this.lines = '', this.hdr = '', this.bytes = 0, this.report = const [], this.javaMenus = false, this.numberMenus = false, this.name = '', this.set, this.fileSizes = const [], this.names});
 
   final bool isBluray;
   final List<DiscTitle> titles;
@@ -90,6 +107,9 @@ class DiscStructure {
   /// Blu-ray: any of its titles or menus is a Java program (BD-J).
   final bool javaMenus;
 
+  /// Video CD: it has menus worked with numbers (Playback Control).
+  final bool numberMenus;
+
   /// DVD: the regions it plays in. Empty: all, or not known.
   final List<int> regions;
 
@@ -106,6 +126,33 @@ class DiscStructure {
   /// A technical report on the film: parts ("Video", "Audio #1"), each a
   /// list of names and values.
   final List<(String, List<(String, String)>)> report;
+
+  /// Blu-ray: the disc's own name for itself (empty: none given), and which
+  /// disc of how many it says it is.
+  final String name;
+  final (int, int)? set;
+
+  /// The sizes of the files a disc database knows it by, in order: a DVD's
+  /// VIDEO_TS, a Blu-ray's clips. Empty: not all known.
+  final List<int> fileSizes;
+
+  /// The names its extras and tracks were given (null: an older server,
+  /// which can't keep any).
+  DiscNames? names;
+
+  /// The title or playlist with this number, or the one it's a copy of.
+  DiscTitle? titleOf(int n) =>
+      titles.where((t) => t.n == n).firstOrNull ?? titles.where((t) => t.sameAs.contains(n)).firstOrNull;
+
+  static List<int> _sizes(Map<String, dynamic> j) {
+    final l = switch (j['kind']) {
+      'bluray' => j['clips'],
+      // (The server lists 200 at most.)
+      'dvd' => switch (j['files']) { final List f when f.length < 200 => [for (final x in f) x is Map ? x['size'] : null], _ => null },
+      _ => null,
+    };
+    return l is List && l.every((n) => n is int) ? l.cast<int>() : const [];
+  }
 
   static List<(String, List<(String, String)>)> _report(Object? v) => [
         for (final p in (v is List ? v : const []))
@@ -129,6 +176,11 @@ class DiscStructure {
         bytes: [for (final f in (j['files'] as List? ?? const [])) if (f is Map && f['size'] is num) (f['size'] as num).toInt()].fold(0, (a, b) => a + b),
         report: _report(j['report']),
         javaMenus: [j['first_play'], j['top_menu'], ...(j['bd_titles'] as List? ?? const [])].contains('bdj'),
+        numberMenus: j['top_menu'] == 'pbc',
+        fileSizes: _sizes(j),
+        names: DiscNames.fromJson(j['names']),
+        name: j['name'] is String ? j['name'] as String : '',
+        set: switch (j['set']) { [final int n, final int of] => (n, of), _ => null },
       );
 
   /// The class of what's playing.

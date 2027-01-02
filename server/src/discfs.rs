@@ -39,6 +39,12 @@ pub trait DiscFs {
     /// Single 2048-byte blocks of a file, by their number in it, in the
     /// order asked for. None for a block past its end.
     fn blocks(&self, path: &[&str], which: &[u64]) -> io::Result<Vec<Option<[u8; SECTOR]>>>;
+    /// Where a file's bytes are, to read them without this: the file they're
+    /// in (None: the image itself), and its stretches there as (first byte,
+    /// how many). None if it doesn't exist or isn't all there.
+    fn place(&self, _path: &[&str]) -> io::Result<Option<(Option<PathBuf>, Vec<(u64, u64)>)>> {
+        Ok(None)
+    }
 }
 
 /// Open a disc for reading: an .iso image or a disc folder.
@@ -155,6 +161,12 @@ impl DiscFs for FolderFs {
         let r = Reader { size: f.metadata()?.len(), f };
         which.iter().map(|&n| r.sector(n)).collect()
     }
+
+    fn place(&self, path: &[&str]) -> io::Result<Option<(Option<PathBuf>, Vec<(u64, u64)>)>> {
+        let Some(p) = self.resolve(path, false)? else { return Ok(None) };
+        let len = fs::metadata(&p)?.len();
+        Ok(Some((Some(p), vec![(0, len)])))
+    }
 }
 
 // ---- images ------------------------------------------------------------------
@@ -205,7 +217,7 @@ struct ImageFs {
 impl ImageFs {
     /// Whether a video disc's folder is there with something in it.
     fn has_disc_folder(&self) -> bool {
-        ["VIDEO_TS", "BDMV", "AUDIO_TS"].iter()
+        ["VIDEO_TS", "BDMV", "AUDIO_TS", "HVDVD_TS"].iter()
             .any(|d| matches!(self.list(&[d]), Ok(Some(l)) if !l.is_empty()))
     }
 
@@ -289,6 +301,38 @@ impl DiscFs for ImageFs {
                 .collect(),
             _ => Ok(vec![None; which.len()]),
         }
+    }
+
+    fn place(&self, path: &[&str]) -> io::Result<Option<(Option<PathBuf>, Vec<(u64, u64)>)>> {
+        const S: u64 = SECTOR as u64;
+        let runs = match (&self.fs, self.walk(path)?) {
+            (ImageKind::Udf(u), Some(Node::Udf(icb))) => {
+                let Some((false, mut left, ..)) = u.entry(&self.r, icb)? else { return Ok(None) };
+                let Some(exts) = u.extents(&self.r, icb)? else { return Ok(None) };
+                let mut runs = Vec::new();
+                for (part, lbn, bytes) in exts {
+                    let bytes = bytes.min(left);
+                    if bytes == 0 {
+                        break;
+                    }
+                    let last = lbn.checked_add(((bytes - 1) / S) as u32);
+                    let (Some(a), Some(b)) = (u.sector_of(part, lbn), last.and_then(|l| u.sector_of(part, l))) else { return Ok(None) };
+                    if b - a.min(b) != (bytes - 1) / S {
+                        return Ok(None); // not in one piece after all
+                    }
+                    runs.push((a.saturating_mul(S), bytes));
+                    left -= bytes;
+                }
+                if left > 0 {
+                    return Ok(None);
+                }
+                runs
+            }
+            (_, Some(Node::Iso { lba, len, is_dir: false })) => vec![(lba.saturating_mul(S), len)],
+            _ => return Ok(None),
+        };
+        let inside = |r: &(u64, u64)| r.0.checked_add(r.1).is_some_and(|e| e <= self.r.size);
+        Ok(runs.iter().all(inside).then_some((None, runs)))
     }
 }
 

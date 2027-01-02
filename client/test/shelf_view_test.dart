@@ -22,6 +22,14 @@ void main() {
     expect(ids(const ShelfView(descending: true).apply(all, '')), ['c', 'b', 'a']);
   });
 
+  test('a leading The, A or An is left out of the order', () {
+    final l = groupTitles([
+      disc('1', 'The Zebra'), disc('2', 'Middle'), disc('3', 'A Banana'), disc('4', 'An Apple'),
+      disc('5', 'Theory'), disc('6', 'The'), disc('7', '"Cherry"'), disc('8', 'Anchor'),
+    ]);
+    expect(ids(const ShelfView().apply(l, '')), ['8', '4', '3', '7', '2', '6', '5', '1']);
+  });
+
   test('sorts by date added, release, runtime and rating; unknown values last', () {
     expect(ids(const ShelfView(sortBy: SortBy.added, descending: true).apply(all, '')), ['a', 'c', 'b']);
     expect(ids(const ShelfView(sortBy: SortBy.released, descending: true).apply(all, '')), ['b', 'a', 'c']);
@@ -42,5 +50,14 @@ void main() {
     expect(ids(const ShelfView().apply(all, '1999')), ['a']);
     expect(ids(const ShelfView().apply(all, 'comedy bravo')), ['b']);
     expect(ids(const ShelfView().apply(all, 'nothing')), isEmpty);
+  });
+
+  test('Video CDs are a format of their own', () {
+    final v = disc('v', 'Victor', kind: 'vcd');
+    expect(v.kind, DiscKind.vcd);
+    final with_ = groupTitles([a, b, v]);
+    expect(ids(const ShelfView(format: FormatFilter.vcd).apply(with_, '')), ['v']);
+    expect(ids(const ShelfView(format: FormatFilter.dvd).apply(with_, '')), ['a']);
+    expect(ids(const ShelfView(format: FormatFilter.bluray).apply(with_, '')), ['b']);
   });
 }

@@ -23,6 +23,25 @@ G_DECLARE_FINAL_TYPE(TextureGL, texture_gl, TEXTURE_GL, TEXTURE_GL, FlTextureGL)
 TextureGL* texture_gl_new(VideoOutput* video_output);
 
 /**
+ * @brief BeamDisc: starts the thread mpv draws on, once |video_output| has its
+ * render context, and stops it, before that context is freed.
+ */
+void texture_gl_start(TextureGL* self);
+void texture_gl_stop(TextureGL* self);
+
+/**
+ * @brief BeamDisc: draws mpv's current picture and shows it when due. Any
+ * thread.
+ */
+void texture_gl_draw(TextureGL* self);
+
+/**
+ * @brief BeamDisc: glDrawArrays for mpv, in strips with a pause for others
+ * between them.
+ */
+void texture_gl_draw_arrays(guint32 mode, gint32 first, gint32 count);
+
+/**
  * @brief Populates texture with video frame.
  */
 gboolean texture_gl_populate_texture(FlTextureGL* texture,

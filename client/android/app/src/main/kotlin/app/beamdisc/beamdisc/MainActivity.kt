@@ -2,6 +2,7 @@ package app.beamdisc.beamdisc
 
 import android.app.AlertDialog
 import android.content.BroadcastReceiver
+import android.content.ContentValues
 import android.content.Context
 import android.content.DialogInterface
 import android.content.Intent
@@ -12,16 +13,21 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.text.InputType
 import android.util.Log
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import android.webkit.MimeTypeMap
 import android.widget.EditText
 import android.widget.FrameLayout
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.io.IOException
 import kotlin.concurrent.thread
 
 class MainActivity : FlutterActivity() {
@@ -45,6 +51,23 @@ class MainActivity : FlutterActivity() {
         // focuses nothing, and the first key of a remote or keyboard was lost.
         findViewById<View>(FLUTTER_VIEW_ID)?.let { if (!it.isFocused) it.requestFocus() }
     }
+
+    // Flutter's newer renderer (Impeller) shows no video, or only its shapes in
+    // false colours, on NVIDIA's Tegra chips: the SHIELD TV
+    // (github.com/flutter/flutter/issues/159503). Its older one works there.
+    override fun getFlutterEngineFlags(): List<String> {
+        val flags = super.getFlutterEngineFlags()
+        // (A file named "older-renderer" in the app's folder on shared storage
+        // does the same on any device, to try it there.)
+        val older = isTegra() || File(getExternalFilesDir(null), "older-renderer").exists()
+        if (older) Log.i("BeamDisc", "using Flutter's older renderer")
+        return if (older) flags + "--enable-impeller=false" else flags
+    }
+
+    private fun isTegra() =
+        Build.MANUFACTURER.equals("NVIDIA", ignoreCase = true) ||
+            Build.HARDWARE.contains("tegra", ignoreCase = true) ||
+            Build.BOARD.contains("tegra", ignoreCase = true)
 
     override fun onDestroy() {
         setPlaying(false)
@@ -73,6 +96,15 @@ class MainActivity : FlutterActivity() {
                         }
                         runOnUiThread { result.success(home) }
                     }
+                    "saveDownload" -> thread {
+                        val place = try {
+                            saveDownload(call.argument<String>("name")!!, call.argument<ByteArray>("data")!!)
+                        } catch (e: Exception) {
+                            Log.e("BeamDisc", "saving a disc's file", e)
+                            null
+                        }
+                        runOnUiThread { if (place != null) result.success(place) else result.error("save", "couldn't be saved", null) }
+                    }
                     "displayModes" -> result.success(displayModes())
                     "setDisplayMode" -> {
                         val id = call.arguments as? Int
@@ -83,6 +115,32 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    /** Put a file from a disc in the device's Downloads, and say where it went. */
+    private fun saveDownload(name: String, data: ByteArray): String {
+        val plain = name.substringAfterLast('/').substringAfterLast('\\')
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            // Older ones would need to ask for all of the storage: the app's own folder there.
+            val folder = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: throw IOException("no storage")
+            File(folder, plain).writeBytes(data)
+            return folder.path
+        }
+        val type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(plain.substringAfterLast('.', "").lowercase())
+        val at = contentResolver.insert(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, plain)
+                put(MediaStore.Downloads.MIME_TYPE, type ?: "application/octet-stream")
+            },
+        ) ?: throw IOException("no place for it")
+        try {
+            (contentResolver.openOutputStream(at) ?: throw IOException("can't write it")).use { it.write(data) }
+        } catch (e: Exception) {
+            contentResolver.delete(at, null, null)
+            throw e
+        }
+        return "Downloads"
     }
 
     // ---- sharing the device's audio with other apps ----

@@ -454,7 +454,7 @@ class _GuidePainter extends CustomPainter {
     _shape(c, Path()..addRRect(RRect.fromRectAndRadius(const Rect.fromLTRB(164, 180, 832, 432), const Radius.circular(14))));
 
     final used = <String>{
-      'Esc', 'F', 'F11', 'T', 'P', 'M', 'Backspace', 'Enter', 'Space', 'PgUp', 'PgDn', '↑', '↓', '←', '→',
+      'Esc', 'F', 'F11', 'T', 'P', 'M', 'R', 'G', 'Y', 'B', 'Backspace', 'Enter', 'Space', 'PgUp', 'PgDn', '↑', '↓', '←', '→',
       if (_tv) 'Tab',
     };
     if (!_desktop) used.removeAll({'F', 'F11'});
@@ -510,6 +510,7 @@ class _GuidePainter extends CustomPainter {
       _Callout([top('Backspace')], const Offset(690, 80), 'Backspace\nPrevious disc menu', AxisDirection.up),
       _Callout([top('PgUp'), top('PgDn')], const Offset(890, 120),
           'PgUp / PgDn\nPrevious / next chapter\nPgDn also skips warnings', AxisDirection.up),
+      _Callout([bottom('G')], const Offset(140, 470), 'R G Y B\nColour buttons (Blu-ray)', AxisDirection.down),
       _Callout([bottom('Space')], const Offset(330, 470), 'Space\nPlay / pause', AxisDirection.down),
       _Callout([bottom('M')], const Offset(500, 470), 'M\nRoot menu', AxisDirection.down),
       _Callout([bottom('Enter')], const Offset(640, 470),

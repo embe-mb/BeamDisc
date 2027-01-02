@@ -4,7 +4,8 @@ part of 'player.dart';
 /// (timeline, time, play/pause, ±10 s, chapters, volume); OK (or the Menu /
 /// Start button, or Back) opens a translucent side menu with the disc's
 /// menus, chapters, tracks and Exit. On a disc menu, OK presses the disc's
-/// button, so the side menu is on Menu / Start / Back there.
+/// button, so the side menu is on Menu / Start / Back there. A Video CD's
+/// menus are worked by number: OK opens a number pad.
 extension _TvUi on _PlayerScreenState {
   static bool _isMenuKey(LogicalKeyboardKey k) =>
       k == LogicalKeyboardKey.contextMenu ||
@@ -19,6 +20,11 @@ extension _TvUi on _PlayerScreenState {
     final k = e.logicalKey;
     if (_tvPanel != _TvPanel.none) {
       _tvKeepOpen();
+      if (_tvPanel == _TvPanel.numbers && _typed.isNotEmpty) {
+        // On the way to the next digit; leaving drops what was typed.
+        if (_dirs.containsKey(k)) _awaitDigit();
+        if (_isBackKey(k) || _isMenuKey(k)) _dropTyped();
+      }
       if (_isBackKey(k)) return _did(_tvBack);
       if (_isMenuKey(k)) {
         return _did(() => _tvPanel == _TvPanel.sidebar ? _tvClose() : _tvOpen(_TvPanel.sidebar));
@@ -35,13 +41,19 @@ extension _TvUi on _PlayerScreenState {
     }
 
     if (_menu) {
+      // Left and Right turn the pages. Up and Down have nothing to move
+      // through: they lead to the numbers too.
+      if (_vcd != null &&
+          (_isSelectKey(k) || k == LogicalKeyboardKey.arrowUp || k == LogicalKeyboardKey.arrowDown)) {
+        return _did(() => _tvOpen(_TvPanel.numbers));
+      }
       if (_dirs.containsKey(k)) return _did(() => _nav(_dirs[k]!));
       if (_isSelectKey(k)) return _did(() => _nav('select'));
       return _commonKeys(k);
     }
 
     if (_isSelectKey(k)) {
-      return _did(() => _skipVisible ? _skip() : _tvOpen(_TvPanel.sidebar));
+      return _did(() => _skipVisible ? _skip() : _pipOfferVisible ? _takePip() : _tvOpen(_TvPanel.sidebar));
     }
     if (k == LogicalKeyboardKey.space || k == LogicalKeyboardKey.mediaPlayPause) return _did(_togglePause);
     if (_programme) {
@@ -61,6 +73,8 @@ extension _TvUi on _PlayerScreenState {
       if (!mounted) return;
       if (p == _TvPanel.transport) {
         _tvPlayFocus.requestFocus();
+      } else if (p == _TvPanel.numbers) {
+        _tvPadFocus.requestFocus();
       } else {
         _tvFocusFirst();
       }
@@ -119,9 +133,11 @@ extension _TvUi on _PlayerScreenState {
             margin: const EdgeInsets.all(32),
             padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
             decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(30)),
-            child: const Text('Menu or Back: options', style: TextStyle(color: Colors.white, fontSize: 18)),
+            child: Text(_vcd == null ? 'Menu or Back: options' : 'OK: numbers  ·  ← →: pages  ·  Back: options',
+                style: const TextStyle(color: Colors.white, fontSize: 18)),
           ),
         ),
+      Positioned(right: 48, bottom: 48, child: _pipOffer(scale: 1.4, key: 'Press OK')),
       Positioned(
         right: 48,
         bottom: 48,
@@ -135,6 +151,7 @@ extension _TvUi on _PlayerScreenState {
         ]),
       ),
       _tvTransport(),
+      if (_vcd != null) Positioned.fill(child: LayoutBuilder(builder: (_, c) => _tvNumbers(c.biggest))),
       _tvSidebar(),
     ]);
   }
@@ -217,6 +234,48 @@ extension _TvUi on _PlayerScreenState {
     );
   }
 
+  /// A Video CD's choices, as on a player's remote. Beside the picture it
+  /// stays for as long as a menu is on (OK moves into it).
+  Widget _tvNumbers(Size box) {
+    final open = _tvPanel == _TvPanel.numbers;
+    final fit = _padRoom(box, 0, most: 84);
+    final shown = open || fit != null && _menu && _tvPanel == _TvPanel.none;
+    final key = fit?.key ?? 76;
+    final size = key * 0.8;
+    Widget digit(int n) => _TvButton(
+        text: '$n', label: '$n', size: size, gap: key * 0.1, focusNode: n == 1 ? _tvPadFocus : null, onPressed: () => _typeDigit(n));
+    return Stack(children: [AnimatedPositioned(
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOut,
+      top: 0,
+      bottom: 0,
+      right: shown ? fit?.edge ?? 40 : -320,
+      child: IgnorePointer(
+        ignoring: !shown,
+        child: ExcludeFocus(
+          excluding: !open,
+          child: Center(
+            child: FocusScope(
+              child: Container(
+                padding: EdgeInsets.symmetric(horizontal: 4, vertical: 4 + key * 0.1),
+                decoration: BoxDecoration(color: const Color(0xCC1C1C1E), borderRadius: BorderRadius.circular(28)),
+                child: Column(mainAxisSize: MainAxisSize.min, spacing: key * 0.2, children: [
+                  for (final row in const [[1, 2, 3], [4, 5, 6], [7, 8, 9]])
+                    Row(mainAxisSize: MainAxisSize.min, children: [for (final n in row) digit(n)]),
+                  Row(mainAxisSize: MainAxisSize.min, children: [
+                    _TvButton(icon: Icons.undo, label: 'Return', size: size, gap: key * 0.1, onPressed: () => _tvDo(() => _nav('prev'))),
+                    digit(0),
+                    _TvButton(text: 'OK', label: 'OK', size: size, gap: key * 0.1, onPressed: _numberOk),
+                  ]),
+                ]),
+              ),
+            ),
+          ),
+        ),
+      ),
+    )]);
+  }
+
   Widget _tvSidebar() {
     final open = _tvPanel == _TvPanel.sidebar;
     const width = 460.0;
@@ -235,14 +294,19 @@ extension _TvUi on _PlayerScreenState {
             child: Padding(
               padding: const EdgeInsets.fromLTRB(36, 48, 28, 32),
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                // The film's title. Today the disc's name; scraped metadata
-                // will replace it later.
-                Text(widget.disc.title,
+                PlayingTitle(widget.disc,
+                    centered: true,
                     maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white, fontSize: 30, fontWeight: FontWeight.w700)),
-                const SizedBox(height: 6),
-                Text(_tvStatusLine(), style: const TextStyle(color: Colors.white70, fontSize: 17)),
+                    logoSize: const Size(340, 130),
+                    style: const TextStyle(color: Colors.white, fontSize: 30, fontWeight: FontWeight.w700),
+                    partStyle: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w600)),
+                SizedBox(height: logoImage(widget.disc.meta) == null ? 6 : 18),
+                SizedBox(
+                  width: double.infinity,
+                  child: Text(_tvStatusLine(),
+                      textAlign: logoImage(widget.disc.meta) == null ? TextAlign.start : TextAlign.center,
+                      style: const TextStyle(color: Colors.white70, fontSize: 17)),
+                ),
                 const SizedBox(height: 24),
                 Expanded(child: open ? _tvSidebarList() : const SizedBox()),
               ]),
@@ -261,20 +325,12 @@ extension _TvUi on _PlayerScreenState {
         child: ClipRect(
           child: BackdropFilter(
             filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+            enabled: !AppWindow.videoUnder,
             child: const SizedBox.expand(),
           ),
         ),
       ),
-      const Positioned.fill(
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              colors: [Color(0x59000000), Color(0xA6000000), Color(0xFF000000)],
-              stops: [0.0, 0.5, 1.0],
-            ),
-          ),
-        ),
-      ),
+      Positioned.fill(child: CustomPaint(painter: _SideShade(alone: AppWindow.videoUnder))),
       child,
     ]);
   }
@@ -303,7 +359,7 @@ extension _TvUi on _PlayerScreenState {
   }
 
   String _tvStatusLine() {
-    final kind = _isBluray ? 'Blu-ray' : 'DVD';
+    final kind = _isBluray ? 'Blu-ray' : _isVcd ? 'Video CD' : _isHdDvd ? 'HD DVD' : 'DVD';
     if (_onMenu) return '$kind · Disc menu';
     if (_dur == Duration.zero) return kind;
     return [
@@ -329,9 +385,14 @@ extension _TvUi on _PlayerScreenState {
     });
   }
 
+  /// Subtitles are the film's: a disc's menu has none to choose. (A Blu-ray's
+  /// pop-up menu is over the film.)
+  bool get _tvSubsOk => !_menu || _overFilm;
+
   Widget _tvSidebarList() {
     final List<Widget> items;
-    switch (_tvSubmenu) {
+    // (A menu can come up while the subtitles' list is open.)
+    switch (_tvSubmenu == 'subs' && !_tvSubsOk ? null : _tvSubmenu) {
       case 'chapters':
         items = [
           _tvHeader('Chapters'),
@@ -350,6 +411,7 @@ extension _TvUi on _PlayerScreenState {
           for (final t in _audioTracks)
             _TvTile(
               label: _audioLabel(t),
+              lang: t.lang,
               detail: t.detail.isEmpty ? null : t.detail,
               checked: _audioSelected(t),
               focusNode: _audioSelected(t) ? _tvCheckedFocus : null,
@@ -362,9 +424,48 @@ extension _TvUi on _PlayerScreenState {
           for (final t in _subTracks)
             _TvTile(
               label: _subLabel(t),
+              lang: t.lang,
+              badge: (on) => _PlayerScreenState._subBadge(t, height: 18, onLight: on),
               checked: _subSelected(t),
               focusNode: _subSelected(t) ? _tvCheckedFocus : null,
               onPressed: () => _tvDo(() => _pickSubtitle(t)),
+            ),
+          if (_captionsHidden)
+            _TvTile(label: 'Caption style', checked: false, more: true, onPressed: () => _tvDo(_openCaptionStyle)),
+        ];
+      case 'voice':
+        items = [
+          _tvHeader('Sound Channel'),
+          for (final v in VcdVoice.values)
+            _TvTile(
+              label: v.label.split(' (').first,
+              detail: v == VcdVoice.both ? null : 'Karaoke: usually ${v == VcdVoice.left ? 'the music' : 'with the singer'}',
+              checked: v == _voice,
+              focusNode: v == _voice ? _tvCheckedFocus : null,
+              onPressed: () => _tvDo(() => _pickVoice(v)),
+            ),
+        ];
+      case '3d':
+        items = [
+          _tvHeader('3D'),
+          for (final m in Stereo3d.values)
+            _TvTile(
+              label: m.label,
+              checked: m == _stereo,
+              focusNode: m == _stereo ? _tvCheckedFocus : null,
+              onPressed: () => _tvDo(() => _pickStereo(m)),
+            ),
+        ];
+      case 'colours':
+        items = [
+          _tvHeader(_hd != null ? 'A, B, C and D Buttons' : 'Colour Buttons'),
+          for (final (name, label, color) in ColourKeys.all)
+            _TvTile(
+              icon: _hd != null ? Icons.radio_button_unchecked : Icons.circle,
+              iconColor: _hd != null ? null : color,
+              label: _hd != null ? ColourKeys.letterOf(name) : label,
+              focusNode: name == 'red' ? _tvCheckedFocus : null,
+              onPressed: () => _tvDo(() => _nav(name)),
             ),
         ];
       case 'angle':
@@ -396,12 +497,22 @@ extension _TvUi on _PlayerScreenState {
           _TvTile(icon: Icons.play_arrow, flipIcon: true, label: 'Exit Menu', onPressed: _tvClose),
           // DVD remotes: Top Menu = the disc's title menu, Menu = the root
           // menu of what's playing. Blu-ray: Top Menu and Pop-up Menu.
-          if (!_filmAlone) _TvTile(
+          if (_vcd case final v?) ...[
+            _TvTile(icon: Icons.home_outlined, label: 'Disc Menu', onPressed: () => _tvDo(() => _nav('menu'))),
+            _TvTile(
+              icon: Icons.dialpad,
+              label: 'Numbers',
+              detail: 'Choose from the disc\'s menu',
+              onPressed: () => _tvOpen(_TvPanel.numbers),
+            ),
+            if (v.canBack) _TvTile(icon: Icons.undo, label: 'Return', onPressed: () => _tvDo(() => _nav('prev'))),
+          ],
+          if (!_filmAlone && !_isVcd) _TvTile(
             icon: Icons.home_outlined,
             label: 'Top Menu',
             onPressed: () => _tvDo(() => _menuCall(_isBluray ? 'menu' : 'title-menu')),
           ),
-          if (!_isBluray)
+          if (!_isBluray && !_filmAlone && !_isVcd)
             _TvTile(
               icon: Icons.menu_book,
               label: 'Root Menu',
@@ -412,9 +523,18 @@ extension _TvUi on _PlayerScreenState {
           // Menu" went: the Chapters list does that job.)
           if (_isBluray && !_filmAlone)
             _TvTile(
-              icon: Icons.picture_in_picture_alt,
+              icon: Icons.menu_open,
               label: 'Pop-up Menu',
               onPressed: () => _tvDo(() => _nav('popup')),
+            ),
+          if (_colours)
+            _TvTile(
+              icon: Icons.settings_remote_outlined,
+              label: _hd != null ? 'A, B, C and D Buttons' : 'Colour Buttons',
+              detail: 'Used by some discs, often for bookmarks',
+              more: true,
+              focusNode: _tvRow('colours'),
+              onPressed: () => _tvSub('colours'),
             ),
           if (_chapterStarts.length > 1)
             _TvTile(
@@ -434,7 +554,7 @@ extension _TvUi on _PlayerScreenState {
               focusNode: _tvRow('audio'),
               onPressed: () => _tvSub('audio'),
             ),
-          if (_subTracks.length > 1)
+          if (_tvSubsOk && _subTracks.length > 1)
             _TvTile(
               icon: Icons.subtitles_outlined,
               label: 'Subtitle Track',
@@ -442,6 +562,15 @@ extension _TvUi on _PlayerScreenState {
               more: true,
               focusNode: _tvRow('subs'),
               onPressed: () => _tvSub('subs'),
+            ),
+          if (_isVcd)
+            _TvTile(
+              icon: Icons.mic_none,
+              label: 'Sound Channel',
+              detail: _voice.label.split(' (').first,
+              more: true,
+              focusNode: _tvRow('voice'),
+              onPressed: () => _tvSub('voice'),
             ),
           if (_hasAngles)
             _TvTile(
@@ -451,6 +580,23 @@ extension _TvUi on _PlayerScreenState {
               more: true,
               focusNode: _tvRow('angle'),
               onPressed: () => _tvSub('angle'),
+            ),
+          if (_has3d)
+            _TvTile(
+              icon: Icons.threed_rotation,
+              label: '3D',
+              detail: _stereo.label,
+              more: true,
+              focusNode: _tvRow('3d'),
+              onPressed: () => _tvSub('3d'),
+            ),
+          if (_hasPip)
+            _TvTile(
+              icon: _pipIcon,
+              label: 'Picture-in-picture',
+              detail: _pipOn ? 'On' : 'Off',
+              focusNode: _tvRow('pip'),
+              onPressed: () => _tvDo(_togglePip),
             ),
           if (_canConvert)
             _TvTile(
@@ -490,14 +636,26 @@ class _TvTile extends StatefulWidget {
       {required this.label,
       required this.onPressed,
       this.icon,
+      this.iconColor,
       this.flipIcon = false,
       this.detail,
       this.checked,
       this.more = false,
+      this.lang,
+      this.badge,
       this.focusNode});
   final String label;
+
+  /// A flag before the label (see language_flag.dart). Null: no room for one.
+  final String? lang;
+
+  /// After the label; told whether the row is the white one.
+  final Widget? Function(bool onLight)? badge;
   final VoidCallback onPressed;
   final IconData? icon;
+
+  /// The same on the white row too.
+  final Color? iconColor;
   final String? detail;
   final bool? checked;
   final bool more;
@@ -525,6 +683,9 @@ class _TvTileState extends State<_TvTile> {
   Widget build(BuildContext context) {
     final on = _focus;
     final fg = on ? Colors.black : Colors.white;
+    final name = TextStyle(color: fg, fontSize: 21, fontWeight: FontWeight.w600);
+    // Level with the name; beside two lines, simply in the middle.
+    Widget beside(Widget w) => (widget.detail ?? '').isEmpty ? BesideText(style: name, child: w) : w;
     return FocusableActionDetector(
       focusNode: _node,
       onFocusChange: (f) {
@@ -558,17 +719,20 @@ class _TvTileState extends State<_TvTile> {
               else if (widget.icon != null)
                 Padding(
                   padding: const EdgeInsets.only(right: 16),
-                  child: Transform.flip(flipX: widget.flipIcon, child: Icon(widget.icon, color: fg, size: 28)),
+                  child: Transform.flip(flipX: widget.flipIcon, child: Icon(widget.icon, color: widget.iconColor ?? fg, size: 28)),
                 ),
+              if (widget.lang case final l?)
+                Padding(padding: const EdgeInsets.only(right: 14), child: beside(LanguageFlag(l, height: 22))),
               Expanded(
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-                  Text(widget.label, style: TextStyle(color: fg, fontSize: 21, fontWeight: FontWeight.w600)),
+                  Text(widget.label, style: name),
                   if (widget.detail != null && widget.detail!.isNotEmpty)
                     Text(widget.detail!,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(color: on ? Colors.black54 : Colors.white60, fontSize: 15)),
+                        style: TextStyle(color: on ? Colors.black87 : Colors.white60, fontSize: 15)),
                 ]),
               ),
+              if (widget.badge?.call(on) case final b?) Padding(padding: const EdgeInsets.only(left: 12), child: beside(b)),
               if (widget.more) Icon(Icons.chevron_right, color: fg, size: 28),
             ]),
           ),
@@ -580,11 +744,18 @@ class _TvTileState extends State<_TvTile> {
 
 /// A round transport button that grows a white disc when focused.
 class _TvButton extends StatefulWidget {
-  const _TvButton({required this.icon, required this.label, required this.onPressed, this.big = false, this.focusNode});
-  final IconData icon;
+  const _TvButton({this.icon, this.text, required this.label, required this.onPressed, this.big = false, this.size, this.gap = 8, this.focusNode});
+  final IconData? icon;
+
+  /// Instead of an icon.
+  final String? text;
   final String label;
   final VoidCallback onPressed;
   final bool big;
+
+  /// Across, and the space at each side; by itself 60, or 80 when [big].
+  final double? size;
+  final double gap;
   final FocusNode? focusNode;
 
   @override
@@ -596,7 +767,7 @@ class _TvButtonState extends State<_TvButton> {
 
   @override
   Widget build(BuildContext context) {
-    final size = widget.big ? 80.0 : 60.0;
+    final size = widget.size ?? (widget.big ? 80.0 : 60.0);
     return Tooltip(
       message: widget.label,
       child: FocusableActionDetector(
@@ -606,16 +777,23 @@ class _TvButtonState extends State<_TvButton> {
         actions: {ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) => widget.onPressed())},
         child: GestureDetector(
           onTap: widget.onPressed,
-          child: AnimatedContainer(
+          child: Padding(
+            padding: EdgeInsets.symmetric(horizontal: widget.gap),
+            child: GlowHere(child: AnimatedContainer(
             duration: const Duration(milliseconds: 120),
             width: size,
             height: size,
-            margin: const EdgeInsets.symmetric(horizontal: 8),
             decoration: BoxDecoration(
               shape: BoxShape.circle,
               color: _focus ? Colors.white : Colors.white.withValues(alpha: 0.12),
             ),
-            child: Icon(widget.icon, size: size * 0.55, color: _focus ? Colors.black : Colors.white),
+            alignment: Alignment.center,
+            child: widget.text != null
+                ? Text(widget.text!,
+                    style: TextStyle(
+                        color: _focus ? Colors.black : Colors.white, fontSize: size * 0.4, fontWeight: FontWeight.w600))
+                : Icon(widget.icon, size: size * 0.55, color: _focus ? Colors.black : Colors.white),
+          )),
           ),
         ),
       ),
@@ -654,7 +832,7 @@ class _TvVolumeState extends State<_TvVolume> {
         }
         return KeyEventResult.ignored;
       },
-      child: AnimatedContainer(
+      child: GlowHere(child: AnimatedContainer(
         duration: const Duration(milliseconds: 120),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         decoration: BoxDecoration(
@@ -683,7 +861,35 @@ class _TvVolumeState extends State<_TvVolume> {
                 style: TextStyle(color: _focus ? Colors.black : Colors.white, fontSize: 18)),
           ),
         ]),
-      ),
+      )),
     );
   }
+}
+
+/// Black that deepens from left to right, in bands too fine to see. Not a
+/// LinearGradient: on Linux with AMD graphics, one this wide turned solid
+/// black about a third of the way across.
+class _SideShade extends CustomPainter {
+  const _SideShade({this.alone = false});
+
+  /// Without the blur (see AppWindow.videoUnder): it fades in from nothing
+  /// instead, and is darker.
+  final bool alone;
+
+  static const _from = 0x59, _to = 0xFF; // how opaque, at each side
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final from = alone ? 0 : _from;
+    final bands = _to - from + 1;
+    final paint = Paint()..isAntiAlias = false; // no seams between bands
+    for (var i = 0; i < bands; i++) {
+      final x = i / (bands - 1);
+      paint.color = Color.fromARGB(alone ? (_to * (1 - (1 - x) * (1 - x) * (1 - x))).round() : from + i, 0, 0, 0);
+      canvas.drawRect(Rect.fromLTRB(size.width * i / bands, 0, size.width * (i + 1) / bands, size.height), paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_SideShade old) => old.alone != alone;
 }

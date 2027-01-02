@@ -1,0 +1,778 @@
+From 7c325379ab8aa30ec9c4d4e14f56fa817c9cf357 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Thu, 31 Dec 2026 04:58:20 -0600
+Subject: [PATCH] Java and other menus: let the mouse choose
+
+A Java menu usually listens only to the arrow keys. Find where the highlight
+goes after each arrow, steer it to the mouse, and press Enter only when it is
+under the click. In other menus, count the word above a button that is just a
+line.
+---
+ .../bdj/java/java/awt/BDJHelper.java          |  30 +-
+ .../bdj/java/java/awt/BDMenuPointer.java      | 534 ++++++++++++++++++
+ .../bdj/java/java/awt/BDRootWindow.java       |   9 +
+ .../bdj/java/org/videolan/Libbluray.java      |  12 +
+ src/libbluray/bluray.c                        |   3 +-
+ src/libbluray/decoders/graphics_controller.c  |  36 +-
+ 6 files changed, 616 insertions(+), 8 deletions(-)
+ create mode 100644 src/libbluray/bdj/java/java/awt/BDMenuPointer.java
+
+diff --git a/src/libbluray/bdj/java/java/awt/BDJHelper.java b/src/libbluray/bdj/java/java/awt/BDJHelper.java
+index 02fca52..acbb2dd 100644
+--- a/src/libbluray/bdj/java/java/awt/BDJHelper.java
++++ b/src/libbluray/bdj/java/java/awt/BDJHelper.java
+@@ -80,12 +80,21 @@ public class BDJHelper {
+     public static boolean postMouseEvent(int x, int y) {
+         mouseX = x;
+         mouseY = y;
+-        return postMouseEventImpl(MouseEvent.MOUSE_MOVED, MouseEvent.NOBUTTON);
++        if (!listensToMouse())
++            return BDMenuPointer.getInstance().move(x, y);
++        postMouseEventImpl(MouseEvent.MOUSE_MOVED, MouseEvent.NOBUTTON);
++        return false;   /* only the disc knows what is there */
+     }
+ 
+     public static boolean postMouseEvent(int id) {
+         boolean r;
+ 
++        if (!listensToMouse()) {
++            if (id == MouseEvent.MOUSE_PRESSED)
++                BDMenuPointer.getInstance().click();
++            return true;
++        }
++
+         if (id == MouseEvent.MOUSE_PRESSED)
+             mouseMask = MouseEvent.BUTTON1_MASK;
+ 
+@@ -97,6 +106,25 @@ public class BDJHelper {
+         return r;
+     }
+ 
++    /* Whether the disc knows what a mouse is. Hardly any does. */
++    private static boolean listensToMouse() {
++        Component c = KeyboardFocusManager.getCurrentKeyboardFocusManager().getGlobalFocusOwner();
++        for (; c != null; c = c.getParent()) {
++            if (c.getMouseListeners().length > 0 || c.getMouseMotionListeners().length > 0)
++                return true;
++        }
++        return false;
++    }
++
++    /** The user presses a key. */
++    public static void userKey(int keyCode) {
++        BDMenuPointer.userKey(keyCode);
++    }
++
++    public static void stopPointer() {
++        BDMenuPointer.stop();
++    }
++
+     private static boolean postMouseEventImpl(int id, int button) {
+         Component focusOwner = KeyboardFocusManager.getCurrentKeyboardFocusManager().getGlobalFocusOwner();
+         if (focusOwner != null) {
+diff --git a/src/libbluray/bdj/java/java/awt/BDMenuPointer.java b/src/libbluray/bdj/java/java/awt/BDMenuPointer.java
+new file mode 100644
+index 0000000..966dd03
+--- /dev/null
++++ b/src/libbluray/bdj/java/java/awt/BDMenuPointer.java
+@@ -0,0 +1,534 @@
++/*
++ * This file is part of libbluray
++ * Copyright (C) 2026  BeamDisc
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library. If not, see
++ * <http://www.gnu.org/licenses/>.
++ */
++
++package java.awt;
++
++import java.awt.event.KeyEvent;
++import java.util.ArrayList;
++import java.util.List;
++
++import org.videolan.Libbluray;
++import org.videolan.Logger;
++
++/**
++ * A mouse for menus made for a remote control.
++ *
++ * BD-J menus draw themselves and only listen to keys, so nothing says where
++ * their buttons are. But an arrow key shows it: what changes on the screen is
++ * the highlight, leaving one button and arriving at another. This presses the
++ * arrows until the highlight is under the mouse, remembering every button and
++ * which key led where, and presses Enter only when it got there.
++ */
++class BDMenuPointer implements Runnable {
++
++    private static final int CELL = 8;          /* the screen is compared in squares of this many pixels */
++    private static final int GAP = 3;           /* squares between parts of the same highlight */
++    private static final int MAX_STEPS = 14;    /* arrows for one place */
++    private static final int REST = 70;         /* ms the mouse stays before the highlight follows */
++
++    private static final int UP = 0, DOWN = 1, LEFT = 2, RIGHT = 3;
++    private static final int ENTER = 4;         /* or any other key that isn't an arrow */
++    private static final int[] KEYS = { KeyEvent.VK_UP, KeyEvent.VK_DOWN, KeyEvent.VK_LEFT, KeyEvent.VK_RIGHT };
++    private static final int[] DX = { 0, 0, -1, 1 };
++    private static final int[] DY = { -1, 1, 0, 0 };
++
++    private static class Button {
++        Rectangle at;
++        /* where each arrow leads: null not known, itself nowhere */
++        final Button[] to = new Button[4];
++    }
++
++    private static BDMenuPointer instance = null;
++
++    static synchronized BDMenuPointer getInstance() {
++        if (instance == null) {
++            instance = new BDMenuPointer();
++            Thread t = new Thread(null, instance, "BDMenuPointer");
++            t.setDaemon(true);
++            t.start();
++        }
++        return instance;
++    }
++
++    /** The user presses a key; only of interest once there was a mouse. */
++    static synchronized void userKey(int code) {
++        if (instance != null)
++            instance.key(code);
++    }
++
++    /** The disc is closed. */
++    static synchronized void stop() {
++        if (instance != null) {
++            synchronized (instance) {
++                instance.stopped = true;
++                instance.notifyAll();
++            }
++            instance = null;
++        }
++    }
++
++    private boolean stopped = false;
++    private boolean moved = false, click = false;
++    private int userKey = -1;
++    private int x, y;
++    private long when;
++
++    private final List buttons = new ArrayList();   /* of Button */
++    private final List nothing = new ArrayList();   /* of Point: no button could be reached there */
++    private Button current = null;
++    private int[] before = null;
++    private int columns;
++
++    /** The mouse is at a place. Whether a button is known to be there. */
++    synchronized boolean move(int x, int y) {
++        if (this.x != x || this.y != y) {
++            this.x = x;
++            this.y = y;
++            when = System.currentTimeMillis();
++            moved = true;
++            notifyAll();
++        }
++        return find(x, y) != null;
++    }
++
++    synchronized void click() {
++        click = true;
++        notifyAll();
++    }
++
++    /** The user is about to press a key: where the highlight goes is news, too. */
++    void key(int code) {
++        int k = -1;
++        for (int i = 0; i < 4; i++)
++            if (KEYS[i] == code)
++                k = i;
++        synchronized (this) {
++            /* anything else (Enter, the pop-up key) may bring up another page */
++            userKey = k < 0 ? ENTER : k;
++            moved = click = false;
++            notifyAll();
++        }
++    }
++
++    private synchronized Button find(int x, int y) {
++        Button best = null;
++        long least = Long.MAX_VALUE;
++        for (int i = 0; i < buttons.size(); i++) {
++            Button b = (Button)buttons.get(i);
++            if (zone(b.at).contains(x, y)) {
++                long dx = x - (b.at.x + b.at.width / 2), dy = y - (b.at.y + b.at.height / 2);
++                long d = dx * dx + dy * dy;
++                if (d < least) {
++                    least = d;
++                    best = b;
++                }
++            }
++        }
++        return best;
++    }
++
++    /* A highlight can be a line under a word: the word counts too. */
++    private static Rectangle zone(Rectangle r) {
++        int above = r.height < 48 ? 56 : 12;
++        return new Rectangle(r.x - 16, r.y - above, r.width + 32, r.height + above + 12);
++    }
++
++    public void run() {
++        try {
++            while (true) {
++                int key;
++                synchronized (this) {
++                    while (!stopped && userKey < 0 && !moved && !click)
++                        wait();
++                    if (stopped)
++                        return;
++                    if (userKey < 0 && !click) {
++                        long left = when + REST - System.currentTimeMillis();
++                        if (left > 0) {
++                            wait(left);
++                            continue;
++                        }
++                    }
++                    key = userKey;
++                    userKey = -1;
++                }
++                if (key >= 0) {
++                    follow(key);
++                    continue;
++                }
++                int tx, ty;
++                boolean press;
++                synchronized (this) {
++                    tx = x;
++                    ty = y;
++                    press = click;
++                    moved = click = false;
++                }
++                if (steer(tx, ty, press) && press) {
++                    Libbluray.pressKey(KeyEvent.VK_ENTER);
++                    follow(ENTER);
++                }
++            }
++        } catch (InterruptedException e) {
++        } catch (Throwable t) {
++            logger.error("stopped: " + t);
++        }
++    }
++
++    /* The user pressed a key. The screen before it isn't known if it wasn't
++     * looked at in time, so only remember what is certain. */
++    private void follow(int key) throws InterruptedException {
++        int[] was = before;
++        Button from = current;
++        int[] now = settle(was);
++        boolean more;
++        synchronized (this) {
++            more = userKey >= 0;
++        }
++        if (now == null || was == null || key > 3 || more) {
++            current = null;
++            tried = 0;
++            if (was == null || now == null || key > 3 || changedShare(was, now) > 0.3)
++                forget();
++            before = now;
++            return;
++        }
++        arrived(from, key, was, now);
++        before = now;
++    }
++
++    private boolean steer(int tx, int ty, boolean press) throws InterruptedException {
++        if (!press && (isNothing(tx, ty) || !isDrawn(tx, ty)))
++            return false;
++        int[] now = look();
++        if (now == null)
++            return false;
++        if (before != null && changedShare(before, now) > 0.3)
++            forget();       /* another page */
++        before = now;
++
++        Button start = current;
++        List been = new ArrayList();
++        for (int step = 0; step < MAX_STEPS; step++) {
++            synchronized (this) {
++                /* somewhere else by now, or the user took over */
++                if (stopped || userKey >= 0 || (!press && moved && Math.abs(x - tx) + Math.abs(y - ty) > 24))
++                    return false;
++            }
++            if (current != null && (find(tx, ty) == current || zone(current.at).contains(tx, ty)))
++                return true;
++            int k = choose(tx, ty, been);
++            if (k < 0)
++                break;
++            if (current != null)
++                been.add(current);
++            Button from = current;
++            int[] was = before;
++            Libbluray.pressKey(KEYS[k]);
++            now = settle(was);
++            if (now == null)
++                return false;
++            if (!arrived(from, k, was, now)) {
++                before = now;
++                return false;
++            }
++            before = now;
++        }
++        synchronized (this) {
++            if (nothing.size() > 200)
++                nothing.clear();
++            nothing.add(new Point(tx, ty));
++        }
++        /* nothing there: leave the highlight as it was */
++        for (int step = 0; start != null && current != null && current != start && step < MAX_STEPS; step++) {
++            synchronized (this) {
++                if (stopped || userKey >= 0)
++                    return false;
++            }
++            int k = way(current, start);
++            if (k < 0)
++                break;
++            Button from = current;
++            int[] was = before;
++            Libbluray.pressKey(KEYS[k]);
++            now = settle(was);
++            before = now;
++            if (now == null || !arrived(from, k, was, now))
++                break;
++        }
++        return false;
++    }
++
++    /* Whether the menu has drawn anything near a place. */
++    private static boolean isDrawn(int tx, int ty) {
++        BDRootWindow w = BDRootWindow.getCurrent();
++        if (w == null || !w.isVisible())
++            return false;
++        int[] pixels = w.getBdBackBuffer();
++        int width = w.getWidth(), height = w.getHeight();
++        if (pixels == null || pixels.length < width * height)
++            return false;
++        for (int py = Math.max(0, ty - 40); py < Math.min(height, ty + 40); py += 2)
++            for (int px = Math.max(0, tx - 40); px < Math.min(width, tx + 40); px += 2)
++                if ((pixels[py * width + px] >>> 24) > 8)
++                    return true;
++        return false;
++    }
++
++    /* The arrow that brings the highlight nearer, or -1. */
++    private int choose(int tx, int ty, List been) {
++        if (current == null) {
++            /* any arrow shows where the highlight is */
++            for (int i = 0; i < 4; i++) {
++                int k = (new int[] { DOWN, RIGHT, UP, LEFT })[i];
++                if ((tried & (1 << k)) == 0) {
++                    tried |= 1 << k;
++                    return k;
++                }
++            }
++            return -1;
++        }
++        tried = 0;
++        Button goal = find(tx, ty);
++        if (goal != null) {
++            int k = way(current, goal);
++            if (k >= 0)
++                return k;
++        }
++        Rectangle r = zone(current.at);
++        int dx = tx < r.x ? tx - r.x : tx > r.x + r.width ? tx - r.x - r.width : 0;
++        int dy = ty < r.y ? ty - r.y : ty > r.y + r.height ? ty - r.y - r.height : 0;
++        int best = -1, most = 0;
++        for (int k = 0; k < 4; k++) {
++            int d = DX[k] * dx + DY[k] * dy;
++            Button to = current.to[k];
++            if (d <= most || to == current || (to != null && (been.contains(to) || far(to.at, tx, ty) >= far(current.at, tx, ty))))
++                continue;
++            most = d;
++            best = k;
++        }
++        return best;
++    }
++    private int tried = 0;
++
++    private static long far(Rectangle r, int x, int y) {
++        long dx = Math.max(0, Math.max(r.x - x, x - r.x - r.width)), dy = Math.max(0, Math.max(r.y - y, y - r.y - r.height));
++        return dx * dx + dy * dy;
++    }
++
++    /* The first arrow on the shortest known way. */
++    private static int way(Button from, Button goal) {
++        List seen = new ArrayList(), first = new ArrayList();
++        seen.add(from);
++        first.add(new Integer(-1));
++        for (int i = 0; i < seen.size(); i++) {
++            Button b = (Button)seen.get(i);
++            for (int k = 0; k < 4; k++) {
++                Button to = b.to[k];
++                if (to == null || seen.contains(to))
++                    continue;
++                int f = i == 0 ? k : ((Integer)first.get(i)).intValue();
++                if (to == goal)
++                    return f;
++                seen.add(to);
++                first.add(new Integer(f));
++            }
++        }
++        return -1;
++    }
++
++    /* An arrow was pressed: find the highlight. False if it's another page. */
++    private boolean arrived(Button from, int k, int[] was, int[] now) {
++        if (changedShare(was, now) > 0.3) {
++            forget();
++            return false;
++        }
++        List parts = changes(was, now);
++        if (parts.isEmpty()) {
++            if (from != null)
++                from.to[k] = from;
++            return true;
++        }
++        Rectangle to = null, old = null;
++        if (from != null) {
++            /* what isn't where it was */
++            for (int i = 0; i < parts.size(); i++) {
++                Rectangle p = (Rectangle)parts.get(i);
++                if (p.intersects(from.at))
++                    old = p;
++                else if (to == null || size(p) > size(to))
++                    to = p;
++            }
++            if (to == null && parts.size() == 1)
++                to = beyond((Rectangle)parts.get(0), from.at, k);
++        }
++        if (to == null || (from != null && old == null)) {
++            /* the one furthest along the arrow; the other end is where it came from */
++            to = old = null;
++            for (int i = 0; i < parts.size(); i++) {
++                Rectangle p = (Rectangle)parts.get(i);
++                if (to == null || along(p, k) > along(to, k))
++                    to = p;
++                if (old == null || along(p, k) < along(old, k))
++                    old = p;
++            }
++            if (parts.size() == 1)
++                old = null;
++            from = old == null ? null : button(old);
++        }
++        current = button(to);
++        if (from != null)
++            from.to[k] = current;
++        return true;
++    }
++
++    private static int along(Rectangle r, int k) {
++        return DX[k] * (r.x + r.width / 2) + DY[k] * (r.y + r.height / 2);
++    }
++
++    private static long size(Rectangle r) {
++        return (long)r.width * r.height;
++    }
++
++    /* The old and new places touch: what lies past the old one. */
++    private static Rectangle beyond(Rectangle r, Rectangle old, int k) {
++        int x0 = r.x, y0 = r.y, x1 = r.x + r.width, y1 = r.y + r.height;
++        if (k == RIGHT) x0 = Math.min(Math.max(x0, old.x + old.width), x1 - CELL);
++        if (k == LEFT)  x1 = Math.max(Math.min(x1, old.x), x0 + CELL);
++        if (k == DOWN)  y0 = Math.min(Math.max(y0, old.y + old.height), y1 - CELL);
++        if (k == UP)    y1 = Math.max(Math.min(y1, old.y), y0 + CELL);
++        return new Rectangle(x0, y0, x1 - x0, y1 - y0);
++    }
++
++    private synchronized Button button(Rectangle r) {
++        for (int i = 0; i < buttons.size(); i++) {
++            Button b = (Button)buttons.get(i);
++            Rectangle o = b.at.intersection(r);
++            if (!o.isEmpty() && size(o) * 2 > Math.min(size(b.at), size(r)))
++                return b;
++        }
++        if (buttons.size() > 200)
++            forget();
++        Button b = new Button();
++        b.at = r;
++        buttons.add(b);
++        return b;
++    }
++
++    private synchronized boolean isNothing(int tx, int ty) {
++        for (int i = 0; i < nothing.size(); i++) {
++            Point p = (Point)nothing.get(i);
++            if (Math.abs(p.x - tx) < 32 && Math.abs(p.y - ty) < 24)
++                return true;
++        }
++        return false;
++    }
++
++    private synchronized void forget() {
++        buttons.clear();
++        nothing.clear();
++        current = null;
++        tried = 0;
++    }
++
++    /* ---- the screen ---- */
++
++    /* A checksum of every square, or null when no menu is up. */
++    private int[] look() {
++        BDRootWindow w = BDRootWindow.getCurrent();
++        if (w == null || !w.isVisible())
++            return null;
++        int[] pixels = w.getBdBackBuffer();
++        int width = w.getWidth(), height = w.getHeight();
++        if (pixels == null || width < CELL || height < CELL || pixels.length < width * height)
++            return null;
++        columns = (width + CELL - 1) / CELL;
++        int[] sum = new int[columns * ((height + CELL - 1) / CELL)];
++        for (int py = 0, i = 0; py < height; py++) {
++            int row = (py / CELL) * columns;
++            for (int px = 0; px < width; px++, i++) {
++                int c = row + px / CELL;
++                sum[c] = sum[c] * 31 + pixels[i];
++            }
++        }
++        return sum;
++    }
++
++    /* The screen once it has changed and come to rest. */
++    private int[] settle(int[] was) throws InterruptedException {
++        long start = System.currentTimeMillis();
++        int[] last = null;
++        boolean changed = false;
++        int still = 0;
++        while (true) {
++            Thread.sleep(25);
++            int[] now = look();
++            if (now == null)
++                return null;
++            changed |= was == null || !java.util.Arrays.equals(was, now);
++            still = last != null && java.util.Arrays.equals(last, now) ? still + 1 : 0;
++            last = now;
++            long t = System.currentTimeMillis() - start;
++            if (changed ? still >= 3 || t > 900 : t > 350)
++                return now;
++        }
++    }
++
++    private static double changedShare(int[] a, int[] b) {
++        if (a.length != b.length)
++            return 1;
++        int n = 0;
++        for (int i = 0; i < a.length; i++)
++            if (a[i] != b[i])
++                n++;
++        return (double)n / a.length;
++    }
++
++    /* The places that changed, in pixels. */
++    private List changes(int[] a, int[] b) {
++        List out = new ArrayList();
++        int rows = a.length / columns;
++        boolean[] open = new boolean[a.length];
++        for (int i = 0; i < a.length; i++)
++            open[i] = a[i] != b[i];
++        int[] stack = new int[a.length];
++        for (int i = 0; i < a.length; i++) {
++            if (!open[i])
++                continue;
++            int n = 0, x0 = columns, y0 = rows, x1 = 0, y1 = 0;
++            stack[n++] = i;
++            open[i] = false;
++            while (n > 0) {
++                int c = stack[--n], cx = c % columns, cy = c / columns;
++                x0 = Math.min(x0, cx); x1 = Math.max(x1, cx);
++                y0 = Math.min(y0, cy); y1 = Math.max(y1, cy);
++                for (int ny = Math.max(0, cy - GAP); ny <= Math.min(rows - 1, cy + GAP); ny++)
++                    for (int nx = Math.max(0, cx - GAP); nx <= Math.min(columns - 1, cx + GAP); nx++)
++                        if (open[ny * columns + nx]) {
++                            open[ny * columns + nx] = false;
++                            stack[n++] = ny * columns + nx;
++                        }
++            }
++            out.add(new Rectangle(x0 * CELL, y0 * CELL, (x1 - x0 + 1) * CELL, (y1 - y0 + 1) * CELL));
++        }
++        return out;
++    }
++
++    private static final Logger logger = Logger.getLogger(BDMenuPointer.class.getName());
++}
+diff --git a/src/libbluray/bdj/java/java/awt/BDRootWindow.java b/src/libbluray/bdj/java/java/awt/BDRootWindow.java
+index 91b86c7..43af410 100644
+--- a/src/libbluray/bdj/java/java/awt/BDRootWindow.java
++++ b/src/libbluray/bdj/java/java/awt/BDRootWindow.java
+@@ -33,6 +33,11 @@ public class BDRootWindow extends Frame {
+         setUndecorated(true);
+         setBackground(new Color(0, 0, 0, 0));
+         BDToolkit.setFocusedWindow(this);
++        current = this;
++    }
++
++    static BDRootWindow getCurrent() {
++        return current;
+     }
+ 
+     public Area getDirtyArea() {
+@@ -213,12 +218,16 @@ public class BDRootWindow extends Frame {
+         }
+ 
+         BDToolkit.setFocusedWindow(null);
++        if (current == this)
++            current = null;
+ 
+         super.dispose();
+ 
+         backBuffer = null;
+     }
+ 
++    private static volatile BDRootWindow current = null;
++
+     private int[] backBuffer = null;
+     private transient Area dirty = new Area();
+     private transient int changeCount = 0;
+diff --git a/src/libbluray/bdj/java/org/videolan/Libbluray.java b/src/libbluray/bdj/java/org/videolan/Libbluray.java
+index 8819b9a..f436e78 100644
+--- a/src/libbluray/bdj/java/org/videolan/Libbluray.java
++++ b/src/libbluray/bdj/java/org/videolan/Libbluray.java
+@@ -415,6 +415,7 @@ public class Libbluray {
+ 
+     /* called only from native code */
+     private static void shutdown() {
++        java.awt.BDJHelper.stopPointer();
+         if (nativePointer == 0) {
+             return;
+         }
+@@ -826,6 +827,9 @@ public class Libbluray {
+                 break;
+             }
+             if (key > 0) {
++                if ((param & 0x80000000) != 0) {
++                    java.awt.BDJHelper.userKey(key);
++                }
+                 boolean r1 = false, r2 = false, r3 = false;
+                 if ((param & 0x80000000) != 0) {
+                     r1 = EventManager.getInstance().receiveKeyEventN(KeyEvent.KEY_PRESSED, 0, key);
+@@ -850,6 +854,14 @@ public class Libbluray {
+         return result;
+     }
+ 
++    /** As if the viewer had pressed a key. */
++    public static void pressKey(int key) {
++        EventManager m = EventManager.getInstance();
++        m.receiveKeyEventN(KeyEvent.KEY_PRESSED, 0, key);
++        m.receiveKeyEventN(KeyEvent.KEY_TYPED, 0, key);
++        m.receiveKeyEventN(KeyEvent.KEY_RELEASED, 0, key);
++    }
++
+     private static boolean processEvent(int event, int param) {
+         try {
+             return processEventImpl(event, param);
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index 208e4da..1351b14 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -4410,7 +4410,8 @@ int bd_mouse_select(BLURAY *bd, int64_t pts, uint16_t x, uint16_t y)
+     if (bd->title_type == title_hdmv) {
+         result = _run_gc(bd, GC_CTRL_MOUSE_MOVE, param);
+     } else if (bd->title_type == title_bdj) {
+-        result = _bdj_event(bd, BDJ_EVENT_MOUSE, param);
++        /* over a button that was found by then, or it can't tell */
++        result = _bdj_event(bd, BDJ_EVENT_MOUSE, param) == 0 ? 1 : -1;
+     }
+ 
+     bd_mutex_unlock(&bd->mutex);
+diff --git a/src/libbluray/decoders/graphics_controller.c b/src/libbluray/decoders/graphics_controller.c
+index 2de9977..c764819 100644
+--- a/src/libbluray/decoders/graphics_controller.c
++++ b/src/libbluray/decoders/graphics_controller.c
+@@ -46,6 +46,7 @@
+ #endif
+ 
+ #include <inttypes.h>
++#include <limits.h>
+ #include <string.h>
+ 
+ #define GC_ERROR(...) BD_DEBUG(DBG_GC | DBG_CRIT, __VA_ARGS__)
+@@ -1802,6 +1803,8 @@ static int _mouse_move(GRAPHICS_CONTROLLER *gc, uint16_t x, uint16_t y, GC_NAV_C
+     unsigned        cur_btn_id = bd_psr_read(gc->regs, PSR_SELECTED_BUTTON_ID);
+     unsigned        new_btn_id = 0xffff;
+     unsigned        ii;
++    unsigned        near_miss, best = UINT_MAX;
++    BD_IG_BUTTON   *found = NULL;
+ 
+     gc->valid_mouse_position = 0;
+ 
+@@ -1822,6 +1825,9 @@ static int _mouse_move(GRAPHICS_CONTROLLER *gc, uint16_t x, uint16_t y, GC_NAV_C
+         return -1;
+     }
+ 
++    /* First what is exactly under the mouse. Then what is nearly: a button may
++     * be no more than a line under a word, and the word is part of the video. */
++    for (near_miss = 0; near_miss < 2 && !found; near_miss++)
+     for (ii = 0; ii < page->num_bogs; ii++) {
+         BD_IG_BOG    *bog      = &page->bog[ii];
+         unsigned      valid_id = gc->bog_data[ii].enabled_button;
+@@ -1830,17 +1836,37 @@ static int _mouse_move(GRAPHICS_CONTROLLER *gc, uint16_t x, uint16_t y, GC_NAV_C
+         if (!button)
+             continue;
+ 
+-        if (x < button->x_pos || y < button->y_pos)
+-            continue;
+-
+         /* Check for SELECTED state object (button that can be selected) */
+         BD_PG_OBJECT *object = _find_object_for_button(s, button, BTN_SELECTED, NULL);
+         if (!object)
+             continue;
+ 
+-        if (x >= button->x_pos + object->width || y >= button->y_pos + object->height)
++        int left = button->x_pos, right  = left + object->width;
++        int top  = button->y_pos, bottom = top + object->height;
++        if (near_miss) {
++            left   -= 16;
++            right  += 16;
++            top    -= object->height < 48 ? 56 : 12;
++            bottom += 12;
++        }
++        if (x < left || y < top || x >= right || y >= bottom)
+             continue;
+ 
++        if (!near_miss) {
++            found = button;
++            break;
++        }
++        int dx = x - (left + right) / 2, dy = y - (button->y_pos + object->height / 2);
++        unsigned dist = (unsigned)(dx * dx) + (unsigned)(dy * dy);
++        if (dist < best) {
++            best  = dist;
++            found = button;
++        }
++    }
++
++    if (found) {
++        BD_IG_BUTTON *button = found;
++
+         /* mouse is over button */
+         gc->valid_mouse_position = 1;
+ 
+@@ -1854,8 +1880,6 @@ static int _mouse_move(GRAPHICS_CONTROLLER *gc, uint16_t x, uint16_t y, GC_NAV_C
+         if (cmds) {
+             cmds->sound_id_ref = button->selected_sound_id_ref;
+         }
+-
+-        break;
+     }
+ 
+     if (new_btn_id != 0xffff) {

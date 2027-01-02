@@ -12,6 +12,8 @@
 //!     <Library>/<Show (Year)>/Season 1/Disc 2/VIDEO_TS
 //!     <Library>/<Show (Year)>/Season 2/VIDEO_TS      (a season on one disc)
 //!
+//! A film's or season's own VIDEO_TS with a "Disc 2" beside it is disc 1.
+//!
 //! Every disc under a film's or show's folder is a disc of that title,
 //! however deep and however named; "Specials" is season 0. A disc's number
 //! comes from its name ("Disc 2", "D2", "S01D02") when it has one.
@@ -62,6 +64,12 @@ pub struct SetInfo {
     pub next: Option<String>,
 }
 
+/// A file that is a whole disc: an .iso, or the .cue of a BIN/CUE copy.
+pub fn is_image_name(name: &str) -> bool {
+    let end = name.len().checked_sub(4).filter(|n| *n > 0).map(|n| &name.as_bytes()[n..]);
+    end.is_some_and(|e| e.eq_ignore_ascii_case(b".iso") || e.eq_ignore_ascii_case(b".cue"))
+}
+
 /// One disc's place, from its path inside the library ("Film/Disc 1.iso").
 /// None only for a path with no folder (discs loose in the library folder
 /// aren't listed at all).
@@ -69,7 +77,7 @@ pub fn place(library: usize, rel: &str, kind: LibraryKind, iso: bool) -> Option<
     let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
     let title = *parts.first()?;
     let own = *parts.last()?;
-    let own = if iso && own.len() > 4 && own[own.len() - 4..].eq_ignore_ascii_case(".iso") {
+    let own = if iso && is_image_name(own) {
         &own[..own.len() - 4]
     } else {
         own
@@ -103,6 +111,19 @@ pub fn link(items: &mut [(String, Option<SetInfo>, String)]) {
         }
     }
     for members in by_set.values_mut() {
+        // The folder itself is the first disc, when others are numbered from 2.
+        for &i in members.iter() {
+            let s = items[i].1.as_ref().unwrap();
+            let own = s.label.is_empty() || (s.season.is_some() && parse_season(&s.label) == s.season);
+            if s.disc.is_some() || !own {
+                continue;
+            }
+            let others: Vec<u16> = members.iter().map(|&j| items[j].1.as_ref().unwrap())
+                .filter(|o| o.season == s.season).filter_map(|o| o.disc).collect();
+            if !others.is_empty() && !others.contains(&1) {
+                items[i].1.as_mut().unwrap().disc = Some(1);
+            }
+        }
         members.sort_by(|&a, &b| {
             let (sa, sb) = (items[a].1.as_ref().unwrap(), items[b].1.as_ref().unwrap());
             (season_order(sa.season), sa.disc.unwrap_or(u16::MAX), items[a].2.to_lowercase())
@@ -336,6 +357,24 @@ mod tests {
         // The same folder name in a TV library is a different title.
         assert_ne!(place(0, "Epic Saga (2001)/Disc 1.iso", LibraryKind::Tv, true).unwrap().key, a.key);
         assert!(place(0, "", mv, false).is_none());
+    }
+
+    #[test]
+    fn a_folder_with_later_discs_is_disc_1() {
+        let mut items: Vec<(String, Option<SetInfo>, String)> = [
+            ("b", "Show/Season 1/Disc 2", LibraryKind::Tv), ("a", "Show/Season 1", LibraryKind::Tv),
+            ("c", "Show/Season 2", LibraryKind::Tv),
+            ("e", "Epic/Disc 2", LibraryKind::Movies), ("d", "Epic", LibraryKind::Movies),
+        ]
+        .iter()
+        .map(|(id, rel, k)| (id.to_string(), place(0, rel, *k, false), rel.to_string()))
+        .collect();
+        link(&mut items);
+        let at = |id: &str| items.iter().find(|i| i.0 == id).unwrap().1.clone().unwrap();
+        assert_eq!((at("a").disc, at("a").next.as_deref()), (Some(1), Some("b")));
+        assert_eq!(at("b").next.as_deref(), Some("c"));
+        assert_eq!(at("c").disc, None);
+        assert_eq!((at("d").disc, at("d").next.as_deref()), (Some(1), Some("e")));
     }
 
     #[test]

@@ -179,9 +179,11 @@ fn main() {
     }
 
     let meta = beamdisc::meta::MetaStore::open(&c.data.join("meta"));
+    let names = beamdisc::names::NameStore::open(&c.data.join("names"));
+    let saves = beamdisc::saves::SaveStore::open(&c.data.join("saves"));
     let art = beamdisc::art::ArtStore::open(&c.data.join("art"));
     let plays = beamdisc::events::PlayStats::open(&c.data);
-    let api = Api::new(lib, accounts, c.name, meta, art, events.clone(), plays,
+    let api = Api::new(lib, accounts, c.name, meta, names, saves, art, events.clone(), plays,
                        beamdisc::convert::Converter::new(&c.data));
     let addr = SocketAddr::new(c.bind, c.port);
     println!("listening on http://{addr}/api/v1/");

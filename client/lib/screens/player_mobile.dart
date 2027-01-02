@@ -9,11 +9,17 @@ extension _MobileUi on _PlayerScreenState {
       final width = c.maxWidth;
       // Double-tap: ±10 s in the film; on the right, a skip before the menu.
       final dbl = (_programme || _skippable) && !_menu;
+      // A Video CD's menus need the buttons too.
+      final bars = _programme || _vcd != null;
+      // First: the top bar has a button for it only where it doesn't stay.
+      final pad = _vcd == null ? null : _mobileNumberPad(c);
       // The swipes are for the whole screen: a thumb often starts on the
       // controls' bottom bar, which the picture is behind.
       return GestureDetector(
-        onVerticalDragStart: _isBluray ? (d) => _swipeStart(d.globalPosition) : null,
-        onVerticalDragUpdate: _isBluray ? (d) => _swipeMove(d.delta.dy) : null,
+        onVerticalDragStart: _isBluray || _hd != null || _vcd != null ? (d) => _swipeStart(d.globalPosition) : null,
+        onVerticalDragUpdate: _isBluray || _hd != null || _vcd != null ? (d) => _swipeMove(d.delta.dy) : null,
+        onHorizontalDragStart: _vcd != null && _menu ? (d) => _pageStart(d.globalPosition) : null,
+        onHorizontalDragUpdate: _vcd != null && _menu ? (d) => _pageMove(d.delta.dx) : null,
         child: Stack(children: [
         Positioned.fill(
           child: _picture(
@@ -30,7 +36,7 @@ extension _MobileUi on _PlayerScreenState {
         // Dim the picture under the controls.
         IgnorePointer(
           child: AnimatedOpacity(
-            opacity: _controls && _programme ? 1 : 0,
+            opacity: _controls && bars ? 1 : 0,
             duration: const Duration(milliseconds: 200),
             child: Container(color: Colors.black38),
           ),
@@ -46,20 +52,26 @@ extension _MobileUi on _PlayerScreenState {
         if (_fatal != null) _errorBanner(),
         // The top bar (title, disc menus, tracks) only with the programme:
         // never over a disc's menus or what plays before them.
-        if (_programme) _mobileTopBar(),
-        if (_programme) _fade(align: Alignment.center, child: _mobileTransport()),
-        if (_programme) _mobileBottomBar(),
+        if (bars) _mobileTopBar(),
+        if (bars) _fade(align: Alignment.center, child: _mobileTransport()),
+        if (_programme || _vcd != null && !_menu) _mobileBottomBar(),
+        if (pad != null) pad,
         Positioned(
           right: 20,
           bottom: _controls && _programme ? 150 : 36,
           child: SafeArea(child: _skipButton(scale: 1.15)),
+        ),
+        Positioned(
+          right: 20,
+          bottom: _controls && _programme ? 150 : 36,
+          child: SafeArea(child: _pipOffer()),
         ),
         ]),
       );
     });
   }
 
-  // ---- a Blu-ray's pop-up menu: swipe up to open it, down to close it -------
+  // ---- a Blu-ray's or HD DVD's pop-up menu: swipe up to open it, down to close it -------
 
   /// How far a finger swipes for it.
   static const double _swipeReach = 60;
@@ -77,7 +89,12 @@ extension _MobileUi on _PlayerScreenState {
     final now = _swiped = so + dy;
     if (now.abs() < _swipeReach) return;
     _swiped = null; // once per swipe
-    if (now > 0) {
+    if (_vcd != null) return _showNumberPad(now < 0);
+    if (_hd != null) {
+      // Over the film, the disc's menu key opens its menu and closes it.
+      if (now < 0 ? _menu || !_programme : !_menu || _hdTitle != _structure?.mainTitle?.n) return;
+      if (now < 0) _hideControls();
+    } else if (now > 0) {
       final asked = _closeAsked;
       // It may still be fading out: asked again, it would open.
       if (!_overFilm || !_popupOpen || (asked != null && DateTime.now().difference(asked) < const Duration(seconds: 1))) return;
@@ -90,13 +107,113 @@ extension _MobileUi on _PlayerScreenState {
     _nav('popup');
   }
 
+  // ---- a Video CD's menus: swipe up for the numbers, sideways for its pages --
+
+  void _showNumberPad(bool show) {
+    if (show == _numberPad || _padStays) return;
+    HapticFeedback.mediumImpact();
+    _set(() => _numberPad = show);
+    if (show) _hideControls();
+  }
+
+  void _pageStart(Offset at) {
+    // Android's Back begins at the sides.
+    final mq = MediaQuery.of(context);
+    final left = max(24.0, mq.systemGestureInsets.left), right = max(24.0, mq.systemGestureInsets.right);
+    _swiped = at.dx < left || at.dx > mq.size.width - right ? null : 0;
+  }
+
+  void _pageMove(double dx) {
+    final so = _swiped;
+    if (so == null) return;
+    final now = _swiped = so + dx;
+    if (now.abs() < _swipeReach) return;
+    _swiped = null; // once per swipe
+    HapticFeedback.mediumImpact();
+    _nav(now < 0 ? 'right' : 'left');
+  }
+
+  /// The numbers of a player's remote: beside a 4:3 picture on a phone held
+  /// sideways, at the bottom of one held upright. Where it fits in the black
+  /// there, it stays for as long as a menu is on.
+  Widget _mobileNumberPad(BoxConstraints c) {
+    final side = c.maxWidth > c.maxHeight;
+    final safe = MediaQuery.paddingOf(context);
+    final fit = _padRoom(c.biggest, side ? safe.right : safe.bottom);
+    _padStays = fit != null && _menu;
+    if (_padStays) _numberPad = false; // nothing for Back to close
+    final shown = _numberPad || _padStays;
+    final key = fit?.key ?? ((c.maxHeight - 40) / 4).clamp(44.0, 60.0);
+    Widget button(Widget child, String tip, VoidCallback? onPressed) => Padding(
+          padding: const EdgeInsets.all(3),
+          child: Tooltip(
+            message: tip,
+            child: SizedBox.square(
+              dimension: key - 6,
+              child: TextButton(
+                style: TextButton.styleFrom(
+                  padding: EdgeInsets.zero,
+                  minimumSize: Size.zero,
+                  foregroundColor: Colors.white,
+                  disabledForegroundColor: Colors.white24,
+                  backgroundColor: Colors.white12,
+                  shape: const CircleBorder(),
+                  textStyle: TextStyle(fontSize: key * 0.37, fontWeight: FontWeight.w600),
+                ),
+                onPressed: onPressed == null
+                    ? null
+                    : () {
+                        HapticFeedback.lightImpact();
+                        onPressed();
+                      },
+                child: child,
+              ),
+            ),
+          ),
+        );
+    Widget digit(int n) => button(Text('$n'), '$n', () => _typeDigit(n));
+    return Align(
+      alignment: side ? Alignment.centerRight : Alignment.bottomCenter,
+      child: IgnorePointer(
+        ignoring: !shown,
+        child: AnimatedSlide(
+          offset: shown ? Offset.zero : const Offset(0, 1.6),
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          child: AnimatedOpacity(
+            opacity: shown ? 1 : 0,
+            duration: const Duration(milliseconds: 180),
+            child: Padding(
+              padding: fit == null
+                  ? EdgeInsets.only(right: max(8, safe.right), bottom: max(8, safe.bottom))
+                  : side ? EdgeInsets.only(right: fit.edge) : EdgeInsets.only(bottom: fit.edge),
+              child: Container(
+                padding: const EdgeInsets.all(4),
+                decoration: BoxDecoration(color: const Color(0xCC1C1C1E), borderRadius: BorderRadius.circular(24)),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  for (final row in const [[1, 2, 3], [4, 5, 6], [7, 8, 9]])
+                    Row(mainAxisSize: MainAxisSize.min, children: [for (final n in row) digit(n)]),
+                  Row(mainAxisSize: MainAxisSize.min, children: [
+                    button(const Icon(Icons.undo, size: 24), 'Return', _vcd!.canBack ? () => _nav('prev') : null),
+                    digit(0),
+                    button(const Text('OK', style: TextStyle(fontSize: 18)), 'OK', _numberOk),
+                  ]),
+                ]),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   // ---- hold and slide on a disc menu ----------------------------------------
 
   /// How far a finger slides for one step of the menu's highlight.
   static const double _steerStep = 56;
 
   void _steerStart(Offset at) {
-    if (!_menu) {
+    if (!_menu || _vcd != null) {
       // Out of a menu a hold shows the controls, as a tap does.
       _showControls();
       return;
@@ -144,7 +261,7 @@ extension _MobileUi on _PlayerScreenState {
   /// wherever it lands; hold and slide moves the highlight. Otherwise a
   /// button under the finger, or the controls.
   void _mobileTap(Offset p, Size box) {
-    if (_menu && (_steered || Platform.isAndroid)) {
+    if (_menu && _vcd == null && (_steered || Platform.isAndroid)) {
       _set(() => _steered = false);
       // The virtual OK button.
       HapticFeedback.mediumImpact();
@@ -207,9 +324,11 @@ extension _MobileUi on _PlayerScreenState {
                 const SizedBox(width: 4),
                 Expanded(
                   child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-                    Text(widget.disc.title,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(color: Colors.white, fontSize: 19, fontWeight: FontWeight.w600)),
+                    PlayingTitle(widget.disc,
+                        logoSize: const Size(200, 44),
+                        style: const TextStyle(color: Colors.white, fontSize: 19, fontWeight: FontWeight.w600),
+                        partStyle: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600)),
+                    if (_chapterText.isNotEmpty && logoImage(widget.disc.meta) != null) const SizedBox(height: 5),
                     if (_chapterText.isNotEmpty)
                       Text(_chapterText,
                           maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white70, fontSize: 13)),
@@ -217,15 +336,29 @@ extension _MobileUi on _PlayerScreenState {
                 ),
                 // DVD: Top menu = the disc's title menu, Root menu = the
                 // menu of what's playing. Blu-ray: Top and Pop-up menus.
-                if (!_filmAlone)
+                if (_vcd case final v?) ...[
+                  _mBtn(Icons.home_outlined, 'Menu', () => _menuCall('menu'), size: 28),
+                  _mBtn(Icons.undo, 'Return', v.canBack ? () => _nav('prev') : null, size: 28),
+                  if (!_padStays) IconButton(
+                    tooltip: 'Numbers (swipe up)',
+                    iconSize: 28,
+                    padding: const EdgeInsets.all(12),
+                    color: Colors.white,
+                    icon: const Icon(Icons.dialpad),
+                    onPressed: () => _showNumberPad(!_numberPad),
+                  ),
+                ],
+                if (!_filmAlone && !_isVcd)
                   _mBtn(Icons.home_outlined, 'Top menu', () => _menuCall(_isBluray ? 'menu' : 'title-menu'), size: 28),
                 if (_isBluray && !_filmAlone)
-                  _mBtn(Icons.picture_in_picture_alt, 'Pop-up menu', () => _nav('popup'), size: 28),
-                if (!_isBluray)
+                  _mBtn(Icons.menu_open, 'Pop-up menu', () => _nav('popup'), size: 28),
+                if (!_isBluray && !_filmAlone && !_isVcd)
                   _mBtn(Icons.menu_book, 'Root menu', () => _menuCall('menu'), size: 28),
                 _audioPicker(iconSize: 28),
-                _subPicker(iconSize: 28),
+                if (_isVcd) _voicePicker(iconSize: 28),
+                if (!_isVcd || _subTracks.length > 1) _subPicker(iconSize: 28),
                 if (_hasAngles) _anglePicker(iconSize: 28),
+                if (_has3d) _stereoPicker(iconSize: 28),
                 if (_canConvert) _qualityPicker(iconSize: 28),
               ]),
             ),
@@ -234,7 +367,7 @@ extension _MobileUi on _PlayerScreenState {
       );
 
   Widget _mobileTransport() => Row(mainAxisSize: MainAxisSize.min, children: [
-        _mBtn(Icons.skip_previous, 'Previous chapter', _chapters > 0 ? () => _chapterStep(-1) : null, size: 36),
+        _mBtn(Icons.skip_previous, _vcd == null ? 'Previous chapter' : 'Previous', (_vcd?.canPrevious ?? _chapters > 0) ? () => _chapterStep(-1) : null, size: 36),
         const SizedBox(width: 40),
         Material(
           color: Colors.white.withValues(alpha: 0.18),
@@ -252,7 +385,7 @@ extension _MobileUi on _PlayerScreenState {
           ),
         ),
         const SizedBox(width: 40),
-        _mBtn(Icons.skip_next, 'Next chapter', _chapters > 0 ? () => _chapterStep(1) : null, size: 36),
+        _mBtn(Icons.skip_next, _vcd == null ? 'Next chapter' : 'Next', (_vcd?.canNext ?? _chapters > 0) ? () => _chapterStep(1) : null, size: 36),
       ]);
 
   Widget _mobileBottomBar() => _fade(
@@ -272,7 +405,21 @@ extension _MobileUi on _PlayerScreenState {
                   _timeline(height: 40, thickness: 5, tagScale: 1.15),
                   Row(children: [
                     Text(_fmt(_pos), style: const TextStyle(color: Colors.white, fontSize: 13)),
-                    const Spacer(),
+                    if (_colours) Padding(padding: const EdgeInsets.only(left: 12), child: _colourKeys(size: 16)),
+                    Expanded(
+                      child: _hasPip
+                          ? Center(
+                              child: PipSwitch(
+                                on: _pipOn,
+                                onPressed: () {
+                                  HapticFeedback.lightImpact();
+                                  _showControls();
+                                  _togglePip();
+                                },
+                              ),
+                            )
+                          : const SizedBox.shrink(),
+                    ),
                     Text('-${_fmt(_dur - _pos < Duration.zero ? Duration.zero : _dur - _pos)}',
                         style: const TextStyle(color: Colors.white70, fontSize: 13)),
                   ]),
@@ -294,8 +441,9 @@ extension _MobileUi on _PlayerScreenState {
         onPressed: onPressed == null
             ? null
             : () {
-                onPressed();
+                // Before, not after: what it does may hide them.
                 _showControls();
+                onPressed();
               },
       );
 }

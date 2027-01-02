@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../api.dart';
 import '../settings.dart';
+import '../system_insets.dart';
 import 'connect.dart';
 import '../widgets/logo.dart';
 import 'shelf.dart';
@@ -23,7 +24,7 @@ class AuthScaffold extends StatelessWidget {
     return Scaffold(
       body: Center(
         child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24),
+          padding: clearOfSystemBars(context, const EdgeInsets.all(24)),
           child: ConstrainedBox(
             constraints: BoxConstraints(maxWidth: maxWidth),
             child: AutofillGroup(

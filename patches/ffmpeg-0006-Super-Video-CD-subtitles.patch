@@ -1,0 +1,362 @@
+Subject: [PATCH] avformat/mpeg, avcodec: Super Video CD subtitles
+
+Subtitles on a Super Video CD ("Overlay Graphics and Text") are pictures in
+private stream 1, substream 0x70, each split over several packets with four
+bytes of its own: a channel, a part number and a picture number. Put the
+parts together in the demuxer, a stream for each channel, and decode the
+pictures: four colours, two bits to a pixel, every other line first.
+
+The format was never published. This follows the descriptions people made
+from discs; they don't agree on the order of the two colour values, and
+what most discs use is taken (Y, Cr, Cb, as on a DVD).
+
+diff --git a/libavcodec/Makefile b/libavcodec/Makefile
+index 2ea4f94..b4971f4 100644
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -358,6 +358,7 @@ OBJS-$(CONFIG_DVBSUB_DECODER)          += dvbsubdec.o
+ OBJS-$(CONFIG_DVBSUB_ENCODER)          += dvbsubenc.o
+ OBJS-$(CONFIG_DVDSUB_DECODER)          += dvdsubdec.o dvdsub.o
+ OBJS-$(CONFIG_DVDSUB_ENCODER)          += dvdsubenc.o dvdsub.o
++OBJS-$(CONFIG_SVCDSUB_DECODER)         += svcdsubdec.o
+ OBJS-$(CONFIG_DVAUDIO_DECODER)         += dvaudiodec.o
+ OBJS-$(CONFIG_DVVIDEO_DECODER)         += dvdec.o dv.o dvdata.o
+ OBJS-$(CONFIG_DVVIDEO_ENCODER)         += dvenc.o dv.o dvdata.o
+diff --git a/libavcodec/allcodecs.c b/libavcodec/allcodecs.c
+index b12dcc4..9ed5eea 100644
+--- a/libavcodec/allcodecs.c
++++ b/libavcodec/allcodecs.c
+@@ -728,6 +728,7 @@ extern const FFCodec ff_dvbsub_encoder;
+ extern const FFCodec ff_dvbsub_decoder;
+ extern const FFCodec ff_dvdsub_encoder;
+ extern const FFCodec ff_dvdsub_decoder;
++extern const FFCodec ff_svcdsub_decoder;
+ extern const FFCodec ff_jacosub_decoder;
+ extern const FFCodec ff_microdvd_decoder;
+ extern const FFCodec ff_movtext_encoder;
+diff --git a/libavcodec/codec_desc.c b/libavcodec/codec_desc.c
+index 70d8df7..3cf01ff 100644
+--- a/libavcodec/codec_desc.c
++++ b/libavcodec/codec_desc.c
+@@ -3792,6 +3792,13 @@ static const AVCodecDescriptor codec_descriptors[] = {
+         .name      = "ivtv_vbi",
+         .long_name = NULL_IF_CONFIG_SMALL("ivtv VBI captions"),
+     },
++    {
++        .id        = AV_CODEC_ID_SVCD_SUBTITLE,
++        .type      = AVMEDIA_TYPE_SUBTITLE,
++        .name      = "svcd_subtitle",
++        .long_name = NULL_IF_CONFIG_SMALL("Super Video CD subtitles"),
++        .props     = AV_CODEC_PROP_BITMAP_SUB,
++    },
+ 
+     /* other kind of codecs and pseudo-codecs */
+     {
+diff --git a/libavcodec/codec_id.h b/libavcodec/codec_id.h
+index a4e8e30..0caaa28 100644
+--- a/libavcodec/codec_id.h
++++ b/libavcodec/codec_id.h
+@@ -595,6 +595,7 @@ enum AVCodecID {
+     AV_CODEC_ID_TTML,
+     AV_CODEC_ID_ARIB_CAPTION,
+     AV_CODEC_ID_IVTV_VBI,
++    AV_CODEC_ID_SVCD_SUBTITLE,
+ 
+     /* other specific kind of codecs (generally used for attachments) */
+     AV_CODEC_ID_FIRST_UNKNOWN = 0x18000,           ///< A dummy ID pointing at the start of various fake codecs.
+diff --git a/libavcodec/svcdsubdec.c b/libavcodec/svcdsubdec.c
+new file mode 100644
+index 0000000..16f0ff1
+--- /dev/null
++++ b/libavcodec/svcdsubdec.c
+@@ -0,0 +1,161 @@
++/*
++ * Super Video CD subtitles ("Overlay Graphics and Text")
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/**
++ * @file
++ * One picture of four colours, each with its own transparency, placed on the
++ * video's own grid. A packet is a whole picture, as the MPEG-PS demuxer puts
++ * it together:
++ *
++ *   u16 size, u8 flags, u8 unknown, [u32 duration, 90 kHz, with flag 0x08]
++ *   u16 x, y, width, height
++ *   4 x { u8 Y, Cr, Cb, opacity }
++ *   u8 command, [u32 its parameter, if the command isn't 0]
++ *   u16 offset of the odd lines in what follows: the even lines, the odd lines
++ *
++ * A line is a series of 2 bit codes and starts on a byte. 1 to 3 is one pixel
++ * of that colour; 0 is followed by 2 more bits n, for n + 1 pixels of colour 0.
++ */
++
++#include "libavutil/colorspace.h"
++#include "libavutil/mem.h"
++#include "avcodec.h"
++#include "bytestream.h"
++#include "codec_internal.h"
++#include "get_bits.h"
++#include "mathops.h"
++
++#define MAX_SIDE 1920
++
++static void decode_field(uint8_t *dst, ptrdiff_t stride, int w, int h,
++                         const uint8_t *buf, int size)
++{
++    GetBitContext gb;
++
++    if (size <= 0 || init_get_bits8(&gb, buf, size) < 0)
++        return;
++
++    // What is missing of a damaged picture stays colour 0.
++    for (int y = 0; y < h; y++, dst += stride) {
++        for (int x = 0; x < w;) {
++            int c;
++            if (get_bits_left(&gb) < 2)
++                return;
++            c = get_bits(&gb, 2);
++            if (c) {
++                dst[x++] = c;
++            } else {
++                if (get_bits_left(&gb) < 2)
++                    return;
++                x += get_bits(&gb, 2) + 1;
++            }
++        }
++        align_get_bits(&gb);
++    }
++}
++
++static int svcdsub_decode(AVCodecContext *avctx, AVSubtitle *sub,
++                          int *got_sub, const AVPacket *avpkt)
++{
++    GetByteContext gb;
++    AVSubtitleRect *rect;
++    uint32_t duration = 0, palette[4];
++    int flags, left_edge, top, w, h, odd, left, y;
++
++    bytestream2_init(&gb, avpkt->data, avpkt->size);
++    if (bytestream2_get_bytes_left(&gb) < 31)
++        return AVERROR_INVALIDDATA;
++
++    bytestream2_skip(&gb, 2);
++    flags = bytestream2_get_byte(&gb);
++    bytestream2_skip(&gb, 1);
++    if (flags & 0x08)
++        duration = bytestream2_get_be32(&gb);
++
++    left_edge = bytestream2_get_be16(&gb);
++    top = bytestream2_get_be16(&gb);
++    w = bytestream2_get_be16(&gb);
++    h = bytestream2_get_be16(&gb);
++
++    for (int i = 0; i < 4; i++) {
++        const uint8_t *cm = ff_crop_tab + MAX_NEG_CROP;
++        int yy = bytestream2_get_byte(&gb);
++        int cr = bytestream2_get_byte(&gb);
++        int cb = bytestream2_get_byte(&gb);
++        unsigned a = bytestream2_get_byte(&gb);
++        int r_add, g_add, b_add, r, g, b; // (y too is the macros')
++        YUV_TO_RGB1_CCIR(cb, cr);
++        YUV_TO_RGB2_CCIR(r, g, b, yy);
++        palette[i] = a << 24 | r << 16 | g << 8 | b;
++    }
++
++    if (bytestream2_get_byte(&gb))
++        bytestream2_skip(&gb, 4);
++    odd  = bytestream2_get_be16(&gb);
++    left = bytestream2_get_bytes_left(&gb);
++
++    if (w > MAX_SIDE || h > MAX_SIDE || odd > left)
++        return AVERROR_INVALIDDATA;
++
++    sub->format             = 0;
++    sub->start_display_time = 0;
++    // Without a duration it stays until the next one.
++    sub->end_display_time   = duration ? FFMAX(duration / 90, 1) : UINT32_MAX;
++    *got_sub = 1;
++
++    // An empty picture only takes the last one away.
++    if (!w || !h)
++        return avpkt->size;
++
++    sub->rects = av_mallocz(sizeof(*sub->rects));
++    if (!sub->rects)
++        return AVERROR(ENOMEM);
++    rect = sub->rects[0] = av_mallocz(sizeof(*rect));
++    if (!rect)
++        return AVERROR(ENOMEM);
++    sub->num_rects = 1;
++
++    rect->type      = SUBTITLE_BITMAP;
++    rect->x         = left_edge;
++    rect->y         = top;
++    rect->w         = w;
++    rect->h         = h;
++    rect->nb_colors = 4;
++    rect->data[1]   = av_mallocz(AVPALETTE_SIZE);
++    rect->data[0]     = av_calloc(w, h);
++    rect->linesize[0] = w;
++    if (!rect->data[0] || !rect->data[1])
++        return AVERROR(ENOMEM);
++    memcpy(rect->data[1], palette, sizeof(palette));
++
++    decode_field(rect->data[0], 2 * w, w, (h + 1) / 2, gb.buffer, odd);
++    decode_field(rect->data[0] + w, 2 * w, w, h / 2, gb.buffer + odd, left - odd);
++
++    return avpkt->size;
++}
++
++const FFCodec ff_svcdsub_decoder = {
++    .p.name    = "svcdsub",
++    CODEC_LONG_NAME("Super Video CD subtitles"),
++    .p.type    = AVMEDIA_TYPE_SUBTITLE,
++    .p.id      = AV_CODEC_ID_SVCD_SUBTITLE,
++    FF_CODEC_DECODE_SUB_CB(svcdsub_decode),
++    .caps_internal = FF_CODEC_CAP_INIT_CLEANUP,
++};
+diff --git a/libavformat/mpeg.c b/libavformat/mpeg.c
+index 43bbf0e..23702ab 100644
+--- a/libavformat/mpeg.c
++++ b/libavformat/mpeg.c
+@@ -129,6 +129,11 @@ typedef struct MpegDemuxContext {
+     int dvd;
+     int imkh_cctv;
+     int raw_ac3;
++    /* Super Video CD subtitles, collected from their parts */
++    struct {
++        AVPacket *pkt;
++        int image, next;
++    } svcdsub[8];
+ } MpegDemuxContext;
+ 
+ static int mpegps_read_header(AVFormatContext *s)
+@@ -480,6 +485,66 @@ redo:
+     return len;
+ }
+ 
++/* A part of a Super Video CD subtitle: the channel, the part's number (from 0,
++ * the highest bit marks the last one) and the subtitle's number, then data.
++ * Returns 1 once out holds a whole one. */
++static int read_svcdsub(AVFormatContext *s, AVPacket *out, int len, int *channel,
++                        int64_t pts, int64_t pos)
++{
++    MpegDemuxContext *m = s->priv_data;
++    int part, image, ret;
++    AVPacket *pkt;
++
++    if (len < 5) {
++        avio_skip(s->pb, len);
++        return 0;
++    }
++    *channel = avio_r8(s->pb) & 7;
++    part     = avio_r8(s->pb);
++    image    = avio_rb16(s->pb);
++    len     -= 4;
++
++    if (!m->svcdsub[*channel].pkt && !(m->svcdsub[*channel].pkt = av_packet_alloc()))
++        return AVERROR(ENOMEM);
++    pkt = m->svcdsub[*channel].pkt;
++
++    if (!(part & 0x7f)) {
++        av_packet_unref(pkt);
++        m->svcdsub[*channel].image = image;
++        m->svcdsub[*channel].next  = 0;
++    }
++    /* After a seek, or with a part missing: wait for the next one. */
++    if ((part & 0x7f) != m->svcdsub[*channel].next ||
++        image != m->svcdsub[*channel].image || pkt->size + len > 0x10000) {
++        av_packet_unref(pkt);
++        m->svcdsub[*channel].next = -1;
++        avio_skip(s->pb, len);
++        return 0;
++    }
++    ret = pkt->size ? av_append_packet(s->pb, pkt, len) : av_get_packet(s->pb, pkt, len);
++    if (ret < 0)
++        return ret;
++    if (!(part & 0x7f)) {
++        pkt->pts = pts;
++        pkt->pos = pos;
++    }
++    m->svcdsub[*channel].next++;
++    if (!(part & 0x80))
++        return 0;
++    m->svcdsub[*channel].next = -1;
++    av_packet_move_ref(out, pkt);
++    return 1;
++}
++
++static int mpegps_read_close(AVFormatContext *s)
++{
++    MpegDemuxContext *m = s->priv_data;
++
++    for (int i = 0; i < FF_ARRAY_ELEMS(m->svcdsub); i++)
++        av_packet_free(&m->svcdsub[i].pkt);
++    return 0;
++}
++
+ static int mpegps_read_packet(AVFormatContext *s,
+                               AVPacket *pkt)
+ {
+@@ -499,6 +564,37 @@ redo:
+     if (len < 0)
+         return len;
+ 
++    if (startcode == 0x70) {
++        int channel;
++
++        ret = read_svcdsub(s, pkt, len, &channel, pts, dummy_pos);
++        if (ret < 0)
++            return ret;
++        if (!ret)
++            goto redo;
++        for (i = 0; i < s->nb_streams; i++)
++            if (s->streams[i]->id == startcode + channel)
++                break;
++        if (i == s->nb_streams) {
++            st = avformat_new_stream(s, NULL);
++            if (!st) {
++                av_packet_unref(pkt);
++                return AVERROR(ENOMEM);
++            }
++            st->id                   = startcode + channel;
++            st->codecpar->codec_type = AVMEDIA_TYPE_SUBTITLE;
++            st->codecpar->codec_id   = AV_CODEC_ID_SVCD_SUBTITLE;
++        }
++        if (s->streams[i]->discard >= AVDISCARD_ALL) {
++            av_packet_unref(pkt);
++            goto redo;
++        }
++        pkt->stream_index = i;
++        pkt->dts          = pkt->pts;
++        pkt->flags       |= AV_PKT_FLAG_KEY;
++        return pkt->size;
++    }
++
+     if (startcode >= 0x80 && startcode <= 0xcf) {
+         if (len < 4)
+             goto skip;
+@@ -739,6 +835,7 @@ const FFInputFormat ff_mpegps_demuxer = {
+     .read_probe     = mpegps_probe,
+     .read_header    = mpegps_read_header,
+     .read_packet    = mpegps_read_packet,
++    .read_close     = mpegps_read_close,
+     .read_timestamp = mpegps_read_dts,
+ };
+ 

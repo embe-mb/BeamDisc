@@ -1,0 +1,992 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Wed, 30 Dec 2026 17:34:00 -0600
+Subject: [PATCH] stream_bluray, vd_mvc: show Blu-ray 3D
+
+The second eye (MVC dependent view) of a 3D disc is in a stream of its own.
+demux_disc puts its part of each picture behind the film's, and a decoder
+made with edge264-mvc gives both eyes, side by side, one above the other or
+for red and cyan glasses. Menus and subtitles are drawn for each eye.
+
+--disc-3d chooses how, 2D stays the default. disc-3d-available tells whether
+what plays is in 3D.
+---
+ demux/demux_disc.c          |  75 ++++++++
+ demux/stheader.h            |   2 +
+ filters/f_decoder_wrapper.c |   7 +
+ filters/f_decoder_wrapper.h |   1 +
+ meson.build                 |   7 +
+ meson.options               |   1 +
+ options/options.c           |   2 +
+ options/options.h           |   1 +
+ player/command.c            |  27 +++
+ player/discnav.c            |  11 ++
+ stream/stream.h             |  12 ++
+ stream/stream_bluray.c      |  21 +++
+ video/decode/vd_mvc.c       | 357 ++++++++++++++++++++++++++++++++++++
+ video/decode/vd_mvc.h       |  35 ++++
+ video/out/gpu/osd.c         |  29 ++-
+ video/out/gpu/osd.h         |   5 +-
+ video/out/gpu/video.c       |   6 +-
+ 17 files changed, 586 insertions(+), 13 deletions(-)
+ create mode 100644 video/decode/vd_mvc.c
+ create mode 100644 video/decode/vd_mvc.h
+
+diff --git a/demux/demux_disc.c b/demux/demux_disc.c
+index da1024f..cf50590 100644
+--- a/demux/demux_disc.c
++++ b/demux/demux_disc.c
+@@ -25,8 +25,11 @@
+ 
+ #include "common/common.h"
+ #include "common/msg.h"
++#include "config.h"
++#include "options/m_config.h"
+ 
+ #include "stream/stream.h"
++#include "video/decode/vd_mvc.h"
+ #include "video/mp_image.h"
+ #include "demux.h"
+ #include "packet.h"
+@@ -111,6 +114,11 @@ struct priv {
+     struct demux_packet **text_pkts; // due, oldest first
+     int num_text_pkts;
+ 
++    // 3D: the film's codec params with the second eye, made from eye_src.
++    struct m_config_cache *opts_3d;
++    struct mp_codec_params *eye_codec, *eye_src;
++    bool eye_on;
++
+     // DVD-Audio still-image video track.
+     struct sh_stream *still_sh;
+     int last_still_id;
+@@ -922,6 +930,7 @@ static void d_seek(demuxer_t *demuxer, double seek_pts, int flags)
+     TA_FREEP(&p->pending_pkt);
+ 
+     p->seek_reinit = true;
++    p->eye_on = false;
+ }
+ 
+ static bool reopen_slave(struct demuxer *demuxer)
+@@ -1058,6 +1067,67 @@ static bool deliver_dvd_sub(struct demuxer *demuxer, struct sh_stream *sh,
+     return true;
+ }
+ 
++// Put the second eye's part behind the picture it belongs to, if 3D is wanted.
++// raw_dts is the picture's time as it is on the disc.
++static struct demux_packet *add_second_eye(struct demuxer *demuxer,
++                                           struct demux_packet *pkt, double raw_dts)
++{
++#if HAVE_EDGE264MVC
++    struct priv *p = demuxer->priv;
++    if (!p->is_bd || !pkt->codec->codec || strcmp(pkt->codec->codec, "h264") != 0) {
++        p->eye_on = false;
++        return pkt;
++    }
++
++    // Both decoders can only start at a picture that needs no other.
++    m_config_cache_update(p->opts_3d);
++    bool want = ((struct disc_3d_opts *)p->opts_3d->opts)->mode != DISC_3D_OFF;
++    if (!p->eye_on && !(want && pkt->keyframe))
++        return pkt;
++    struct stream_second_eye_req req = {.dts = raw_dts};
++    int r = STREAM_UNSUPPORTED;
++    if ((want || !pkt->keyframe) && raw_dts != MP_NOPTS_VALUE)
++        r = stream_control(demuxer->stream, STREAM_CTRL_GET_SECOND_EYE, &req);
++    if (r == STREAM_UNSUPPORTED && (raw_dts != MP_NOPTS_VALUE || pkt->keyframe)) {
++        p->eye_on = false;
++        return pkt;
++    }
++    p->eye_on = true;
++
++    if (!p->eye_codec || p->eye_src != pkt->codec) {
++        struct mp_codec_params *c = talloc_ptrtype(demuxer, c);
++        *c = *pkt->codec;
++        c->first_packet = NULL;
++        c->decoder = NULL;
++        c->decoder_desc = NULL;
++        c->par_w = c->par_h = 0; // depends on how the eyes are put together
++        c->second_eye = true;
++        c->stereo_mode = 0;
++        c->right_eye_first = req.right_first;
++        // Older packets still have the previous one: it lives as long as we do.
++        p->eye_codec = c;
++        p->eye_src = pkt->codec;
++    }
++    pkt->codec = p->eye_codec;
++
++    if (r != STREAM_OK) {
++        MP_VERBOSE(demuxer, "no second eye at %f\n", raw_dts);
++        return pkt;
++    }
++    struct demux_packet *both =
++        new_demux_packet(demuxer->packet_pool, pkt->len + req.len);
++    if (!both)
++        return pkt;
++    memcpy(both->buffer, pkt->buffer, pkt->len);
++    memcpy(both->buffer + pkt->len, req.data, req.len);
++    demux_packet_copy_attribs(both, pkt);
++    talloc_free(pkt);
++    return both;
++#else
++    return pkt;
++#endif
++}
++
+ static bool d_read_packet(struct demuxer *demuxer, struct demux_packet **out_pkt)
+ {
+     struct priv *p = demuxer->priv;
+@@ -1200,6 +1270,8 @@ static bool d_read_packet(struct demuxer *demuxer, struct demux_packet **out_pkt
+     MP_TRACE(demuxer, "ipts: %d %f %f pos=%"PRId64"\n", sh->type, pkt->pts,
+              pkt->dts, pkt->pos);
+ 
++    double raw_dts = pkt->dts != MP_NOPTS_VALUE ? pkt->dts : pkt->pts;
++
+     // Every packet places its stream in the timeline, selected or not, so
+     // the segment facts are applied as the data goes by.
+     map_packet(demuxer, sh, pkt);
+@@ -1231,6 +1303,8 @@ static bool d_read_packet(struct demuxer *demuxer, struct demux_packet **out_pkt
+     if (sh->type == STREAM_VIDEO || sh->type == STREAM_AUDIO) {
+         pkt->segmented = true;
+         pkt->codec = codec_params(p, sh);
++        if (sh->type == STREAM_VIDEO)
++            pkt = add_second_eye(demuxer, pkt, raw_dts);
+     }
+ 
+     // Drop the audio between the landing and the seek target (see d_seek).
+@@ -1353,6 +1427,7 @@ static int d_open(demuxer_t *demuxer, enum demux_check check)
+                 strcmp(sname, "ifo_dvdnav") == 0;
+     p->is_dvda = strcmp(sname, "dvda") == 0 ||
+                  strcmp(sname, "ifo_dvda") == 0;
++    p->opts_3d = m_config_cache_alloc(p, demuxer->global, &disc_3d_conf);
+     p->is_bd = strcmp(sname, "bd") == 0 ||
+                strcmp(sname, "bdmv/bluray") == 0;
+ 
+diff --git a/demux/stheader.h b/demux/stheader.h
+index 18f274a..09fd3d6 100644
+--- a/demux/stheader.h
++++ b/demux/stheader.h
+@@ -168,6 +168,8 @@ struct mp_codec_params {
+     int disp_w, disp_h;   // display size
+     int rotate;           // intended display rotation, in degrees, [0, 359]
+     int stereo_mode;      // mp_stereo3d_mode (0 if none/unknown)
++    bool second_eye;      // packets have the MVC dependent view behind them
++    bool right_eye_first; // ... and that is the left eye's
+     struct pl_color_space color; // colorspace info where available
+     struct pl_color_repr repr;   // color representation info where available
+     enum pl_chroma_location chroma_location; // chroma location
+diff --git a/filters/f_decoder_wrapper.c b/filters/f_decoder_wrapper.c
+index 60ddf4d..da9677c 100644
+--- a/filters/f_decoder_wrapper.c
++++ b/filters/f_decoder_wrapper.c
+@@ -26,6 +26,7 @@
+ #include <libavutil/common.h>
+ #include <libavutil/rational.h>
+ 
++#include "config.h"
+ #include "options/options.h"
+ #include "common/msg.h"
+ #include "options/m_config.h"
+@@ -439,6 +440,12 @@ static bool reinit_decoder(struct priv *p)
+         driver = &vd_lavc;
+         user_list = p->opts->video_decoders;
+         fallback = "h264";
++#if HAVE_EDGE264MVC
++        if (p->codec->second_eye) {
++            driver = &vd_mvc;
++            user_list = NULL;
++        }
++#endif
+     } else if (p->codec->type == STREAM_AUDIO) {
+         driver = &ad_lavc;
+         user_list = p->opts->audio_decoders;
+diff --git a/filters/f_decoder_wrapper.h b/filters/f_decoder_wrapper.h
+index a72914e..ec02e4c 100644
+--- a/filters/f_decoder_wrapper.h
++++ b/filters/f_decoder_wrapper.h
+@@ -118,6 +118,7 @@ struct mp_decoder_fns {
+ };
+ 
+ extern const struct mp_decoder_fns vd_lavc;
++extern const struct mp_decoder_fns vd_mvc;
+ extern const struct mp_decoder_fns ad_lavc;
+ extern const struct mp_decoder_fns ad_spdif;
+ extern const struct mp_decoder_fns ad_dsd;
+diff --git a/meson.build b/meson.build
+index 4abf322..599db2a 100644
+--- a/meson.build
++++ b/meson.build
+@@ -223,6 +223,7 @@ sources = files(
+     ## Video
+     'video/csputils.c',
+     'video/decode/vd_lavc.c',
++    'video/decode/vd_mvc.c',
+     'video/filter/refqueue.c',
+     'video/filter/vf_format.c',
+     'video/filter/vf_sub.c',
+@@ -724,6 +725,12 @@ if features['libavdevice']
+     dependencies += libavdevice
+ endif
+ 
++edge264mvc = dependency('edge264mvc', required: get_option('edge264mvc'), static: true)
++features += {'edge264mvc': edge264mvc.found()}
++if features['edge264mvc']
++    dependencies += edge264mvc
++endif
++
+ libbluray = dependency('libbluray', version: '>= 1.0.2', required: get_option('libbluray'))
+ features += {'libbluray': libbluray.found()}
+ if features['libbluray']
+diff --git a/meson.options b/meson.options
+index 3211082..530e4ca 100644
+--- a/meson.options
++++ b/meson.options
+@@ -19,6 +19,7 @@ option('jpeg', type: 'feature', value: 'auto', description: 'libjpeg image write
+ option('lcms2', type: 'feature', value: 'auto', description: 'LCMS2 support')
+ option('libarchive', type: 'feature', value: 'auto', description: 'libarchive wrapper for reading zip files and more')
+ option('libavdevice', type: 'feature', value: 'auto', description: 'libavdevice')
++option('edge264mvc', type: 'feature', value: 'auto', description: 'edge264-mvc, for the 3D of Blu-rays')
+ option('libbluray', type: 'feature', value: 'auto', description: 'Bluray support')
+ option('libcurl', type: 'feature', value: 'auto', description: 'libcurl-based stream backend')
+ option('lua',
+diff --git a/options/options.c b/options/options.c
+index 554f2bf..100f215 100644
+--- a/options/options.c
++++ b/options/options.c
+@@ -58,6 +58,7 @@ static void print_version(struct mp_log *log)
+ }
+ 
+ extern const struct m_sub_options stream_bluray_conf;
++extern const struct m_sub_options disc_3d_conf;
+ extern const struct m_sub_options stream_cdda_conf;
+ extern const struct m_sub_options stream_dvb_conf;
+ extern const struct m_sub_options mp_network_conf;
+@@ -604,6 +605,7 @@ static const m_option_t mp_opts[] = {
+     {"show-dependent-tracks", OPT_BOOL(show_dependent_tracks)},
+ #if HAVE_LIBBLURAY
+     {"bluray", OPT_SUBSTRUCT(stream_bluray_opts, stream_bluray_conf)},
++    {"", OPT_SUBSTRUCT(disc_3d, disc_3d_conf)},
+ #endif /* HAVE_LIBBLURAY */
+ 
+ // ------------------------- demuxer options --------------------
+diff --git a/options/options.h b/options/options.h
+index 356fc99..536b407 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -384,6 +384,7 @@ typedef struct MPOpts {
+     bool media_controls;
+ 
+     struct mp_bluray_opts *stream_bluray_opts;
++    struct disc_3d_opts *disc_3d;
+     struct cdda_opts *stream_cdda_opts;
+     struct dvb_opts *stream_dvb_opts;
+     struct mp_network_opts *network_opts;
+diff --git a/player/command.c b/player/command.c
+index 5c57625..dfe7ffc 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -67,6 +67,7 @@
+ #include "osdep/getpid.h"
+ #include "video/out/vo.h"
+ #include "video/csputils.h"
++#include "video/decode/vd_mvc.h"
+ #include "video/hwdec.h"
+ #include "audio/aframe.h"
+ #include "audio/format.h"
+@@ -1249,6 +1250,20 @@ static int mp_property_disc_pip(void *ctx, struct m_property *prop,
+     return m_property_bool_ro(action, arg, on);
+ }
+ 
++// Whether what plays is in 3D, and this build can show it.
++static int mp_property_disc_3d_available(void *ctx, struct m_property *prop,
++                                         int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    struct stream *s = disc_nav_get_stream(mpctx);
++    if (!s)
++        return M_PROPERTY_UNAVAILABLE;
++    struct stream_nav_state st = {0};
++    bool is_3d = HAVE_EDGE264MVC &&
++        stream_control(s, STREAM_CTRL_GET_NAV_STATE, &st) >= 1 && st.is_3d;
++    return m_property_bool_ro(action, arg, is_3d);
++}
++
+ static int mp_property_disc_pip_available(void *ctx, struct m_property *prop,
+                                           int action, void *arg)
+ {
+@@ -4915,6 +4930,7 @@ static const struct m_property mp_properties_base[] = {
+     {"disc-menu-buttons", mp_property_disc_menu_buttons},
+     {"disc-pip", mp_property_disc_pip},
+     {"disc-pip-available", mp_property_disc_pip_available},
++    {"disc-3d-available", mp_property_disc_3d_available},
+     {"disc-pip-showing", mp_property_disc_pip_showing},
+     {"chapters", mp_property_chapters},
+     {"editions", mp_property_editions},
+@@ -8856,6 +8872,17 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+     }
+ #endif
+ 
++    // What is read already has one eye only, or both.
++    if (opt_ptr == &opts->disc_3d->mode && mpctx->playback_initialized) {
++        struct stream *s = disc_nav_get_stream(mpctx);
++        struct stream_nav_state st = {0};
++        double now = get_current_time(mpctx);
++        if (s && now != MP_NOPTS_VALUE &&
++            stream_control(s, STREAM_CTRL_GET_NAV_STATE, &st) >= 1 &&
++            st.is_3d && !stream_nav_in_menu(&st) && !st.menu_call_blocked)
++            queue_seek(mpctx, MPSEEK_ABSOLUTE, now, MPSEEK_EXACT, 0);
++    }
++
+     if (opt_ptr == &opts->pause)
+         set_pause_state(mpctx, opts->pause);
+ 
+diff --git a/player/discnav.c b/player/discnav.c
+index 2befc34..b8825fd 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -40,6 +40,7 @@
+ #include "core.h"
+ 
+ struct disc_nav_state {
++    bool is_3d;
+     // True while the disc-menu input section is enabled (a menu is on screen).
+     bool overlay_visible;
+ 
+@@ -249,6 +250,11 @@ bool disc_nav_mouse_pos_to_src(struct MPContext *mpctx, int src_w, int src_h,
+         vx = 1 - vx;
+     if ((vo->driver->caps & VO_CAP_VFLIP) && par.vflip)
+         vy = 1 - vy;
++    // 3D: a menu is there for each eye, and either can be pointed at.
++    if (par.stereo3d == MP_STEREO3D_SBS2L || par.stereo3d == MP_STEREO3D_SBS2R)
++        vx = vx < 0.5 ? vx * 2 : vx * 2 - 1;
++    if (par.stereo3d == MP_STEREO3D_AB2L || par.stereo3d == MP_STEREO3D_AB2R)
++        vy = vy < 0.5 ? vy * 2 : vy * 2 - 1;
+     *out_x = MPMIN((int)(vx * src_w), src_w - 1);
+     *out_y = MPMIN((int)(vy * src_h), src_h - 1);
+     return true;
+@@ -780,6 +786,11 @@ void disc_nav_update(struct MPContext *mpctx)
+         }
+     }
+ 
++    if (st->is_3d != (have && nav.is_3d)) {
++        st->is_3d = have && nav.is_3d;
++        mp_notify_property(mpctx, "disc-3d-available");
++    }
++
+     disc_pip_update(mpctx, s, have ? &nav : NULL);
+     set_video_area(mpctx, have ? &nav : NULL);
+ 
+diff --git a/stream/stream.h b/stream/stream.h
+index ba31051..757e535 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -111,6 +111,7 @@ enum stream_ctrl {
+     STREAM_CTRL_GET_STREAMS,         // struct stream_streams_req*
+     STREAM_CTRL_GET_SEGMENTS,        // struct stream_segments_req*
+     STREAM_CTRL_GET_PIP,             // struct stream_pip_req*
++    STREAM_CTRL_GET_SECOND_EYE,      // struct stream_second_eye_req*
+     STREAM_CTRL_GET_TEXT_SUB,        // struct stream_text_sub_req*
+ };
+ 
+@@ -237,6 +238,8 @@ struct stream_nav_state {
+     int pip_video_id, pip_audio_id;
+     bool pip_on, pip_audio_on;
+ 
++    bool is_3d;              // the title has a second eye
++
+     // A Blu-ray's program shows the video in a part of the screen: x, y, w, h
+     // there, and x, y, w, h of what part of the video. In 1/100000 parts.
+     bool has_video_area;
+@@ -259,6 +262,15 @@ struct stream_pip_req {
+     int luma_key_limit;         // ...up to this luma
+ };
+ 
++// The second eye's part of a picture of a 3D disc. STREAM_UNSUPPORTED if what
++// plays isn't in 3D, STREAM_ERROR if this picture has none.
++struct stream_second_eye_req {
++    double dts;                 // in: of the film's picture, as on the disc
++    const uint8_t *data;        // out, valid until the next request
++    size_t len;
++    bool right_first;           // out: the film's own picture is the right eye
++};
++
+ // What a remote disc has loaded after the current position, while the player
+ // itself can't read ahead (disc menus).
+ struct stream_read_ahead {
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index ffe6203..092e595 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -192,6 +192,8 @@ struct bluray_priv_s {
+     int pip_video_num, pip_audio_num;   // 1-based
+     BLURAY_PIP_PLACEMENT *pip;          // of the playlist (overlay_lock)
+     unsigned num_pip;
++    BLURAY_SECOND_EYE *eye;             // of the playlist, NULL if not in 3D
++    bool is_3d;                         // (overlay_lock)
+     bool has_video_area;                // set by the Java program (overlay_lock)
+     int video_area[8];
+     uint32_t uo_mask;           // BLURAY_UO_* the disc masks (overlay_lock)
+@@ -835,6 +837,8 @@ static void bluray_stream_close(stream_t *s)
+         bd_free_title_info(priv->title_info);
+     free(priv->pip);
+     priv->pip = NULL;
++    bd_close_second_eye(priv->eye);
++    priv->eye = NULL;
+     if (priv->bd) {
+         if (priv->hdmv_mode) {
+             bd_register_overlay_proc(priv->bd, NULL, NULL);
+@@ -988,7 +992,12 @@ static int bluray_stream_fill_buffer(stream_t *s, void *buf, int len)
+                     break;
+                 }
+             }
++            // Only used here and by STREAM_CTRL_GET_SECOND_EYE, both are on
++            // the thread that reads.
++            bd_close_second_eye(b->eye);
++            b->eye = bd_open_second_eye(b->bd, playlist);
+             mp_mutex_lock(&b->overlay_lock);
++            b->is_3d = !!b->eye;
+             free(b->pip);
+             b->pip = pip;
+             b->num_pip = num_pip;
+@@ -1468,6 +1477,17 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+     }
+     case STREAM_CTRL_GET_TEXT_SUB:
+         return bd_get_text_sub(b, arg);
++    case STREAM_CTRL_GET_SECOND_EYE: {
++        struct stream_second_eye_req *req = arg;
++        if (!b->eye)
++            return STREAM_UNSUPPORTED;
++        mp_mutex_lock(&b->overlay_lock);
++        int clip = b->current_playitem;
++        req->right_first = b->title_info && b->title_info->mvc_base_view_r_flag;
++        mp_mutex_unlock(&b->overlay_lock);
++        return bd_get_second_eye(b->eye, MPMAX(clip, 0), llrint(req->dts * 90000),
++                                 &req->data, &req->len) == 1 ? STREAM_OK : STREAM_ERROR;
++    }
+     case STREAM_CTRL_GET_PIP: {
+         struct stream_pip_req *req = arg;
+         int rc = STREAM_ERROR;
+@@ -1656,6 +1676,7 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+             .pip_audio_id = -1,
+             .pip_on = b->pip_on,
+             .pip_audio_on = b->pip_audio_on,
++            .is_3d = b->is_3d,
+             .has_video_area = b->has_video_area && b->bdj_title,
+         };
+         memcpy(st->video_area, b->video_area, sizeof(st->video_area));
+diff --git a/video/decode/vd_mvc.c b/video/decode/vd_mvc.c
+new file mode 100644
+index 0000000..83bfee8
+--- /dev/null
++++ b/video/decode/vd_mvc.c
+@@ -0,0 +1,357 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++// Decodes the H.264 MVC video of 3D Blu-rays with edge264-mvc, both eyes of
++// every picture. demux_disc puts the second eye's data behind the film's in
++// the same packet.
++
++#include <assert.h>
++#include <string.h>
++
++#include <libavutil/cpu.h>
++
++#include "config.h"
++
++#include "common/codecs.h"
++#include "common/common.h"
++#include "common/msg.h"
++#include "demux/packet.h"
++#include "demux/stheader.h"
++#include "filters/f_decoder_wrapper.h"
++#include "filters/filter_internal.h"
++#include "options/m_config.h"
++#include "options/m_option.h"
++#include "options/options.h"
++#include "video/csputils.h"
++#include "video/mp_image.h"
++#include "video/mp_image_pool.h"
++
++#include "vd_mvc.h"
++
++#define OPT_BASE_STRUCT struct disc_3d_opts
++const struct m_sub_options disc_3d_conf = {
++    .opts = (const m_option_t[]) {
++        {"disc-3d", OPT_CHOICE(mode,
++            {"no", DISC_3D_OFF},
++            {"sbs", DISC_3D_SBS},
++            {"tab", DISC_3D_TAB},
++            {"sbs-full", DISC_3D_SBS_FULL},
++            {"red-cyan", DISC_3D_RED_CYAN})},
++        {"disc-3d-swap", OPT_BOOL(swap)},
++        {0}
++    },
++    .size = sizeof(struct disc_3d_opts),
++};
++
++#if HAVE_EDGE264MVC
++
++#include <edge264mvc.h>
++
++struct priv {
++    struct mp_log *log;
++    struct mp_codec_params *codec;
++    struct m_config_cache *opts_cache;
++    struct disc_3d_opts *opts;
++    struct mp_image_pool *pool;
++
++    Edge264MvcDecoder *dec;
++    struct demux_packet *pkt;   // being sent
++    size_t pos;                 // in pkt
++    bool ending;                // no more packets, take what is left
++
++    int16_t *rows[2][3];        // red-cyan: a line of each eye, full width
++    int rows_w;
++
++    struct mp_decoder public;
++};
++
++// Red-cyan by the least squares method of E. Dubois, for each of the output's
++// R, G and B: what the left and the right eye's R, G and B add.
++static const float dubois[3][2][3] = {
++    {{ 0.437f,  0.449f,  0.164f}, {-0.011f, -0.032f, -0.007f}},
++    {{-0.062f, -0.062f, -0.024f}, { 0.377f,  0.761f,  0.009f}},
++    {{-0.048f, -0.050f, -0.017f}, {-0.026f, -0.093f,  1.234f}},
++};
++
++static void load_row(int16_t *restrict y, int16_t *restrict u,
++                     int16_t *restrict v, const Edge264MvcFrame *f,
++                     const Edge264MvcView *view, int line)
++{
++    const uint8_t *restrict sy = view->planes[0] + line * (ptrdiff_t)f->stride_Y;
++    // Between the two nearest lines of the chroma planes.
++    int c0 = MPMIN(line / 2, f->height_C - 1);
++    int c1 = MPCLAMP(c0 + (line & 1 ? 1 : -1), 0, f->height_C - 1);
++    ptrdiff_t o0 = c0 * (ptrdiff_t)f->stride_C, o1 = c1 * (ptrdiff_t)f->stride_C;
++    for (int x = 0; x < f->width_Y; x++)
++        y[x] = sy[x] - 16;
++    for (int p = 1; p < 3; p++) {
++        const uint8_t *restrict a = view->planes[p] + o0;
++        const uint8_t *restrict b = view->planes[p] + o1;
++        int16_t *restrict d = p == 1 ? u : v;
++        for (int x = 0; x < f->width_Y / 2; x++) {
++            int16_t c = ((3 * a[x] + b[x] + 2) >> 2) - 128;
++            d[x * 2] = d[x * 2 + 1] = c;
++        }
++    }
++}
++
++static struct mp_image *make_red_cyan(struct priv *p, const Edge264MvcFrame *f,
++                                      const Edge264MvcView *eye[2])
++{
++    int w = f->width_Y & ~1, h = f->height_Y;
++    struct mp_image *img = mp_image_pool_get(p->pool, IMGFMT_BGR0, w, h);
++    if (!img)
++        return NULL;
++    if (p->rows_w != w) {
++        for (int e = 0; e < 2; e++) {
++            for (int c = 0; c < 3; c++) {
++                talloc_free(p->rows[e][c]);
++                p->rows[e][c] = talloc_array(p, int16_t, f->width_Y);
++            }
++        }
++        p->rows_w = w;
++    }
++
++    // Straight from YCbCr (BT.709, limited range), 1/4096 steps.
++    int32_t m[3][2][3];
++    for (int o = 0; o < 3; o++) {
++        for (int e = 0; e < 2; e++) {
++            const float *d = dubois[o][e];
++            m[o][e][0] = lrintf(4096 * 1.16438f * (d[0] + d[1] + d[2]));
++            m[o][e][1] = lrintf(4096 * (d[1] * -0.21325f + d[2] * 2.11240f));
++            m[o][e][2] = lrintf(4096 * (d[0] * 1.79274f + d[1] * -0.53291f));
++        }
++    }
++
++    for (int line = 0; line < h; line++) {
++        for (int e = 0; e < 2; e++)
++            load_row(p->rows[e][0], p->rows[e][1], p->rows[e][2], f, eye[e], line);
++        const int16_t *restrict y0 = p->rows[0][0], *restrict y1 = p->rows[1][0];
++        const int16_t *restrict u0 = p->rows[0][1], *restrict u1 = p->rows[1][1];
++        const int16_t *restrict v0 = p->rows[0][2], *restrict v1 = p->rows[1][2];
++        uint8_t *restrict dst = img->planes[0] + line * (ptrdiff_t)img->stride[0];
++        for (int x = 0; x < w; x++) {
++            int32_t c[3];
++            for (int o = 0; o < 3; o++) {
++                c[o] = (m[o][0][0] * y0[x] + m[o][0][1] * u0[x] + m[o][0][2] * v0[x] +
++                        m[o][1][0] * y1[x] + m[o][1][1] * u1[x] + m[o][1][2] * v1[x] +
++                        2048) >> 12;
++                c[o] = MPCLAMP(c[o], 0, 255);
++            }
++            dst[x * 4 + 0] = c[2];
++            dst[x * 4 + 1] = c[1];
++            dst[x * 4 + 2] = c[0];
++            dst[x * 4 + 3] = 255;
++        }
++    }
++    img->params.repr.sys = PL_COLOR_SYSTEM_RGB;
++    img->params.repr.levels = PL_COLOR_LEVELS_FULL;
++    return img;
++}
++
++static struct mp_image *make_image(struct priv *p, const Edge264MvcFrame *f)
++{
++    // A damaged disc can lack the second one.
++    const Edge264MvcView *eye[2] = {
++        &f->views[0], f->views[1].planes[0] ? &f->views[1] : &f->views[0],
++    };
++    if (p->codec->right_eye_first != p->opts->swap)
++        MPSWAP(const Edge264MvcView *, eye[0], eye[1]);
++
++    struct mp_image *img;
++    if (p->opts->mode == DISC_3D_RED_CYAN) {
++        img = make_red_cyan(p, f, eye);
++        if (!img)
++            return NULL;
++    } else {
++        bool tab = p->opts->mode == DISC_3D_TAB;
++        int w = f->width_Y, h = f->height_Y;
++        img = mp_image_pool_get(p->pool, IMGFMT_420P, tab ? w : w * 2,
++                                tab ? h * 2 : h);
++        if (!img)
++            return NULL;
++        for (int e = 0; e < 2; e++) {
++            for (int c = 0; c < 3; c++) {
++                int pw = c ? f->width_C : w, ph = c ? f->height_C : h;
++                uint8_t *dst = img->planes[c];
++                if (e)
++                    dst += tab ? ph * (ptrdiff_t)img->stride[c] : pw;
++                memcpy_pic(dst, eye[e]->planes[c], pw, ph, img->stride[c],
++                           c ? f->stride_C : f->stride_Y);
++            }
++        }
++        img->params.repr.sys = PL_COLOR_SYSTEM_BT_709;
++        img->params.repr.levels = PL_COLOR_LEVELS_LIMITED;
++        img->params.chroma_location = PL_CHROMA_LEFT;
++        img->params.stereo3d = tab ? MP_STEREO3D_AB2L : MP_STEREO3D_SBS2L;
++        // Squeezed: the whole has the shape of one eye's picture.
++        img->params.p_w = tab ? 2 : 1;
++        img->params.p_h = p->opts->mode == DISC_3D_SBS ? 2 : 1;
++    }
++    img->params.color.primaries = PL_COLOR_PRIM_BT_709;
++    img->params.color.transfer = PL_COLOR_TRC_BT_1886;
++    memcpy(&img->pts, &f->views[0].pts, sizeof(img->pts));
++    img->pkt_duration = -1;
++    return img;
++}
++
++// Send what is left of the packet. Stops when the decoder is full.
++static void send_packet(struct priv *p)
++{
++    const uint8_t *data = p->pkt->buffer;
++    size_t len = p->pkt->len;
++    int64_t pts;
++    static_assert(sizeof(pts) == sizeof(p->pkt->pts), "");
++    memcpy(&pts, &p->pkt->pts, sizeof(pts));
++
++    if (!p->pos)
++        p->pos = edge264mvc_find_start_code(data, len);
++    while (p->pos + 3 < len) {
++        size_t start = p->pos + 3;
++        size_t end = start + edge264mvc_find_start_code(data + start, len - start);
++        size_t next = end;
++        while (end > start && !data[end - 1])
++            end--;
++        int type = end > start ? data[start] & 0x1f : 0;
++        // 24 and up are the disc's own marks.
++        if (type > 0 && type < 24) {
++            int r = edge264mvc_send_nal(p->dec, data + start, end - start, pts, 0);
++            if (r == EDGE264MVC_AGAIN)
++                return;
++            if (r == EDGE264MVC_CORRUPT || r == EDGE264MVC_NOMEM)
++                MP_WARN(p, "bad data (type %d, %d)\n", type, r);
++        }
++        p->pos = next;
++    }
++    TA_FREEP(&p->pkt);
++}
++
++static void process(struct mp_filter *f)
++{
++    struct priv *p = f->priv;
++    if (!mp_pin_in_needs_data(f->ppins[1]))
++        return;
++
++    m_config_cache_update(p->opts_cache);
++
++    Edge264MvcFrame frame;
++    int r = edge264mvc_receive_frame(p->dec, &frame);
++    if (r == EDGE264MVC_OK) {
++        struct mp_image *img = NULL;
++        // Blu-ray has nothing else.
++        if (frame.bit_depth_Y == 8 && frame.width_C * 2 == frame.width_Y &&
++            frame.height_C * 2 == frame.height_Y)
++            img = make_image(p, &frame);
++        edge264mvc_release_frame(p->dec, &frame);
++        if (img) {
++            mp_pin_in_write(f->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, img));
++        } else {
++            MP_ERR(p, "can't use a picture\n");
++            mp_filter_internal_mark_failed(f);
++        }
++        return;
++    }
++    if (r == EDGE264MVC_END && p->ending) {
++        p->ending = false;
++        mp_pin_in_write(f->ppins[1], MP_EOF_FRAME);
++        return;
++    }
++
++    if (!p->pkt && !p->ending) {
++        if (!mp_pin_out_request_data(f->ppins[0]))
++            return;
++        struct mp_frame in = mp_pin_out_read(f->ppins[0]);
++        if (in.type == MP_FRAME_EOF) {
++            edge264mvc_send_end(p->dec);
++            p->ending = true;
++        } else if (in.type == MP_FRAME_PACKET) {
++            p->pkt = in.data;
++            p->pos = 0;
++        } else {
++            mp_frame_unref(&in);
++            mp_filter_internal_mark_failed(f);
++            return;
++        }
++    }
++    if (p->pkt)
++        send_packet(p);
++    mp_filter_internal_mark_progress(f);
++}
++
++static void reset(struct mp_filter *f)
++{
++    struct priv *p = f->priv;
++    TA_FREEP(&p->pkt);
++    p->ending = false;
++    edge264mvc_flush(p->dec);
++}
++
++static void destroy(struct mp_filter *f)
++{
++    struct priv *p = f->priv;
++    TA_FREEP(&p->pkt);
++    edge264mvc_close(&p->dec);
++}
++
++static const struct mp_filter_info vd_mvc_filter = {
++    .name = "vd_mvc",
++    .priv_size = sizeof(struct priv),
++    .process = process,
++    .reset = reset,
++    .destroy = destroy,
++};
++
++static struct mp_decoder *create(struct mp_filter *parent,
++                                 struct mp_codec_params *codec,
++                                 const char *decoder)
++{
++    struct mp_filter *f = mp_filter_create(parent, &vd_mvc_filter);
++    if (!f)
++        return NULL;
++    mp_filter_add_pin(f, MP_PIN_IN, "in");
++    mp_filter_add_pin(f, MP_PIN_OUT, "out");
++
++    struct priv *p = f->priv;
++    p->log = f->log = mp_log_new(f, parent->log, NULL);
++    p->codec = codec;
++    p->opts_cache = m_config_cache_alloc(p, f->global, &disc_3d_conf);
++    p->opts = p->opts_cache->opts;
++    p->pool = mp_image_pool_new(p);
++    p->public.f = f;
++
++    Edge264MvcSettings s;
++    edge264mvc_default_settings(&s);
++    s.n_threads = MPCLAMP(av_cpu_count(), 2, 16);
++    if (edge264mvc_open(&p->dec, &s) != EDGE264MVC_OK) {
++        talloc_free(f);
++        return NULL;
++    }
++    codec->codec_desc = "H.264 MVC (Blu-ray 3D)";
++    return &p->public;
++}
++
++static void add_decoders(struct mp_decoder_list *list)
++{
++    mp_add_decoder(list, "h264", "edge264-mvc", "H.264 MVC, both eyes");
++}
++
++const struct mp_decoder_fns vd_mvc = {
++    .create = create,
++    .add_decoders = add_decoders,
++};
++
++#endif
+diff --git a/video/decode/vd_mvc.h b/video/decode/vd_mvc.h
+new file mode 100644
+index 0000000..22d509b
+--- /dev/null
++++ b/video/decode/vd_mvc.h
+@@ -0,0 +1,35 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <stdbool.h>
++
++// How a 3D disc's two pictures are handed to the screen.
++enum disc_3d_mode {
++    DISC_3D_OFF,        // the film's own picture only
++    DISC_3D_SBS,        // side by side, each squeezed to half the width
++    DISC_3D_TAB,        // one above the other, each squeezed to half the height
++    DISC_3D_SBS_FULL,   // side by side, nothing squeezed
++    DISC_3D_RED_CYAN,   // both in one, for red and cyan glasses
++};
++
++struct disc_3d_opts {
++    int mode;
++    bool swap;
++};
++extern const struct m_sub_options disc_3d_conf;
+diff --git a/video/out/gpu/osd.c b/video/out/gpu/osd.c
+index 883dccd..ab8351a 100644
+--- a/video/out/gpu/osd.c
++++ b/video/out/gpu/osd.c
+@@ -67,6 +67,7 @@ struct mpgl_osd {
+     bool formats[SUBBITMAP_COUNT];
+     // temporary
+     int stereo_mode;
++    int eye_w, eye_h;
+     struct mp_osd_res osd_res;
+     void *scratch;
+ };
+@@ -285,8 +286,8 @@ void mpgl_osd_draw_finish(struct mpgl_osd *ctx, int index,
+             struct gl_transform t;
+             gl_transform_ortho_fbo(&t, fbo);
+ 
+-            float a_x = ctx->osd_res.w * x;
+-            float a_y = ctx->osd_res.h * y;
++            float a_x = ctx->eye_w * x;
++            float a_y = ctx->eye_h * y;
+             t.t[0] += a_x * t.m[0][0] + a_y * t.m[1][0];
+             t.t[1] += a_x * t.m[0][1] + a_y * t.m[1][1];
+ 
+@@ -301,31 +302,41 @@ void mpgl_osd_draw_finish(struct mpgl_osd *ctx, int index,
+                         sizeof(struct vertex), part->vertices, part->num_vertices);
+ }
+ 
+-static void set_res(struct mpgl_osd *ctx, struct mp_osd_res res, int stereo_mode)
++static void set_res(struct mpgl_osd *ctx, struct mp_osd_res res, int stereo_mode,
++                     bool squeezed)
+ {
+     int div[2];
+     mp_get_3d_side_by_side(stereo_mode, div);
+ 
+-    res.w /= div[0];
+-    res.h /= div[1];
++    // Each eye has its part of the video, black bars go around the whole.
++    ctx->eye_w = (res.w - res.ml - res.mr) / div[0];
++    ctx->eye_h = (res.h - res.mt - res.mb) / div[1];
++    if (div[0] > 1)
++        res.w = res.ml + ctx->eye_w + res.mr;
++    if (div[1] > 1)
++        res.h = res.mt + ctx->eye_h + res.mb;
++    // The screen stretches what is squeezed: draw it squeezed as well.
++    if (squeezed)
++        res.display_par *= div[1] / (double)div[0];
+     ctx->osd_res = res;
+ }
+ 
+ void mpgl_osd_generate(struct mpgl_osd *ctx, struct mp_osd_res res, double pts,
+-                       int stereo_mode, int draw_flags)
++                       int stereo_mode, bool squeezed, int draw_flags)
+ {
+     for (int n = 0; n < MAX_OSD_PARTS; n++)
+         ctx->parts[n]->num_subparts = 0;
+ 
+-    set_res(ctx, res, stereo_mode);
++    set_res(ctx, res, stereo_mode, squeezed);
+ 
+     osd_draw(ctx->osd, ctx->osd_res, pts, draw_flags, ctx->formats, gen_osd_cb, ctx);
+     ctx->stereo_mode = stereo_mode;
+ }
+ 
+ // See osd_resize() for remarks. This function is an optional optimization too.
+-void mpgl_osd_resize(struct mpgl_osd *ctx, struct mp_osd_res res, int stereo_mode)
++void mpgl_osd_resize(struct mpgl_osd *ctx, struct mp_osd_res res, int stereo_mode,
++                     bool squeezed)
+ {
+-    set_res(ctx, res, stereo_mode);
++    set_res(ctx, res, stereo_mode, squeezed);
+     osd_resize(ctx->osd, ctx->osd_res);
+ }
+diff --git a/video/out/gpu/osd.h b/video/out/gpu/osd.h
+index 84139ee..2827b31 100644
+--- a/video/out/gpu/osd.h
++++ b/video/out/gpu/osd.h
+@@ -13,8 +13,9 @@ struct mpgl_osd *mpgl_osd_init(struct ra *ra, struct mp_log *log,
+ void mpgl_osd_destroy(struct mpgl_osd *ctx);
+ 
+ void mpgl_osd_generate(struct mpgl_osd *ctx, struct mp_osd_res res, double pts,
+-                       int stereo_mode, int draw_flags);
+-void mpgl_osd_resize(struct mpgl_osd *ctx, struct mp_osd_res res, int stereo_mode);
++                       int stereo_mode, bool squeezed, int draw_flags);
++void mpgl_osd_resize(struct mpgl_osd *ctx, struct mp_osd_res res, int stereo_mode,
++                     bool squeezed);
+ bool mpgl_osd_draw_prepare(struct mpgl_osd *ctx, int index,
+                            struct gl_shader_cache *sc);
+ void mpgl_osd_draw_finish(struct mpgl_osd *ctx, int index,
+diff --git a/video/out/gpu/video.c b/video/out/gpu/video.c
+index 6122e51..5f264e7 100644
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -3138,7 +3138,8 @@ static void pass_draw_osd(struct gl_video *p, int osd_flags, int frame_flags,
+     if ((osd_flags & OSD_DRAW_SUB_ONLY) && (osd_flags & OSD_DRAW_OSD_ONLY))
+         return;
+ 
+-    mpgl_osd_generate(p->osd, rect, pts, p->image_params.stereo3d, osd_flags);
++    mpgl_osd_generate(p->osd, rect, pts, p->image_params.stereo3d,
++                      p->image_params.p_w != p->image_params.p_h, osd_flags);
+ 
+     timer_pool_start(p->osd_timer);
+     for (int n = 0; n < MAX_OSD_PARTS; n++) {
+@@ -3821,7 +3822,8 @@ void gl_video_resize(struct gl_video *p,
+     gl_video_reset_surfaces(p);
+ 
+     if (p->osd)
+-        mpgl_osd_resize(p->osd, p->osd_rect, p->image_params.stereo3d);
++        mpgl_osd_resize(p->osd, p->osd_rect, p->image_params.stereo3d,
++                        p->image_params.p_w != p->image_params.p_h);
+ }
+ 
+ static void frame_perf_data(struct pass_info pass[], struct mp_frame_perf *out)

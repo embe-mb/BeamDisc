@@ -125,6 +125,16 @@ EOF
   build libplacebo /src/libsrc/libplacebo -Dvulkan=disabled -Dopengl=enabled -Dd3d11=disabled \
     -Dshaderc=disabled -Dglslang=disabled -Dlcms=disabled -Dlibdovi=disabled -Ddemos=false -Dtests=false -Dbench=false -Dfuzz=false
 
+  # edge264-mvc: 3D Blu-rays.
+  stamp /src/libsrc/edge264-mvc
+  if ! built edge264mvc; then
+    echo "=== $ABI: edge264mvc"
+    rm -rf "$WORK/edge264mvc" && cp -r /src/libsrc/edge264-mvc "$WORK/edge264mvc"
+    GIT_DIR=/dev/null make -C "$WORK/edge264mvc" -j"$JOBS" OS=android CC="$CC" AR="$TC/bin/llvm-ar" STATIC=yes BUILDTEST=no VARIANTS= \
+      CFLAGS="$CFLAGS -fPIC -include /scripts/aligned_alloc.h" PREFIX="$PREFIX" install >"$WORK/edge264mvc.build.log" 2>&1 || { tail -30 "$WORK/edge264mvc.build.log"; exit 1; }
+    echo "$CHAIN" >"$WORK/edge264mvc/.done"
+  fi
+
   # mpv as the one shared library, the rest linked in statically. libc++ is
   # linked in too (harfbuzz and libplacebo use it).
   stamp /src/mpv-src
@@ -135,7 +145,7 @@ EOF
       --buildtype=release --default-library=shared --prefer-static \
       -Dc_link_args="-Wl,-z,max-page-size=16384 -static-libstdc++ -lc++_static -lc++abi -Wl,--exclude-libs,ALL" \
       -Dlibmpv=true -Dcplayer=false -Dtests=false -Dfuzzers=false \
-      -Ddvdnav=enabled -Dlibbluray=enabled -Ddvda=enabled -Dlibcurl=disabled -Diconv=disabled -Duchardet=disabled \
+      -Ddvdnav=enabled -Dlibbluray=enabled -Dedge264mvc=enabled -Ddvda=enabled -Dlibcurl=disabled -Diconv=disabled -Duchardet=disabled \
       -Dgl=enabled -Degl-android=enabled -Dandroid-media-ndk=enabled -Dvulkan=disabled \
       -Daudiotrack=enabled -Daaudio=enabled -Dopensles=enabled \
       -Dlua=disabled -Djavascript=disabled -Dlcms2=disabled -Dzimg=disabled -Dlibarchive=disabled \
@@ -160,6 +170,8 @@ EOF
   elif [ "$ABI" = arm64-v8a ]; then
     echo "no Java for $ABI: run bash build/android/java/build_in_docker.sh" >&2; exit 1
   fi
+  # The script engine for HD DVD menus.
+  "$CC" -std=gnu11 -O2 -D_GNU_SOURCE -DNDEBUG -w -shared -fPIC -fvisibility=hidden -I /src/libsrc/quickjs-0.19.0 -Wl,-z,max-page-size=16384 -s -o "$J/lib/$ABI/libbeamdisc_hdi.so" /client/native/hdi/engine.c -lm
   # Nothing outside the NDK's own system libraries may be needed.
   "$TC/bin/llvm-readelf" -d "$J/lib/$ABI/libmpv.so" | grep NEEDED
   syms=$("$TC/bin/llvm-readelf" --dyn-syms -W "$J/lib/$ABI/libmpv.so")

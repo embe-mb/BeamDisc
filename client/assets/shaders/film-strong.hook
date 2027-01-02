@@ -1,0 +1,49 @@
+//!DESC film look: sharpen, then grain (BeamDisc)
+//!HOOK SCALED
+//!BIND HOOKED
+
+// Drawn once for each picture of the film, at the size it has on screen, so
+// the grain is as fine there whatever the video's own size.
+
+#define SHARPEN 1.0
+#define GRAIN 0.11
+
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+float hash(vec2 p) {
+    vec3 q = fract(vec3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+// Smooth noise around 0, from random values a step apart.
+float noise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+               mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y) - 0.5;
+}
+
+vec4 hook() {
+    vec4 c = HOOKED_texOff(vec2(0.0));
+    float size = max(HOOKED_size.y / 1080.0, 0.5);
+
+    // Sharpen the brightness only, and never past what's beside it: that
+    // would draw bright lines along edges.
+    float r = 1.6 * size;
+    float y = luma(c.rgb);
+    float a = luma(HOOKED_texOff(vec2(-r, 0.0)).rgb), b = luma(HOOKED_texOff(vec2(r, 0.0)).rgb);
+    float d = luma(HOOKED_texOff(vec2(0.0, -r)).rgb), e = luma(HOOKED_texOff(vec2(0.0, r)).rgb);
+    float lo = min(y, min(min(a, b), min(d, e))), hi = max(y, max(max(a, b), max(d, e)));
+    float over = (hi - lo) * 0.15;
+    float s = clamp(y + (y - (a + b + d + e) * 0.25) * SHARPEN, lo - over, hi + over);
+
+    // Grain, new for every picture: most in the middle tones, and next to
+    // none in black and white, as on film.
+    vec2 p = floor(HOOKED_pos * HOOKED_size) + floor(random * vec2(4093.0, 2039.0));
+    float g = noise(p / (1.5 * size)) * 0.7 + noise(p / (2.6 * size) + 71.0) * 0.5;
+    s += g * GRAIN * (0.15 + 3.4 * y * (1.0 - y)) ;
+
+    c.rgb = clamp(c.rgb + (s - y), 0.0, 1.0);
+    return c;
+}

@@ -1,0 +1,90 @@
+From 9ddff64062f62afdab402a57ea621b9bb1eb0249 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Thu, 31 Dec 2026 14:02:20 -0600
+Subject: [PATCH] Slideshow menus: invisible buttons, stills that end in time
+
+Buttons without pictures of their own take keys too: the video shows what is
+chosen. And a still no longer runs into a picture that starts exactly at its
+OUT time, which was shown (and brought its buttons) instead.
+---
+ src/libbluray/bdnav/navigation.c             | 11 ++++++++
+ src/libbluray/decoders/graphics_controller.c | 27 ++++++++++++++++++--
+ 2 files changed, 36 insertions(+), 2 deletions(-)
+
+diff --git a/src/libbluray/bdnav/navigation.c b/src/libbluray/bdnav/navigation.c
+index 448ce75..c3841d8 100644
+--- a/src/libbluray/bdnav/navigation.c
++++ b/src/libbluray/bdnav/navigation.c
+@@ -687,6 +687,17 @@ static void _fill_clip(NAV_TITLE *title,
+     }
+     clip->end_pkt = clpi_lookup_spn(clip->cl, out_time, 0,
+                                     mpls_clip[clip->angle].stc_id);
++    if (still_mode && out_time > 0x100) {
++        /* A still ends where the next picture starts. The lookup above returns
++         * the entry after OUT time, so a picture (and its buttons) that starts
++         * exactly at OUT time would be shown instead of this one. Entry point
++         * times are stored in steps of 256. */
++        uint32_t end_pkt = clpi_lookup_spn(clip->cl, (out_time & ~0xffu) - 1, 0,
++                                           mpls_clip[clip->angle].stc_id);
++        if (end_pkt > clip->start_pkt && end_pkt < clip->end_pkt) {
++            clip->end_pkt = end_pkt;
++        }
++    }
+     clip->in_time = in_time;
+     clip->out_time = out_time;
+     clip->title_pkt = *pos;
+diff --git a/src/libbluray/decoders/graphics_controller.c b/src/libbluray/decoders/graphics_controller.c
+index c764819..b8b7cd4 100644
+--- a/src/libbluray/decoders/graphics_controller.c
++++ b/src/libbluray/decoders/graphics_controller.c
+@@ -1534,6 +1534,29 @@ static int _render_page(GRAPHICS_CONTROLLER *gc,
+ #define VK_IS_CURSOR(vk)  (vk >= BD_VK_UP && vk <= BD_VK_RIGHT)
+ #define VK_TO_NUMBER(vk)  ((vk) - BD_VK_0)
+ 
++/* Buttons without pictures of their own: the video shows them (a slideshow
++ * with a picture for each choice, for example). They work like any others. */
++static int _has_invisible_buttons(GRAPHICS_CONTROLLER *gc)
++{
++    BD_IG_PAGE   *page;
++    BD_IG_BUTTON *button;
++    unsigned      button_id = bd_psr_read(gc->regs, PSR_SELECTED_BUTTON_ID);
++
++    if (!gc->ig_open || gc->ig_drawn || gc->in_effects || gc->out_effects) {
++        return 0;
++    }
++
++    page = _find_page(&gc->igs->ics->interactive_composition,
++                      bd_psr_read(gc->regs, PSR_MENU_PAGE_ID));
++    if (!page || !_is_button_enabled(gc, page, button_id)) {
++        return 0;
++    }
++
++    /* a lone button that acts by itself leaves nothing to choose */
++    button = _find_button_page(page, button_id, NULL);
++    return button && (page->num_bogs > 1 || (!button->auto_action_flag && button->num_nav_cmds > 0));
++}
++
+ static int _user_input(GRAPHICS_CONTROLLER *gc, uint32_t key, GC_NAV_CMDS *cmds)
+ {
+     PG_DISPLAY_SET *s          = gc->igs;
+@@ -1553,7 +1576,7 @@ static int _user_input(GRAPHICS_CONTROLLER *gc, uint32_t key, GC_NAV_CMDS *cmds)
+         return -1;
+     }
+ 
+-    if (!gc->ig_drawn) {
++    if (!gc->ig_drawn && !_has_invisible_buttons(gc)) {
+         GC_ERROR("_user_input(): menu not visible\n");
+         return 0;
+     }
+@@ -2112,7 +2135,7 @@ int gc_run(GRAPHICS_CONTROLLER *gc, gc_ctrl_e ctrl, uint32_t param, GC_NAV_CMDS
+         if (gc->igs->ics->interactive_composition.ui_model == IG_UI_MODEL_POPUP) {
+             cmds->status |= GC_STATUS_POPUP;
+         }
+-        if (gc->ig_drawn) {
++        if (gc->ig_drawn || _has_invisible_buttons(gc)) {
+             cmds->status |= GC_STATUS_MENU_OPEN;
+         }
+         if (gc->in_effects || gc->out_effects || gc->button_animation_running || gc->user_timeout) {
+-- 
+2.54.0.windows.1
+

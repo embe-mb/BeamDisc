@@ -1,0 +1,1179 @@
+From d611618b90dfca0909e539d7a407ea3a21a60c1c Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Wed, 30 Dec 2026 03:51:06 -0600
+Subject: [PATCH] player: show a Blu-ray's picture-in-picture video and mix in
+ its sound
+
+A disc can carry a second, small video with its own sound in the same
+stream as the film. Decode it in software, show it as an overlay below
+the subtitles where the disc's playlist puts it, and mix its sound into
+the film's. disc-pip switches it, and so do the disc's own menus;
+disc-pip-available tells whether the playing title has one.
+---
+ meson.build            |   1 +
+ player/audio.c         |  10 +-
+ player/command.c       |  33 ++
+ player/core.h          |  10 +
+ player/discnav.c       |   2 +
+ player/discpip.c       | 713 +++++++++++++++++++++++++++++++++++++++++
+ player/loadfile.c      |   2 +
+ player/playloop.c      |   1 +
+ stream/stream.h        |  16 +
+ stream/stream_bluray.c | 110 +++++++
+ sub/osd.c              |   6 +-
+ sub/osd.h              |   2 +-
+ sub/osd_state.h        |   4 +-
+ 13 files changed, 905 insertions(+), 5 deletions(-)
+ create mode 100644 player/discpip.c
+
+diff --git a/meson.build b/meson.build
+index d87ccca..4abf322 100644
+--- a/meson.build
++++ b/meson.build
+@@ -172,6 +172,7 @@ sources = files(
+     'player/command.c',
+     'player/configfiles.c',
+     'player/discnav.c',
++    'player/discpip.c',
+     'player/external_files.c',
+     'player/loadfile.c',
+     'player/main.c',
+diff --git a/player/audio.c b/player/audio.c
+index 553873b..97858a5 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -281,6 +281,7 @@ static void ao_chain_uninit(struct ao_chain *ao_c)
+     if (ao_c->filter_src)
+         mp_pin_disconnect(ao_c->filter_src);
+ 
++    talloc_free(ao_c->pip_mix);
+     talloc_free(ao_c->filter->f);
+     talloc_free(ao_c->ao_filter);
+     talloc_free(ao_c);
+@@ -570,7 +571,14 @@ static bool ao_chain_init_decoder(struct MPContext *mpctx, struct ao_chain *ao_c
+     if (!init_audio_decoder(mpctx, track))
+         return false;
+     ao_c->dec_src = track->dec->f->pins[0];
+-    mp_pin_connect(ao_c->filter->f->pins[0], ao_c->dec_src);
++    if (!ao_c->pip_mix && disc_nav_get_stream(mpctx))
++        ao_c->pip_mix = disc_pip_mixer_create(mpctx);
++    if (ao_c->pip_mix) {
++        mp_pin_connect(ao_c->pip_mix->pins[0], ao_c->dec_src);
++        mp_pin_connect(ao_c->filter->f->pins[0], ao_c->pip_mix->pins[1]);
++    } else {
++        mp_pin_connect(ao_c->filter->f->pins[0], ao_c->dec_src);
++    }
+     return true;
+ }
+ 
+diff --git a/player/command.c b/player/command.c
+index 8b15a23..67d2015 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -1198,6 +1198,37 @@ static int mp_property_disc_menus_failed(void *ctx, struct m_property *prop,
+     return m_property_bool_ro(action, arg, st.menus_failed);
+ }
+ 
++// A Blu-ray's picture-in-picture: shown or not. The disc can switch it too.
++static int mp_property_disc_pip(void *ctx, struct m_property *prop,
++                                int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    if (!disc_nav_get_stream(mpctx))
++        return M_PROPERTY_UNAVAILABLE;
++    bool available;
++    bool on = disc_pip_get(mpctx, &available);
++    if (action == M_PROPERTY_SET) {
++        disc_pip_set(mpctx, *(bool *)arg);
++        return M_PROPERTY_OK;
++    }
++    if (action == M_PROPERTY_GET_TYPE) {
++        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_BOOL};
++        return M_PROPERTY_OK;
++    }
++    return m_property_bool_ro(action, arg, on);
++}
++
++static int mp_property_disc_pip_available(void *ctx, struct m_property *prop,
++                                          int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    if (!disc_nav_get_stream(mpctx))
++        return M_PROPERTY_UNAVAILABLE;
++    bool available;
++    disc_pip_get(mpctx, &available);
++    return m_property_bool_ro(action, arg, available);
++}
++
+ // Whether the menu on screen has buttons (see stream_nav_state).
+ static int mp_property_disc_menu_buttons(void *ctx, struct m_property *prop,
+                                          int action, void *arg)
+@@ -4839,6 +4870,8 @@ static const struct m_property mp_properties_base[] = {
+     {"disc-menus-failed", mp_property_disc_menus_failed},
+     {"bluray-open", mp_property_bluray_open},
+     {"disc-menu-buttons", mp_property_disc_menu_buttons},
++    {"disc-pip", mp_property_disc_pip},
++    {"disc-pip-available", mp_property_disc_pip_available},
+     {"chapters", mp_property_chapters},
+     {"editions", mp_property_editions},
+     {"metadata", mp_property_metadata},
+diff --git a/player/core.h b/player/core.h
+index 7c52b46..a77071d 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -204,6 +204,7 @@ struct ao_chain {
+     struct ao *ao;
+     struct mp_async_queue *ao_queue;
+     struct mp_filter *queue_filter;
++    struct mp_filter *pip_mix; // adds a disc's picture-in-picture sound
+     struct mp_filter *ao_filter;
+     double ao_resume_time;
+ 
+@@ -458,6 +459,7 @@ typedef struct MPContext {
+     struct screenshot_ctx *screenshot_ctx;
+     struct command_ctx *command_ctx;
+     struct disc_nav_state *disc_nav;
++    struct disc_pip *disc_pip;
+     // Demuxer parked on an indefinite still frame (DVD/BD menu).
+     bool disc_nav_still_frame;
+     bool disc_still_refit;  // picture options changed: see video_refit_disc_still()
+@@ -696,6 +698,14 @@ bool update_subtitles(struct MPContext *mpctx, double video_pts);
+ struct stream;
+ struct stream_nav_state;
+ void disc_nav_update(struct MPContext *mpctx);
++struct stream_nav_state;
++void disc_pip_update(struct MPContext *mpctx, struct stream *s,
++                     struct stream_nav_state *nav);
++bool disc_pip_get(struct MPContext *mpctx, bool *available);
++void disc_pip_set(struct MPContext *mpctx, bool on);
++void disc_pip_flush(struct MPContext *mpctx);
++void disc_pip_reset(struct MPContext *mpctx);
++struct mp_filter *disc_pip_mixer_create(struct MPContext *mpctx);
+ void disc_nav_reset(struct MPContext *mpctx);
+ void disc_nav_destroy(struct MPContext *mpctx);
+ void disc_nav_user_acted(struct MPContext *mpctx);
+diff --git a/player/discnav.c b/player/discnav.c
+index ae84548..3b684cd 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -758,6 +758,8 @@ void disc_nav_update(struct MPContext *mpctx)
+         }
+     }
+ 
++    disc_pip_update(mpctx, s, have ? &nav : NULL);
++
+     if (!have) {
+         if (st->overlay_visible) {
+             osd_set_bitmaps(mpctx->osd, OSDTYPE_DISC_MENU, NULL);
+diff --git a/player/discpip.c b/player/discpip.c
+new file mode 100644
+index 0000000..4b56f24
+--- /dev/null
++++ b/player/discpip.c
+@@ -0,0 +1,713 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++// Blu-ray picture-in-picture: a second, small video the disc plays over the
++// film, with its own sound. Both come in the same stream as the film.
++//
++// The video is decoded here in software (it is at most a small part of what
++// the film takes) and shown as an overlay below the subtitles and menus, so
++// the film's own decoding and rendering stay as they are. The sound is mixed
++// into the film's between its decoder and the audio filters.
++
++#include <math.h>
++
++#include <libavcodec/avcodec.h>
++#include <libavutil/channel_layout.h>
++#include <libavutil/opt.h>
++#include <libswresample/swresample.h>
++
++#include "mpv_talloc.h"
++
++#include "audio/aframe.h"
++#include "audio/chmap.h"
++#include "audio/format.h"
++#include "common/av_common.h"
++#include "common/common.h"
++#include "common/msg.h"
++#include "demux/demux.h"
++#include "demux/packet.h"
++#include "demux/stheader.h"
++#include "filters/filter_internal.h"
++#include "player/command.h"
++#include "stream/stream.h"
++#include "sub/osd.h"
++#include "sub/osd_state.h"
++#include "video/mp_image.h"
++#include "video/sws_utils.h"
++
++#include "core.h"
++
++// Packets decoded per player loop while catching up, e.g. after a seek.
++#define MAX_PACKETS 12
++// A picture older than this is not shown anymore.
++#define MAX_AGE 1.0
++// Gaps and overlaps in timestamps below this are rounding.
++#define TS_SLACK 0.005
++// How far the film's sound goes down while the small video has some.
++#define DUCK_GAIN 0.4f
++
++struct pip_dec {
++    struct track *track;        // the demuxer track, selected by us
++    AVCodecContext *avctx;
++    AVFrame *frame;
++    AVRational tb;
++    bool failed;
++    bool started;               // had a picture that needs no other first
++};
++
++struct disc_pip {
++    struct mp_log *log;
++
++    bool on;                    // wanted by the user or the disc
++    bool with_audio;
++    bool reread;                // switched on by the user while playing
++    bool available;
++    bool disc_seen, disc_on;    // the disc's own switch, last seen
++
++    struct pip_dec v, a;
++
++    // Video
++    struct mp_image *cur, *next;
++    bool cur_changed;
++    double last_pts;
++    struct mp_sws_context *sws;
++    struct mp_image *rgb;
++    uint32_t change_id;
++    bool shown;
++    bool rgb_visible;           // rgb has any pixel that isn't see-through
++    struct mp_osd_res last_res;
++    struct stream_pip_req last_place;
++
++    // Audio, interleaved stereo at the rate of the film's sound.
++    struct SwrContext *swr;
++    int swr_rate, swr_fmt, swr_in_rate, swr_in_ch;
++    float *fifo;
++    int fifo_len, fifo_rate;    // in frames
++    double fifo_pts;
++    float gain;                 // of the film's sound now
++    double loud_until;
++};
++
++static struct disc_pip *get_pip(struct MPContext *mpctx)
++{
++    if (!mpctx->disc_pip) {
++        mpctx->disc_pip = talloc_zero(mpctx, struct disc_pip);
++        mpctx->disc_pip->log = mp_log_new(mpctx->disc_pip, mpctx->log, "pip");
++        mpctx->disc_pip->gain = 1;
++        mpctx->disc_pip->last_pts = MP_NOPTS_VALUE;
++    }
++    return mpctx->disc_pip;
++}
++
++static void hide(struct MPContext *mpctx, struct disc_pip *p)
++{
++    if (p->shown) {
++        MP_VERBOSE(p, "hidden at %f\n", mpctx->playback_pts);
++        osd_set_bitmaps(mpctx->osd, OSDTYPE_DISC_PIP, NULL);
++    }
++    p->shown = false;
++}
++
++static void flush_video(struct disc_pip *p)
++{
++    if (p->v.avctx)
++        avcodec_flush_buffers(p->v.avctx);
++    p->v.started = false;
++    mp_image_unrefp(&p->cur);
++    mp_image_unrefp(&p->next);
++    p->last_pts = MP_NOPTS_VALUE;
++}
++
++static void flush_audio(struct disc_pip *p)
++{
++    if (p->a.avctx)
++        avcodec_flush_buffers(p->a.avctx);
++    swr_free(&p->swr);
++    p->fifo_len = 0;
++    p->loud_until = MP_NOPTS_VALUE;
++}
++
++static void dec_close(struct pip_dec *d)
++{
++    if (d->track && !d->track->selected)
++        demuxer_select_track(d->track->demuxer, d->track->stream,
++                             MP_NOPTS_VALUE, false);
++    avcodec_free_context(&d->avctx);
++    av_frame_free(&d->frame);
++    *d = (struct pip_dec){0};
++}
++
++static bool dec_open(struct MPContext *mpctx, struct disc_pip *p,
++                     struct pip_dec *d)
++{
++    if (d->avctx || d->failed)
++        return !!d->avctx;
++    // The codec is known for good once the first data arrived.
++    struct mp_codec_params *c = d->track->stream->codec;
++    const AVCodec *codec =
++        avcodec_find_decoder(mp_codec_to_av_codec_id(c->codec));
++    if (codec)
++        d->avctx = avcodec_alloc_context3(codec);
++    d->frame = av_frame_alloc();
++    if (!d->avctx || !d->frame)
++        goto error;
++    d->tb = c->native_tb_num > 0 && c->native_tb_den > 0
++        ? (AVRational){c->native_tb_num, c->native_tb_den}
++        : (AVRational){1, 90000};
++    if (mp_set_avctx_codec_headers(d->avctx, c) < 0)
++        goto error;
++    d->avctx->pkt_timebase = d->tb;
++    d->avctx->thread_count = d->track->type == STREAM_VIDEO ? 2 : 1;
++    if (avcodec_open2(d->avctx, codec, NULL) < 0)
++        goto error;
++    MP_VERBOSE(p, "decoding 0x%x (%s)\n", d->track->demuxer_id, codec->name);
++    return true;
++
++error:
++    MP_ERR(p, "can't decode 0x%x (%s)\n", d->track->demuxer_id,
++           c->codec ? c->codec : "?");
++    avcodec_free_context(&d->avctx);
++    av_frame_free(&d->frame);
++    d->failed = true;
++    return false;
++}
++
++// Read a packet and hand it to the decoder. Returns what the demuxer said:
++// 1 for a packet, 0 to wait, -1 for the end.
++static int dec_feed(struct MPContext *mpctx, struct disc_pip *p,
++                    struct pip_dec *d)
++{
++    struct demux_packet *pkt = NULL;
++    int r = demux_read_packet_async(d->track->stream, &pkt);
++    if (r <= 0)
++        return r;
++    // A seek ends where the film can start, the small video may be midway.
++    d->started |= pkt->keyframe || d->track->type != STREAM_VIDEO;
++    if (d->started && dec_open(mpctx, p, d)) {
++        AVPacket *avpkt = av_packet_alloc();
++        MP_HANDLE_OOM(avpkt);
++        mp_set_av_packet(avpkt, pkt, &d->tb);
++        // Errors are damaged data: go on with what follows.
++        avcodec_send_packet(d->avctx, avpkt);
++        mp_free_av_packet(&avpkt);
++    }
++    talloc_free(pkt);
++    return 1;
++}
++
++static struct track *find_track(struct MPContext *mpctx, enum stream_type type,
++                                int id)
++{
++    for (int n = 0; id >= 0 && n < mpctx->num_tracks; n++) {
++        struct track *t = mpctx->tracks[n];
++        if (t->type == type && t->stream && t->demuxer == mpctx->demuxer &&
++            t->stream->demuxer_id == id)
++            return t;
++    }
++    return NULL;
++}
++
++static void dec_select(struct MPContext *mpctx, struct pip_dec *d,
++                       struct track *t)
++{
++    if (d->track == t)
++        return;
++    dec_close(d);
++    // As the film's own track it is read elsewhere already.
++    if (!t || t->selected)
++        return;
++    d->track = t;
++    demuxer_select_track(t->demuxer, t->stream, get_current_time(mpctx), true);
++}
++
++static bool receive_video(struct disc_pip *p)
++{
++    struct pip_dec *d = &p->v;
++    if (!d->avctx || avcodec_receive_frame(d->avctx, d->frame) < 0)
++        return false;
++    double pts = mp_pts_from_av(d->frame->best_effort_timestamp, &d->tb);
++    if (pts == MP_NOPTS_VALUE && p->last_pts != MP_NOPTS_VALUE) {
++        AVRational fps = d->avctx->framerate;
++        pts = p->last_pts + (fps.num > 0 && fps.den > 0 ? 1 / av_q2d(fps) : 1 / 24.0);
++    }
++    struct mp_image *img = mp_image_from_av_frame(d->frame);
++    av_frame_unref(d->frame);
++    if (!img)
++        return true;
++    img->pts = p->last_pts = pts;
++    mp_image_unrefp(&p->next);
++    p->next = img;
++    return true;
++}
++
++// Bring p->cur to the picture that belongs to time pts.
++static void read_video(struct MPContext *mpctx, struct disc_pip *p, double pts)
++{
++    int budget = MAX_PACKETS;
++    while (1) {
++        if (p->next) {
++            if (p->next->pts != MP_NOPTS_VALUE && p->next->pts > pts)
++                break;
++            mp_image_unrefp(&p->cur);
++            p->cur = p->next;
++            p->next = NULL;
++            p->cur_changed = true;
++        }
++        if (receive_video(p))
++            continue;
++        if (budget-- <= 0) {
++            mp_wakeup_core(mpctx);
++            break;
++        }
++        if (dec_feed(mpctx, p, &p->v) <= 0)
++            break;
++    }
++}
++
++static bool convert(struct disc_pip *p, const struct stream_pip_req *place)
++{
++    struct mp_image *src = p->cur;
++    if (!p->sws)
++        p->sws = mp_sws_alloc(p);
++    if (!p->rgb || p->rgb->w != src->w || p->rgb->h != src->h) {
++        mp_image_unrefp(&p->rgb);
++        p->rgb = mp_image_alloc(IMGFMT_BGRA, src->w, src->h);
++    }
++    // The OSD may still hold the previous picture.
++    if (!p->rgb || !mp_image_make_writeable(p->rgb))
++        return false;
++    mp_image_params_guess_csp(&src->params);
++    if (mp_sws_scale(p->sws, p->rgb, src) < 0)
++        return false;
++
++    bool luma8 = src->imgfmt == IMGFMT_420P;
++    // Without a key a disc's pause between two parts is a black box. Dark is
++    // what has no detail above video black.
++    int limit = place->luma_key ? place->luma_key_limit : 20;
++    p->rgb_visible = !luma8;
++    for (int y = 0; y < src->h; y++) {
++        uint32_t *dst = (uint32_t *)(p->rgb->planes[0] + y * p->rgb->stride[0]);
++        const uint8_t *luma = src->planes[0] + y * (ptrdiff_t)src->stride[0];
++        for (int x = 0; x < src->w; x++) {
++            bool lit = !luma8 || luma[x] > limit;
++            p->rgb_visible |= lit;
++            dst[x] = lit || !place->luma_key ? dst[x] | 0xFF000000u : 0;
++        }
++    }
++    return true;
++}
++
++static void show(struct MPContext *mpctx, struct disc_pip *p, struct stream *s,
++                 double pts)
++{
++    struct stream_pip_req place = {
++        .pts = pts,
++        .video_id = p->v.track->stream->demuxer_id,
++    };
++    if (!p->cur || (p->cur->pts != MP_NOPTS_VALUE && pts - p->cur->pts > MAX_AGE) ||
++        stream_control(s, STREAM_CTRL_GET_PIP, &place) < 1)
++    {
++        hide(mpctx, p);
++        return;
++    }
++
++    struct mp_osd_res res = osd_get_vo_res(mpctx->osd);
++    bool key_changed = place.luma_key != p->last_place.luma_key ||
++                       place.luma_key_limit != p->last_place.luma_key_limit;
++    bool moved = place.x != p->last_place.x || place.y != p->last_place.y ||
++                 place.scale != p->last_place.scale ||
++                 !osd_res_equals(res, p->last_res);
++    if (p->shown && !p->cur_changed && !key_changed && !moved)
++        return;
++    if ((p->cur_changed || key_changed || !p->rgb) && !convert(p, &place)) {
++        hide(mpctx, p);
++        return;
++    }
++    p->cur_changed = false;
++    p->last_place = place;
++    p->last_res = res;
++    if (!p->rgb_visible) {
++        hide(mpctx, p);
++        return;
++    }
++
++    // The disc places it in pixels of the film's video.
++    int frame_w = 1920, frame_h = 1080;
++    struct track *film = mpctx->current_track[0][STREAM_VIDEO];
++    if (film && film->stream && film->stream->codec->disp_w > 0 &&
++        film->stream->codec->disp_h > 0)
++    {
++        frame_w = film->stream->codec->disp_w;
++        frame_h = film->stream->codec->disp_h;
++    }
++
++    static const float scales[] = {1, 1, 0.5, 0.25, 1.5};
++    struct mp_image *img = p->rgb;
++    struct sub_bitmap part = {
++        .bitmap = img->planes[0],
++        .stride = img->stride[0],
++        .w = img->w,
++        .h = img->h,
++    };
++    struct mp_rect rc = {0, 0, frame_w, frame_h};
++    if (place.scale < MP_ARRAY_SIZE(scales)) {
++        rc.x0 = place.x;
++        rc.y0 = place.y;
++        rc.x1 = rc.x0 + lrint(img->w * scales[place.scale]);
++        rc.y1 = rc.y0 + lrint(img->h * scales[place.scale]);
++    }
++    double sx = (res.w - res.ml - res.mr) / (double)frame_w;
++    double sy = (res.h - res.mt - res.mb) / (double)frame_h;
++    part.x = res.ml + lrint(rc.x0 * sx);
++    part.y = res.mt + lrint(rc.y0 * sy);
++    part.dw = lrint(mp_rect_w(rc) * sx);
++    part.dh = lrint(mp_rect_h(rc) * sy);
++    if (part.dw <= 0 || part.dh <= 0)
++        return;
++
++    struct sub_bitmaps imgs = {
++        .format    = SUBBITMAP_BGRA,
++        .parts     = &part,
++        .num_parts = 1,
++        .packed    = img,
++        .packed_w  = img->w,
++        .packed_h  = img->h,
++        .change_id = 1,
++    };
++    osd_set_bitmaps(mpctx->osd, OSDTYPE_DISC_PIP, &imgs);
++    if (!p->shown)
++        MP_VERBOSE(p, "shown at %f (picture %f)\n", pts, p->cur->pts);
++    p->shown = true;
++}
++
++// Called each time the player goes around, with the state of the disc.
++void disc_pip_update(struct MPContext *mpctx, struct stream *s,
++                     struct stream_nav_state *nav)
++{
++    bool available = nav && nav->pip_video_id >= 0;
++    if (!available && !mpctx->disc_pip)
++        return;
++    struct disc_pip *p = get_pip(mpctx);
++
++    struct track *v = available
++        ? find_track(mpctx, STREAM_VIDEO, nav->pip_video_id) : NULL;
++    struct track *a = available
++        ? find_track(mpctx, STREAM_AUDIO, nav->pip_audio_id) : NULL;
++    available = v;
++
++    if (available != p->available) {
++        p->available = available;
++        mp_notify_property(mpctx, "disc-pip-available");
++    }
++
++    // The disc's menus have a switch for it too. The last one used counts.
++    if (nav && (!p->disc_seen || nav->pip_on != p->disc_on)) {
++        if (p->disc_seen || nav->pip_on) {
++            MP_VERBOSE(p, "switched %s by the disc\n", nav->pip_on ? "on" : "off");
++            p->on = nav->pip_on;
++            mp_notify_property(mpctx, "disc-pip");
++        }
++        p->disc_seen = true;
++        p->disc_on = nav->pip_on;
++    }
++    p->with_audio = nav && (!nav->pip_on || nav->pip_audio_on);
++
++    struct track *old_v = p->v.track, *old_a = p->a.track;
++    dec_select(mpctx, &p->v, p->on ? v : NULL);
++    dec_select(mpctx, &p->a, p->on && p->with_audio ? a : NULL);
++    if (p->v.track != old_v)
++        flush_video(p);
++    if (p->a.track != old_a)
++        flush_audio(p);
++
++    if (!p->v.track) {
++        hide(mpctx, p);
++        return;
++    }
++    double pts = mpctx->playback_pts;
++    if (pts == MP_NOPTS_VALUE)
++        return;
++    // What is buffered came without the small video. Read it again from here
++    // on, or it would only show once all of that has played.
++    if (p->reread && p->v.track != old_v)
++        queue_seek(mpctx, MPSEEK_ABSOLUTE, get_current_time(mpctx),
++                   MPSEEK_EXACT, 0);
++    p->reread = false;
++    read_video(mpctx, p, pts);
++    show(mpctx, p, s, pts);
++}
++
++bool disc_pip_get(struct MPContext *mpctx, bool *available)
++{
++    struct disc_pip *p = mpctx->disc_pip;
++    *available = p && p->available;
++    return p && p->on;
++}
++
++void disc_pip_set(struct MPContext *mpctx, bool on)
++{
++    struct disc_pip *p = get_pip(mpctx);
++    if (p->on == on)
++        return;
++    p->on = p->reread = on;
++    mp_notify_property(mpctx, "disc-pip");
++    mp_wakeup_core(mpctx);
++}
++
++// After a seek: what was decoded belongs elsewhere.
++void disc_pip_flush(struct MPContext *mpctx)
++{
++    struct disc_pip *p = mpctx->disc_pip;
++    if (!p)
++        return;
++    flush_video(p);
++    flush_audio(p);
++}
++
++// Before the file's tracks go away.
++void disc_pip_reset(struct MPContext *mpctx)
++{
++    struct disc_pip *p = mpctx->disc_pip;
++    if (!p)
++        return;
++    hide(mpctx, p);
++    flush_video(p);
++    flush_audio(p);
++    dec_close(&p->v);
++    dec_close(&p->a);
++    mp_image_unrefp(&p->rgb);
++    talloc_free(p);
++    mpctx->disc_pip = NULL;
++}
++
++static void fifo_drop(struct disc_pip *p, int n)
++{
++    n = MPCLAMP(n, 0, p->fifo_len);
++    p->fifo_len -= n;
++    memmove(p->fifo, p->fifo + n * 2, p->fifo_len * 2 * sizeof(float));
++    p->fifo_pts += n / (double)p->fifo_rate;
++}
++
++// Append the decoder's frame to the fifo.
++static void push_audio(struct disc_pip *p, AVFrame *f, double pts)
++{
++    if (!p->swr || p->swr_rate != p->fifo_rate || p->swr_fmt != f->format ||
++        p->swr_in_rate != f->sample_rate ||
++        p->swr_in_ch != f->ch_layout.nb_channels)
++    {
++        swr_free(&p->swr);
++        AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
++        if (swr_alloc_set_opts2(&p->swr, &stereo, AV_SAMPLE_FMT_FLT, p->fifo_rate,
++                                &f->ch_layout, f->format, f->sample_rate,
++                                0, NULL) < 0 || swr_init(p->swr) < 0)
++        {
++            swr_free(&p->swr);
++            return;
++        }
++        p->swr_rate = p->fifo_rate;
++        p->swr_fmt = f->format;
++        p->swr_in_rate = f->sample_rate;
++        p->swr_in_ch = f->ch_layout.nb_channels;
++    }
++
++    double end = p->fifo_pts + p->fifo_len / (double)p->fifo_rate;
++    if (!p->fifo_len) {
++        p->fifo_pts = pts;
++    } else if (pts != MP_NOPTS_VALUE && fabs(pts - end) > TS_SLACK) {
++        double gap = pts - end;
++        if (gap > 0 && gap < 5) {
++            int n = lrint(gap * p->fifo_rate);
++            MP_TARRAY_GROW(p, p->fifo, (p->fifo_len + n) * 2);
++            memset(p->fifo + p->fifo_len * 2, 0, n * 2 * sizeof(float));
++            p->fifo_len += n;
++        } else {
++            p->fifo_len = 0;
++            p->fifo_pts = pts;
++        }
++    }
++
++    int max = swr_get_out_samples(p->swr, f->nb_samples);
++    if (max <= 0)
++        return;
++    MP_TARRAY_GROW(p, p->fifo, (p->fifo_len + max) * 2);
++    uint8_t *out[] = {(uint8_t *)(p->fifo + p->fifo_len * 2)};
++    int n = swr_convert(p->swr, out, max, (const uint8_t **)f->extended_data,
++                        f->nb_samples);
++    if (n > 0)
++        p->fifo_len += n;
++}
++
++static void read_audio(struct MPContext *mpctx, struct disc_pip *p, double until)
++{
++    struct pip_dec *d = &p->a;
++    for (int budget = 400; budget > 0; budget--) {
++        while (d->avctx && avcodec_receive_frame(d->avctx, d->frame) >= 0) {
++            double pts = mp_pts_from_av(d->frame->best_effort_timestamp, &d->tb);
++            if (pts != MP_NOPTS_VALUE || p->fifo_len)
++                push_audio(p, d->frame, pts);
++            av_frame_unref(d->frame);
++        }
++        if (p->fifo_len &&
++            p->fifo_pts + p->fifo_len / (double)p->fifo_rate >= until)
++            break;
++        if (dec_feed(mpctx, p, d) <= 0)
++            break;
++    }
++}
++
++#define MIX(TYPE, MAXV, LO, HI, ROUND)                                      \
++    do {                                                                    \
++        TYPE *l_ = (TYPE *)pl + i * step, *r_ = (TYPE *)pr + i * step;      \
++        for (int c = 0; c < channels; c++) {                                \
++            TYPE *o = (TYPE *)planes[planar ? c : 0] +                      \
++                      (planar ? i : i * channels + c);                      \
++            double v = *o * (double)gain;                                   \
++            if (o == l_)                                                    \
++                v += l * (double)(MAXV);                                    \
++            if (o == r_)                                                    \
++                v += r * (double)(MAXV);                                    \
++            *o = ROUND(MPCLAMP(v, (double)(LO), (double)(HI)));             \
++        }                                                                   \
++    } while (0)
++
++static void mix_audio(struct MPContext *mpctx, struct mp_aframe *af)
++{
++    struct disc_pip *p = mpctx->disc_pip;
++    if (!p || (!p->a.track && p->gain >= 1))
++        return;
++    int format = mp_aframe_get_format(af);
++    int rate = mp_aframe_get_rate(af);
++    int samples = mp_aframe_get_size(af);
++    double pts = mp_aframe_get_pts(af);
++    int base = af_fmt_from_planar(format);
++    struct mp_chmap map;
++    if (!af_fmt_is_pcm(format) || !mp_aframe_get_chmap(af, &map) ||
++        pts == MP_NOPTS_VALUE || samples <= 0 || rate <= 0 ||
++        (base != AF_FORMAT_S16 && base != AF_FORMAT_S32 && base != AF_FORMAT_FLOAT))
++        return;
++
++    if (p->fifo_rate != rate) {
++        p->fifo_rate = rate;
++        p->fifo_len = 0;
++        swr_free(&p->swr);
++    }
++
++    int start = 0, avail = 0;
++    if (p->a.track) {
++        read_audio(mpctx, p, pts + samples / (double)rate);
++        if (p->fifo_len) {
++            double diff = pts - p->fifo_pts;
++            if (fabs(diff) > TS_SLACK) {
++                if (diff > 0) {
++                    fifo_drop(p, MPMIN(diff * rate, p->fifo_len));
++                } else {
++                    start = MPMIN(-diff * rate, samples);
++                }
++            }
++            avail = MPMIN(p->fifo_len, samples - start);
++        }
++    }
++
++    float peak = 0;
++    for (int i = 0; i < avail * 2; i++)
++        peak = MPMAX(peak, fabsf(p->fifo[i]));
++    // Hold it down over the pauses between words.
++    if (peak > 0.01f)
++        p->loud_until = pts + 1.5;
++    bool duck = p->a.track && p->loud_until != MP_NOPTS_VALUE &&
++                pts < p->loud_until;
++    float target = duck ? DUCK_GAIN : 1;
++    float ramp = (1 - DUCK_GAIN) / (rate * 0.3f);
++
++    uint8_t **planes = mp_aframe_get_data_rw(af);
++    if (!planes)
++        return;
++    int channels = map.num;
++    bool planar = af_fmt_is_planar(format);
++    int fl = 0, fr = channels > 1 ? 1 : 0;
++    for (int c = 0; c < channels; c++) {
++        if (map.speaker[c] == MP_SPEAKER_ID_FL)
++            fl = c;
++        if (map.speaker[c] == MP_SPEAKER_ID_FR)
++            fr = c;
++    }
++    int step = planar ? 1 : channels;
++    int bps = af_fmt_to_bytes(format);
++    uint8_t *pl = planar ? planes[fl] : planes[0] + fl * bps;
++    uint8_t *pr = planar ? planes[fr] : planes[0] + fr * bps;
++
++    for (int i = 0; i < samples; i++) {
++        if (p->gain > target)
++            p->gain = MPMAX(p->gain - ramp, target);
++        if (p->gain < target)
++            p->gain = MPMIN(p->gain + ramp, target);
++        float gain = p->gain, l = 0, r = 0;
++        if (i >= start && i < start + avail) {
++            l = p->fifo[(i - start) * 2 + 0];
++            r = p->fifo[(i - start) * 2 + 1];
++            if (fl == fr) {
++                l *= 0.5f;
++                r *= 0.5f;
++            }
++        }
++        switch (base) {
++        case AF_FORMAT_S16:
++            MIX(int16_t, 32768.0, INT16_MIN, INT16_MAX, lrint);
++            break;
++        case AF_FORMAT_S32:
++            MIX(int32_t, 2147483648.0, INT32_MIN, INT32_MAX, llrint);
++            break;
++        case AF_FORMAT_FLOAT:
++            MIX(float, 1.0, -1.0, 1.0, );
++            break;
++        }
++    }
++    fifo_drop(p, avail);
++}
++
++struct mix_priv {
++    struct MPContext *mpctx;
++};
++
++static void mix_process(struct mp_filter *f)
++{
++    struct mix_priv *priv = f->priv;
++    if (!mp_pin_can_transfer_data(f->ppins[1], f->ppins[0]))
++        return;
++    struct mp_frame frame = mp_pin_out_read(f->ppins[0]);
++    if (frame.type == MP_FRAME_AUDIO)
++        mix_audio(priv->mpctx, frame.data);
++    mp_pin_in_write(f->ppins[1], frame);
++}
++
++static const struct mp_filter_info mix_filter = {
++    .name = "disc_pip_mix",
++    .priv_size = sizeof(struct mix_priv),
++    .process = mix_process,
++};
++
++// A filter that adds the small video's sound to what passes through.
++struct mp_filter *disc_pip_mixer_create(struct MPContext *mpctx)
++{
++    struct mp_filter *f = mp_filter_create(mpctx->filter_root, &mix_filter);
++    if (!f)
++        return NULL;
++    ((struct mix_priv *)f->priv)->mpctx = mpctx;
++    mp_filter_add_pin(f, MP_PIN_IN, "in");
++    mp_filter_add_pin(f, MP_PIN_OUT, "out");
++    return f;
++}
+diff --git a/player/loadfile.c b/player/loadfile.c
+index d4427df..6a93269 100644
+--- a/player/loadfile.c
++++ b/player/loadfile.c
+@@ -191,6 +191,8 @@ static void kill_demuxers_reentrant(struct MPContext *mpctx,
+ 
+ static void uninit_demuxer(struct MPContext *mpctx)
+ {
++    disc_pip_reset(mpctx);
++
+     for (int t = 0; t < STREAM_TYPE_COUNT; t++) {
+         for (int r = 0; r < num_ptracks[t]; r++)
+             mpctx->current_track[r][t] = NULL;
+diff --git a/player/playloop.c b/player/playloop.c
+index 96878fe..38b848c 100644
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -245,6 +245,7 @@ void reset_playback_state(struct MPContext *mpctx)
+     reset_video_state(mpctx);
+     reset_audio_state(mpctx);
+     reset_subtitle_state(mpctx);
++    disc_pip_flush(mpctx);
+ 
+     if (mpctx->demuxer)
+         demux_nav_refresh(mpctx->demuxer);
+diff --git a/stream/stream.h b/stream/stream.h
+index 80b8399..837f52d 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -110,6 +110,7 @@ enum stream_ctrl {
+     STREAM_CTRL_NAV_DRAIN_ACK,       // flush done, release the held EOF
+     STREAM_CTRL_GET_STREAMS,         // struct stream_streams_req*
+     STREAM_CTRL_GET_SEGMENTS,        // struct stream_segments_req*
++    STREAM_CTRL_GET_PIP,             // struct stream_pip_req*
+ };
+ 
+ // Fetch the still image that a disc (DVD-Audio ASVS) associates with the given
+@@ -227,6 +228,21 @@ struct stream_nav_state {
+     // The menu has buttons to press. A DVD can play video from a menu
+     // section (warnings, logos) with none: that is not a menu to the user.
+     bool menu_has_buttons;
++
++    // Blu-ray picture-in-picture: the streams of the small video and its
++    // sound, -1 if the title has none, and whether the disc has it on.
++    int pip_video_id, pip_audio_id;
++    bool pip_on, pip_audio_on;
++};
++
++// Where the disc shows its picture-in-picture video at a time.
++struct stream_pip_req {
++    double pts;                 // in
++    int video_id;               // in
++    int x, y;                   // in pixels of the main video
++    int scale;                  // 1: as it is, 2: 1/2, 3: 1/4, 4: 1.5, 5: full
++    bool luma_key;              // dark pixels are see-through...
++    int luma_key_limit;         // ...up to this luma
+ };
+ 
+ // What a remote disc has loaded after the current position, while the player
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index e07107d..b305edf 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -184,6 +184,11 @@ struct bluray_priv_s {
+     int audio_stream_num;
+     int sub_stream_num;
+     bool sub_visible;
++    // Picture-in-picture, from BD_EVENT_SECONDARY_*.
++    bool pip_on, pip_audio_on, pip_full;
++    int pip_video_num, pip_audio_num;   // 1-based
++    BLURAY_PIP_PLACEMENT *pip;          // of the playlist (overlay_lock)
++    unsigned num_pip;
+     uint32_t uo_mask;           // BLURAY_UO_* the disc masks (overlay_lock)
+ };
+ 
+@@ -316,6 +321,29 @@ static const char *bd_codec_name(uint8_t coding_type)
+ 
+ // Appends the presentation streams of the clip being played to the list.
+ // Runs with overlay_lock held.
++// The clip and the number (from 0) of the picture-in-picture video the disc
++// has chosen, or of its first one. Called with overlay_lock.
++static const BLURAY_CLIP_INFO *bd_pip_clip(const struct bluray_priv_s *priv,
++                                           int *num)
++{
++    const BLURAY_TITLE_INFO *ti = priv->title_info;
++    const BLURAY_CLIP_INFO *found = NULL;
++    for (unsigned n = 0; ti && n < priv->num_pip; n++) {
++        const BLURAY_PIP_PLACEMENT *pp = &priv->pip[n];
++        if (pp->clip >= ti->clip_count ||
++            pp->stream >= ti->clips[pp->clip].sec_video_stream_count)
++            continue;
++        bool chosen = pp->stream + 1 == priv->pip_video_num;
++        if (!found || chosen) {
++            found = &ti->clips[pp->clip];
++            *num = pp->stream;
++        }
++        if (chosen)
++            break;
++    }
++    return found;
++}
++
+ static void bd_list_streams(const struct bluray_priv_s *priv, void *ta,
+                             struct stream_decl_stream **list, int *num)
+ {
+@@ -664,6 +692,8 @@ static void bluray_stream_close(stream_t *s)
+ 
+     if (priv->title_info)
+         bd_free_title_info(priv->title_info);
++    free(priv->pip);
++    priv->pip = NULL;
+     if (priv->bd) {
+         if (priv->hdmv_mode) {
+             bd_register_overlay_proc(priv->bd, NULL, NULL);
+@@ -808,7 +838,18 @@ static int bluray_stream_fill_buffer(stream_t *s, void *buf, int len)
+             int cur_angle = b->current_angle;
+             mp_mutex_unlock(&b->overlay_lock);
+             BLURAY_TITLE_INFO *ti = bd_get_playlist_info(b->bd, playlist, cur_angle);
++            BLURAY_PIP_PLACEMENT *pip = NULL;
++            unsigned num_pip = 0;
++            for (unsigned c = 0; ti && c < ti->clip_count && !num_pip; c++) {
++                if (ti->clips[c].sec_video_stream_count) {
++                    num_pip = bd_get_pip_placements(b->bd, playlist, &pip);
++                    break;
++                }
++            }
+             mp_mutex_lock(&b->overlay_lock);
++            free(b->pip);
++            b->pip = pip;
++            b->num_pip = num_pip;
+             if (b->title_info)
+                 bd_free_title_info(b->title_info);
+             b->title_info = ti;
+@@ -896,6 +937,31 @@ static int bluray_stream_fill_buffer(stream_t *s, void *buf, int len)
+                 b->nav_change_id++;
+             mp_mutex_unlock(&b->overlay_lock);
+             break;
++        case BD_EVENT_SECONDARY_VIDEO:
++            mp_mutex_lock(&b->overlay_lock);
++            b->pip_on = ev.param != 0;
++            mp_mutex_unlock(&b->overlay_lock);
++            break;
++        case BD_EVENT_SECONDARY_VIDEO_SIZE:
++            mp_mutex_lock(&b->overlay_lock);
++            b->pip_full = ev.param == 0xf;
++            mp_mutex_unlock(&b->overlay_lock);
++            break;
++        case BD_EVENT_SECONDARY_VIDEO_STREAM:
++            mp_mutex_lock(&b->overlay_lock);
++            b->pip_video_num = ev.param;
++            mp_mutex_unlock(&b->overlay_lock);
++            break;
++        case BD_EVENT_SECONDARY_AUDIO:
++            mp_mutex_lock(&b->overlay_lock);
++            b->pip_audio_on = ev.param != 0;
++            mp_mutex_unlock(&b->overlay_lock);
++            break;
++        case BD_EVENT_SECONDARY_AUDIO_STREAM:
++            mp_mutex_lock(&b->overlay_lock);
++            b->pip_audio_num = ev.param;
++            mp_mutex_unlock(&b->overlay_lock);
++            break;
+         case BD_EVENT_DISCONTINUITY:
+             break;
+         default:
+@@ -1250,6 +1316,36 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+         mp_mutex_unlock(&b->overlay_lock);
+         return req->num ? STREAM_OK : STREAM_UNSUPPORTED;
+     }
++    case STREAM_CTRL_GET_PIP: {
++        struct stream_pip_req *req = arg;
++        int rc = STREAM_ERROR;
++        mp_mutex_lock(&b->overlay_lock);
++        const BLURAY_TITLE_INFO *ti = b->title_info;
++        int64_t t = MPMAX(req->pts, 0) * 90000;
++        for (unsigned c = 0; ti && c < ti->clip_count; c++) {
++            const BLURAY_CLIP_INFO *ci = &ti->clips[c];
++            int64_t at = t - (int64_t)ci->start_time;
++            if (at < 0 || at >= (int64_t)(ci->out_time - ci->in_time))
++                continue;
++            at += ci->in_time;
++            for (unsigned n = 0; n < b->num_pip; n++) {
++                const BLURAY_PIP_PLACEMENT *pp = &b->pip[n];
++                if (pp->clip != c || pp->stream >= ci->sec_video_stream_count ||
++                    ci->sec_video_streams[pp->stream].pid != req->video_id ||
++                    (int64_t)pp->time > at)
++                    continue;
++                req->x = pp->x;
++                req->y = pp->y;
++                req->scale = b->pip_full ? 5 : pp->scale;
++                req->luma_key = pp->luma_key;
++                req->luma_key_limit = pp->luma_key_limit;
++                rc = STREAM_OK;
++            }
++            break;
++        }
++        mp_mutex_unlock(&b->overlay_lock);
++        return rc;
++    }
+     case STREAM_CTRL_GET_SEGMENTS: {
+         struct stream_segments_req *req = arg;
+         mp_mutex_lock(&b->overlay_lock);
+@@ -1404,7 +1500,21 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+             .num_angles = ti ? ti->angle_count : 0,
+             .menu_call_blocked = b->uo_mask & BLURAY_UO_MENU_CALL,
+             .menus_failed = b->bdj_failed,
++            .pip_video_id = -1,
++            .pip_audio_id = -1,
++            .pip_on = b->pip_on,
++            .pip_audio_on = b->pip_audio_on,
+         };
++        int pip_num = 0;
++        const BLURAY_CLIP_INFO *pip_clip = bd_pip_clip(b, &pip_num);
++        if (pip_clip) {
++            st->pip_video_id = pip_clip->sec_video_streams[pip_num].pid;
++            int an = b->pip_audio_num;
++            if (an < 1 || an > pip_clip->sec_audio_stream_count)
++                an = 1;
++            if (pip_clip->sec_audio_stream_count)
++                st->pip_audio_id = pip_clip->sec_audio_streams[an - 1].pid;
++        }
+         if (b->hdmv_mode) {
+             // There is no reliable "menu on screen" signal that covers both
+             // HDMV and BD-J (BD_EVENT_MENU is HDMV-only). Any visible overlay
+diff --git a/sub/osd.c b/sub/osd.c
+index 0a073bd..8fc1bed 100644
+--- a/sub/osd.c
++++ b/sub/osd.c
+@@ -194,6 +194,7 @@ void osd_free(struct osd_state *osd)
+     osd_destroy_backend(osd);
+     talloc_free(osd->objs[OSDTYPE_EXTERNAL2]->image_overlay);
+     talloc_free(osd->objs[OSDTYPE_DISC_MENU]->image_overlay);
++    talloc_free(osd->objs[OSDTYPE_DISC_PIP]->image_overlay);
+     mp_mutex_destroy(&osd->lock);
+     talloc_free(osd);
+ }
+@@ -308,7 +309,7 @@ void osd_resize(struct osd_state *osd, struct mp_osd_res res)
+ {
+     mp_mutex_lock(&osd->lock);
+     int types[] = {OSDTYPE_OSD, OSDTYPE_EXTERNAL, OSDTYPE_EXTERNAL2,
+-                   OSDTYPE_DISC_MENU, -1};
++                   OSDTYPE_DISC_MENU, OSDTYPE_DISC_PIP, -1};
+     for (int n = 0; types[n] >= 0; n++)
+         check_obj_resize(osd, res, osd->objs[types[n]]);
+     mp_mutex_unlock(&osd->lock);
+@@ -334,7 +335,8 @@ static struct sub_bitmaps *render_object(struct osd_state *osd,
+         if (obj->sub && sub_is_secondary_visible(obj->sub))
+             res = sub_get_bitmaps(obj->sub, obj->vo_res, format, video_pts);
+     } else if (obj->type == OSDTYPE_EXTERNAL2 ||
+-               obj->type == OSDTYPE_DISC_MENU) {
++               obj->type == OSDTYPE_DISC_MENU ||
++               obj->type == OSDTYPE_DISC_PIP) {
+         if (obj->image_overlay && obj->image_overlay->format) {
+             res = sub_bitmaps_copy(NULL, obj->image_overlay); // need to be owner
+             obj->image_overlay->change_id = 0;
+diff --git a/sub/osd.h b/sub/osd.h
+index b62836e..c0a5d1f 100644
+--- a/sub/osd.h
++++ b/sub/osd.h
+@@ -124,7 +124,7 @@ struct mp_osd_res {
+ bool osd_res_equals(struct mp_osd_res a, struct mp_osd_res b);
+ 
+ // 0 <= sub_bitmaps.render_index < MAX_OSD_PARTS
+-#define MAX_OSD_PARTS 6
++#define MAX_OSD_PARTS 7
+ 
+ // Start of OSD symbols in osd_font.pfb
+ #define OSD_CODEPOINTS 0xE000
+diff --git a/sub/osd_state.h b/sub/osd_state.h
+index 57bd565..093fcde 100644
+--- a/sub/osd_state.h
++++ b/sub/osd_state.h
+@@ -7,6 +7,8 @@
+ #include "osdep/threads.h"
+ 
+ enum mp_osdtype {
++    OSDTYPE_DISC_PIP, // below the subtitles
++
+     OSDTYPE_SUB,
+     OSDTYPE_SUB2, // IDs must be numerically successive
+ 
+@@ -46,7 +48,7 @@ struct osd_object {
+     struct osd_external **externals;
+     int num_externals;
+ 
+-    // OSDTYPE_EXTERNAL2 / OSDTYPE_DISC_MENU
++    // OSDTYPE_EXTERNAL2 / OSDTYPE_DISC_MENU / OSDTYPE_DISC_PIP
+     struct sub_bitmaps *image_overlay;
+ 
+     // VO cache state
+-- 
+2.54.0.windows.1
+

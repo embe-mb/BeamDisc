@@ -1,0 +1,28 @@
+From e7de4d4d1be5b6a37a1090de802459b18f19c2db Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Mon, 28 Dec 2026 21:51:54 -0600
+Subject: [PATCH] player/discnav: don't take what follows a still for an image
+
+---
+ player/discnav.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/player/discnav.c b/player/discnav.c
+index 61f8389..aea14e1 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -403,6 +403,11 @@ static void check_async_discontinuity(struct MPContext *mpctx, struct stream *s,
+         t = 0;
+     MP_VERBOSE(s, "disc jumped (id %u), resync seek to %f\n",
+                nav->discontinuity_id, t);
++    // One lone picture before the jump made the video count as an image. What
++    // comes next can be a film, which as an image would have no playback time.
++    struct vo_chain *vo_c = mpctx->vo_chain;
++    if (vo_c && vo_c->track && !vo_c->track->stream->still_image && !vo_c->is_coverart)
++        vo_c->is_sparse = false;
+     queue_seek(mpctx, MPSEEK_ABSOLUTE, t, MPSEEK_KEYFRAME, 0);
+ }
+ 
+-- 
+2.54.0.windows.1
+

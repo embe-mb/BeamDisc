@@ -24,7 +24,27 @@ enum PictureQuality {
   bool get atScreenSize => this != standard;
 }
 
+/// Sharpening and a layer of film grain, for DVDs and Video CDs: the grain
+/// gives the eye fine detail the picture itself hasn't got.
+enum FilmLook {
+  off,
+  light,
+  strong;
+
+  String get _shader => 'assets/shaders/film-$name.hook';
+}
+
 class QualityPrefs {
+  static const _kFilm = 'video.filmLook';
+
+  static Future<FilmLook> filmLook() async {
+    final name = devEnv['BEAMDISC_FILM'] ?? (await SharedPreferences.getInstance()).getString(_kFilm);
+    return FilmLook.values.where((f) => f.name == name).firstOrNull ?? FilmLook.off;
+  }
+
+  static Future<void> setFilmLook(FilmLook f) async =>
+      (await SharedPreferences.getInstance()).setString(_kFilm, f.name);
+
   static const _k = 'video.dvdQuality';
 
   /// Phones and TVs start at standard: it saves the battery, and many TV
@@ -58,7 +78,10 @@ Map<String, String> qualityOptions(PictureQuality q) => q == PictureQuality.stan
     ? const {}
     : const {
         'scale': 'ewa_lanczossharp',
-        'cscale': 'ewa_lanczos',
+        // The colour is stored at half size and blurs under any scaler: a round
+        // one here looks the same, and on a small graphics chip took longer
+        // than all the rest of Best.
+        'cscale': 'spline36',
         'dscale': 'mitchell',
         'correct-downscaling': 'yes',
         'linear-downscaling': 'no',
@@ -156,17 +179,22 @@ class NeuralGovernor {
   }
 }
 
-/// The neural scaler as a file, which is how mpv takes it. On a computer
-/// that's the one installed with the app; an APK's has to be copied out, to
-/// the app's own cache folder.
-Future<String?> neuralScaler() async {
+Future<String?> neuralScaler() => _shaderFile(_shader);
+
+/// Null for [FilmLook.off].
+Future<String?> filmShader(FilmLook f) async => f == FilmLook.off ? null : await _shaderFile(f._shader);
+
+/// A shader as a file, which is how mpv takes it. On a computer that's the
+/// one installed with the app; an APK's has to be copied out, to the app's
+/// own cache folder.
+Future<String?> _shaderFile(String asset) async {
   try {
     if (!Platform.isAndroid) {
-      final f = File('${File(Platform.resolvedExecutable).parent.path}/data/flutter_assets/$_shader');
+      final f = File('${File(Platform.resolvedExecutable).parent.path}/data/flutter_assets/$asset');
       return f.existsSync() ? f.path.replaceAll(r'\', '/') : null;
     }
-    final f = File('${Directory.systemTemp.path}/nnedi3.hook');
-    final data = await rootBundle.load(_shader);
+    final f = File('${Directory.systemTemp.path}/${asset.split('/').last}');
+    final data = await rootBundle.load(asset);
     await f.writeAsBytes(data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes), flush: true);
     return f.path;
   } on Exception {

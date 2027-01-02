@@ -8,6 +8,7 @@
 
 #include <memory>
 
+#include "video_window.h"
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.
@@ -34,7 +35,7 @@ class FlutterWindow : public Win32Window {
 
   // The window fitted to the video while a disc plays ("beamdisc/window":
   // fitVideo, restoreSize).
-  void FitVideo(int video_w, int video_h, int extra_w, int extra_h);
+  bool FitVideo(int video_w, int video_h, int extra_w, int extra_h);
   void RestoreSize();
   bool size_saved_ = false;
   WINDOWPLACEMENT size_placement_ = {sizeof(WINDOWPLACEMENT)};
@@ -42,6 +43,10 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> window_channel_;
   bool fullscreen_ = false;
+
+  // HDR: the picture in a window of its own under this one ("beamdisc/window":
+  // hdrScreen, videoOpen, videoPlace, videoClose).
+  VideoWindow video_;
   LONG_PTR saved_style_ = 0;
 
   // The refresh rate of the monitor the window is on, matched to a disc

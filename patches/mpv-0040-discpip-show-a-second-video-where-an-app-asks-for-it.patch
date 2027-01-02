@@ -1,0 +1,234 @@
+From 89501f09a36be6633b161648c436182c6ea2b24d Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Thu, 31 Dec 2026 01:29:00 -0600
+Subject: [PATCH] discpip: show a second video where an app asks for it
+
+For discs whose own program the app runs. disc-pip-place says where the
+file's second video goes, how large, what part of it and how opaque.
+---
+ player/command.c |  15 ++++++
+ player/core.h    |   1 +
+ player/discnav.c |   4 +-
+ player/discpip.c | 131 +++++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 150 insertions(+), 1 deletion(-)
+
+diff --git a/player/command.c b/player/command.c
+index dfe7ffc..64116a2 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -1250,6 +1250,20 @@ static int mp_property_disc_pip(void *ctx, struct m_property *prop,
+     return m_property_bool_ro(action, arg, on);
+ }
+ 
++// Where an app that runs the disc's program itself wants a second video.
++static int mp_property_disc_pip_place(void *ctx, struct m_property *prop,
++                                      int action, void *arg)
++{
++    switch (action) {
++    case M_PROPERTY_SET:
++        return disc_pip_place(ctx, *(char **)arg) ? M_PROPERTY_OK : M_PROPERTY_ERROR;
++    case M_PROPERTY_GET_TYPE:
++        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_STRING};
++        return M_PROPERTY_OK;
++    }
++    return M_PROPERTY_NOT_IMPLEMENTED;
++}
++
+ // Whether what plays is in 3D, and this build can show it.
+ static int mp_property_disc_3d_available(void *ctx, struct m_property *prop,
+                                          int action, void *arg)
+@@ -4929,6 +4943,7 @@ static const struct m_property mp_properties_base[] = {
+     {"bluray-open", mp_property_bluray_open},
+     {"disc-menu-buttons", mp_property_disc_menu_buttons},
+     {"disc-pip", mp_property_disc_pip},
++    {"disc-pip-place", mp_property_disc_pip_place},
+     {"disc-pip-available", mp_property_disc_pip_available},
+     {"disc-3d-available", mp_property_disc_3d_available},
+     {"disc-pip-showing", mp_property_disc_pip_showing},
+diff --git a/player/core.h b/player/core.h
+index 8f687b8..d6d96c5 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -704,6 +704,7 @@ void disc_pip_update(struct MPContext *mpctx, struct stream *s,
+ bool disc_pip_get(struct MPContext *mpctx, bool *available);
+ bool disc_pip_showing(struct MPContext *mpctx);
+ void disc_pip_set(struct MPContext *mpctx, bool on);
++bool disc_pip_place(struct MPContext *mpctx, const char *text);
+ void disc_pip_flush(struct MPContext *mpctx);
+ void disc_pip_reset(struct MPContext *mpctx);
+ struct mp_filter *disc_pip_mixer_create(struct MPContext *mpctx);
+diff --git a/player/discnav.c b/player/discnav.c
+index b8825fd..5572307 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -707,8 +707,10 @@ static void update_timed_still(struct MPContext *mpctx, struct stream *s,
+ void disc_nav_update(struct MPContext *mpctx)
+ {
+     struct stream *s = disc_nav_get_stream(mpctx);
+-    if (!s && !mpctx->disc_nav)
++    if (!s && !mpctx->disc_nav) {
++        disc_pip_update(mpctx, NULL, NULL);
+         return;
++    }
+     struct disc_nav_state *st = get_state(mpctx);
+     struct stream_nav_state nav = {0};
+     bool have = s && stream_control(s, STREAM_CTRL_GET_NAV_STATE, &nav) >= 1;
+diff --git a/player/discpip.c b/player/discpip.c
+index 4985a95..7a286a7 100644
+--- a/player/discpip.c
++++ b/player/discpip.c
+@@ -95,6 +95,15 @@ struct disc_pip {
+     struct mp_image *rgb;
+     uint32_t change_id;
+     bool shown;
++
++    // Where the app wants it, for a disc whose program the app runs. In
++    // pixels of a 1920x1080 screen, the crop too (taken after scaling).
++    struct pip_place {
++        bool wanted;
++        double x, y, scale, crop_x, crop_y, crop_w, crop_h;
++        double opacity;         // 0 to 1
++    } own;
++
+     bool rgb_visible;           // rgb has any pixel that isn't see-through
+     struct mp_osd_res last_res;
+     struct stream_pip_req last_place;
+@@ -379,6 +388,105 @@ static bool convert(struct disc_pip *p, const struct stream_pip_req *place)
+     return true;
+ }
+ 
++// The app's own place for it: see disc_pip_place().
++static void show_own(struct MPContext *mpctx, struct disc_pip *p, double pts)
++{
++    struct pip_place *o = &p->own;
++    if (!p->cur || o->opacity <= 0 ||
++        (p->cur->pts != MP_NOPTS_VALUE && pts - p->cur->pts > MAX_AGE))
++    {
++        hide(mpctx, p);
++        return;
++    }
++    struct mp_osd_res res = osd_get_vo_res(mpctx->osd);
++    if (p->shown && !p->cur_changed && osd_res_equals(res, p->last_res))
++        return;
++    struct stream_pip_req place = {0};
++    if (!convert(p, &place)) {
++        hide(mpctx, p);
++        return;
++    }
++    struct mp_image *img = p->rgb;
++    if (o->opacity < 1) {
++        unsigned a = lrint(o->opacity * 255);
++        for (int y = 0; y < img->h; y++) {
++            uint8_t *b = img->planes[0] + y * (ptrdiff_t)img->stride[0];
++            for (int x = 0; x < img->w * 4; x++)
++                b[x] = b[x] * a / 255;
++        }
++    }
++
++    // It is 4:3 or 16:9, whatever its edges make of that.
++    double shape = p->cur->w / (double)p->cur->h;
++    if (p->cur->params.p_w > 0 && p->cur->params.p_h > 0)
++        shape *= p->cur->params.p_w / (double)p->cur->params.p_h;
++    shape = fabs(shape - 16 / 9.0) < fabs(shape - 4 / 3.0) ? 16 / 9.0 : 4 / 3.0;
++    double w = img->h * shape * o->scale, h = img->h * o->scale;
++    double x0 = MPCLAMP(o->crop_x, 0, w), y0 = MPCLAMP(o->crop_y, 0, h);
++    double x1 = o->crop_w > 0 ? MPMIN(w, x0 + o->crop_w) : w;
++    double y1 = o->crop_h > 0 ? MPMIN(h, y0 + o->crop_h) : h;
++
++    double sx = (res.w - res.ml - res.mr) / 1920.0;
++    double sy = (res.h - res.mt - res.mb) / 1080.0;
++    struct sub_bitmap part = {
++        .stride = img->stride[0],
++        .src_x = w > 0 ? (int)(x0 / w * img->w) : 0,
++        .src_y = h > 0 ? (int)(y0 / h * img->h) : 0,
++        .x = res.ml + lrint(o->x * sx),
++        .y = res.mt + lrint(o->y * sy),
++        .dw = lrint((x1 - x0) * sx),
++        .dh = lrint((y1 - y0) * sy),
++    };
++    part.w = w > 0 ? MPMIN(lrint((x1 - x0) / w * img->w), img->w - part.src_x) : 0;
++    part.h = h > 0 ? MPMIN(lrint((y1 - y0) / h * img->h), img->h - part.src_y) : 0;
++    if (part.w <= 0 || part.h <= 0 || part.dw <= 0 || part.dh <= 0) {
++        hide(mpctx, p);
++        return;
++    }
++    part.bitmap = img->planes[0] + part.src_y * (ptrdiff_t)img->stride[0] + part.src_x * 4;
++    p->cur_changed = false;
++    p->last_res = res;
++    struct sub_bitmaps imgs = {
++        .format    = SUBBITMAP_BGRA,
++        .parts     = &part,
++        .num_parts = 1,
++        .packed    = img,
++        .packed_w  = img->w,
++        .packed_h  = img->h,
++        .change_id = 1,
++    };
++    osd_set_bitmaps(mpctx->osd, OSDTYPE_DISC_PIP, &imgs);
++    if (!p->shown)
++        MP_VERBOSE(p, "shown at %f (picture %f)\n", pts, p->cur->pts);
++    p->shown = true;
++}
++
++// Show the file's second video over the first, as "x y scale crop_x crop_y
++// crop_w crop_h opacity"; nothing ends it. It lasts as long as the file.
++bool disc_pip_place(struct MPContext *mpctx, const char *text)
++{
++    struct pip_place o = {0};
++    if (text[0]) {
++        double v[8];
++        bstr rest = bstr0(text);
++        for (int i = 0; i < 8; i++) {
++            rest = bstr_lstrip(rest);
++            bstr next;
++            v[i] = bstrtod(rest, &next);
++            if (next.len == rest.len || !isfinite(v[i]) || fabs(v[i]) > 1e5)
++                return false;
++            rest = next;
++        }
++        o = (struct pip_place){true, v[0], v[1], MPCLAMP(v[2], 0, 16), v[3],
++                               v[4], v[5], v[6], MPCLAMP(v[7], 0, 1)};
++    }
++    struct disc_pip *p = get_pip(mpctx);
++    p->own = o;
++    p->cur_changed = true;
++    mp_wakeup_core(mpctx);
++    return true;
++}
++
+ static void show(struct MPContext *mpctx, struct disc_pip *p, struct stream *s,
+                  double pts)
+ {
+@@ -471,6 +579,29 @@ void disc_pip_update(struct MPContext *mpctx, struct stream *s,
+         return;
+     struct disc_pip *p = get_pip(mpctx);
+ 
++    if (!s) {
++        struct track *film = mpctx->current_track[0][STREAM_VIDEO], *t = NULL;
++        for (int n = 0; p->own.wanted && film && !t && n < mpctx->num_tracks; n++) {
++            struct track *o = mpctx->tracks[n];
++            if (o != film && o->type == STREAM_VIDEO && o->stream &&
++                o->demuxer == film->demuxer && !o->image)
++                t = o;
++        }
++        if (t != p->v.track) {
++            hide(mpctx, p);
++            dec_select(mpctx, &p->v, t);
++            flush_video(p);
++        }
++        double now = mpctx->playback_pts;
++        if (!p->v.track) {
++            hide(mpctx, p);
++        } else if (now != MP_NOPTS_VALUE) {
++            read_video(mpctx, p, now);
++            show_own(mpctx, p, now);
++        }
++        return;
++    }
++
+     struct track *v = available
+         ? find_track(mpctx, STREAM_VIDEO, nav->pip_video_id) : NULL;
+     struct track *a = available
+-- 
+2.54.0.windows.1
+

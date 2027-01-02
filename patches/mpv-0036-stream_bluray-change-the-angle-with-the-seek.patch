@@ -1,0 +1,33 @@
+From e0533160814e52ea42d9a2ba0dfbfa204417b05b Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Wed, 30 Dec 2026 16:13:18 -0600
+Subject: [PATCH 36/37] stream_bluray: change the angle with the seek
+
+Choosing an angle seeks so that the picture changes at once, but the disc was
+told only after the seek had read on with the old angle.
+---
+ stream/stream_bluray.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index d5b31b0..df180a2 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -1360,6 +1360,14 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+         struct stream_seek_req *req = arg;
+         req->skip_until = MP_NOPTS_VALUE;
+         disc_io_moved(b->io);
++        // An angle just chosen takes effect with the seek.
++        mp_mutex_lock(&b->overlay_lock);
++        int seek_angle = b->clip_open ? b->pending_angle : 0;
++        if (seek_angle)
++            b->pending_angle = 0;
++        mp_mutex_unlock(&b->overlay_lock);
++        if (seek_angle)
++            bd_seamless_angle_change(b->bd, seek_angle - 1);
+         bd_seek_time(b->bd, BD_TIME_FROM_S(req->target));
+         stream_drop_buffers(s);
+         b->read_pos_known = false;
+-- 
+2.54.0.windows.1
+

@@ -2,6 +2,17 @@ import 'package:beamdisc/disc_structure.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('what a Blu-ray says about itself, and nothing from an older server', () {
+    final s = DiscStructure.fromJson({
+      'kind': 'bluray', 'name': 'Some Film', 'set': [2, 3],
+      'titles': [{'n': 800, 'seconds': 6000, 'class': 'main', 'pip': true, 'stereo': true}],
+    });
+    expect((s.name, s.set), ('Some Film', (2, 3)));
+    expect((s.titles.first.pip, s.titles.first.stereo), (true, true));
+    final old = DiscStructure.fromJson({'kind': 'bluray', 'set': null, 'titles': [{'n': 800, 'seconds': 6000, 'class': 'main'}]});
+    expect((old.name, old.set, old.titles.first.pip), ('', null, false));
+  });
+
   // A DVD, as the server reads it (abridged).
   final castAway = DiscStructure.fromJson({
     'kind': 'dvd',
@@ -142,5 +153,18 @@ void main() {
     expect(s({'first_play': 'hdmv', 'top_menu': 'hdmv', 'bd_titles': ['hdmv', 'bdj']}).javaMenus, isTrue);
     expect(s({'first_play': 'hdmv', 'top_menu': 'hdmv', 'bd_titles': ['hdmv']}).javaMenus, isFalse);
     expect(s({}).javaMenus, isFalse);
+  });
+
+  test('a Video CD is one film with controls at once', () {
+    final s = DiscStructure.fromJson({
+      'kind': 'vcd', 'menu': false, 'top_menu': 'pbc', 'main_title': 1, 'disc': 'VCD 2.0',
+      'titles': [{'n': 1, 'seconds': 45.0, 'class': 'main', 'aspect': '4:3'}],
+    });
+    expect(s.numberMenus, isTrue);
+    expect(s.isBluray, isFalse);
+    // The player calls it title 0, and however short it is, it's the film.
+    expect(s.classify(edition: 0, seconds: 45), TitleClass.main);
+    expect(s.dvdTitle(0)?.aspect, '4:3');
+    expect(isProgramme(menuActive: false, menuSeen: false, playing: TitleClass.main, hasMenu: s.hasMenu), isTrue);
   });
 }

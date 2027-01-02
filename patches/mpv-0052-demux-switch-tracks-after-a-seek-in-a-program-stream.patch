@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Fri, 1 Jan 2027 16:47:46 -0600
+Subject: [PATCH] demux: switch tracks after a seek in a program stream
+
+---
+ demux/demux.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/demux/demux.c b/demux/demux.c
+index 2b34435..d99849e 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -2222,11 +2222,18 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+     }
+ 
+     queue->correct_pos &= dp->pos >= 0 && dp->pos > queue->last_pos;
+-    queue->correct_dts &= dp->dts != MP_NOPTS_VALUE && dp->dts > queue->last_dts;
++    bool in_order = dp->dts != MP_NOPTS_VALUE && dp->dts > queue->last_dts;
++    // In MPEG program streams two frames of sound can have the same time:
++    // after a seek, libavformat counts the rest of a frame as a whole one.
++    // All a refresh seek can do wrong then is to repeat one of them, which is
++    // no reason to go without (switching tracks needs it).
++    bool tie = stream->type == STREAM_AUDIO && dp->dts != MP_NOPTS_VALUE &&
++               dp->dts == queue->last_dts;
++    queue->correct_dts &= in_order || tie;
+     queue->last_pos = dp->pos;
+     queue->last_dts = dp->dts;
+     ds->global_correct_pos &= queue->correct_pos;
+-    ds->global_correct_dts &= queue->correct_dts;
++    ds->global_correct_dts &= queue->correct_dts && in_order;
+ 
+     // (keep in mind that even if the reader went out of data, the queue is not
+     // necessarily empty due to the backbuffer)
+-- 
+2.54.0.windows.1
+

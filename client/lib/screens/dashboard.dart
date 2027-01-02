@@ -7,7 +7,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 
 import '../api.dart';
+import '../input/arrow_focus.dart';
 import '../metadata/matcher.dart';
+import '../system_insets.dart';
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key, required this.api, this.onShelfChanged, this.initialTab = 0});
@@ -150,11 +152,11 @@ class _Overview extends StatelessWidget {
         _Card(title: 'Libraries', child: _Libraries(libs: lib['libraries'] as List? ?? const [])),
         _Card(title: 'Recently added', child: _Recent(rows: lib['recent'] as List? ?? const [])),
       ];
-      return ListView(padding: const EdgeInsets.all(16), children: [
+      return ListView(padding: clearOfSystemBars(context, const EdgeInsets.all(16)), children: [
         if (errors > 0 || warnings > 0 || missing.isNotEmpty)
           _Alert(errors: errors, warnings: warnings, missing: missing.length),
         Wrap(spacing: 12, runSpacing: 12, children: [
-          _Tile(Icons.album_outlined, '$discs', 'Discs', '${_n(lib['dvd'])} DVD · ${_n(lib['bluray'])} Blu-ray'),
+          _Tile(Icons.album_outlined, '$discs', 'Discs', '${_n(lib['dvd'])} DVD · ${_n(lib['bluray'])} Blu-ray${_n(lib['hddvd']) > 0 ? ' · ${_n(lib['hddvd'])} HD DVD' : ''}${_n(lib['vcd']) > 0 ? ' · ${_n(lib['vcd'])} VCD' : ''}'),
           _Tile(Icons.movie_outlined, '${_n(lib['films'])}', 'Films',
               _n(lib['shows']) > 0 ? '${_n(lib['shows'])} TV series' : 'No TV series'),
           _Tile(Icons.storage_outlined, _bytes(_n(lib['bytes'])), 'Disc images', 'Folders not counted'),
@@ -257,15 +259,17 @@ class _Card extends StatelessWidget {
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => Card(
-        margin: EdgeInsets.zero,
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(title, style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 12),
-            child,
-          ]),
+  Widget build(BuildContext context) => ReadStop(
+        child: Card(
+          margin: EdgeInsets.zero,
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(title, style: Theme.of(context).textTheme.titleMedium),
+              const SizedBox(height: 12),
+              child,
+            ]),
+          ),
         ),
       );
 }
@@ -625,7 +629,7 @@ class _LogViewState extends State<_LogView> with AutomaticKeepAliveClientMixin {
                 : ListView.separated(
                     itemCount: shown.length,
                     separatorBuilder: (_, __) => const Divider(height: 1, indent: 56),
-                    itemBuilder: (context, i) => _LogRow(shown[i]),
+                    itemBuilder: (context, i) => ReadStop(child: _LogRow(shown[i])),
                   ),
       ),
       Padding(
@@ -790,7 +794,7 @@ class _ServerViewState extends State<_ServerView> {
           ]),
         );
 
-    return ListView(padding: const EdgeInsets.all(16), children: [
+    return ListView(padding: clearOfSystemBars(context, const EdgeInsets.all(16)), children: [
       _Card(
         title: 'This server',
         child: Column(children: [

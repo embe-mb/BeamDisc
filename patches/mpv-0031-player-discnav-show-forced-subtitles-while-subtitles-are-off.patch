@@ -1,0 +1,110 @@
+From 16a0da0a4459c0ae91d1174e130bf064889ad892 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Wed, 30 Dec 2026 02:59:14 -0600
+Subject: [PATCH] player/discnav: with subtitles off, show the ones the disc
+ marks as forced
+
+---
+ player/discnav.c       | 31 +++++++++++++++++++++++++++++--
+ stream/stream.h        |  2 ++
+ stream/stream_bluray.c |  1 +
+ 3 files changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/player/discnav.c b/player/discnav.c
+index aea14e1..ae84548 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -25,6 +25,8 @@
+ #include "osdep/timer.h"
+ #include "audio/out/ao.h"
+ #include "input/input.h"
++#include "options/m_config_frontend.h"
++#include "options/options.h"
+ #include "player/command.h"
+ 
+ #include "stream/stream.h"
+@@ -424,6 +426,16 @@ static struct track *find_track_by_demuxer_id(struct MPContext *mpctx,
+     return NULL;
+ }
+ 
++// Show everything in the disc's subtitles, or only what it marks as forced.
++static void set_forced_subs_only(struct MPContext *mpctx, bool only)
++{
++    struct mp_subtitle_opts *opts = mpctx->opts->subs_rend;
++    if (opts->sub_forced_events_only == only)
++        return;
++    opts->sub_forced_events_only = only;
++    m_config_notify_change_opt_ptr(mpctx->mconfig, &opts->sub_forced_events_only);
++}
++
+ static void sync_disc_track_selection(struct MPContext *mpctx, struct stream *s,
+                                       struct stream_nav_state *nav)
+ {
+@@ -492,6 +504,8 @@ static void sync_disc_track_selection(struct MPContext *mpctx, struct stream *s,
+             struct track *t = find_track_by_demuxer_id(mpctx, STREAM_SUB,
+                                                       nav->active_sub_id);
+             if (t) {
++                if (nav->sub_forced)
++                    set_forced_subs_only(mpctx, false);
+                 if (mpctx->current_track[0][STREAM_SUB] != t) {
+                     MP_VERBOSE(s, "disc sub -> demuxer_id 0x%x\n",
+                                nav->active_sub_id);
+@@ -504,7 +518,19 @@ static void sync_disc_track_selection(struct MPContext *mpctx, struct stream *s,
+                          nav->active_sub_id);
+             }
+         } else {
+-            if (mpctx->current_track[0][STREAM_SUB]) {
++            // A Blu-ray player with subtitles off still shows the ones marked
++            // as forced (a sign, a few words in another language) from the
++            // chosen stream.
++            struct track *t = !nav->sub_forced ? NULL :
++                find_track_by_demuxer_id(mpctx, STREAM_SUB, nav->active_sub_id);
++            if (t) {
++                set_forced_subs_only(mpctx, true);
++                if (mpctx->current_track[0][STREAM_SUB] != t) {
++                    MP_VERBOSE(s, "disc sub -> only forced ones, "
++                               "demuxer_id 0x%x\n", nav->active_sub_id);
++                    mp_switch_track_n(mpctx, 0, STREAM_SUB, t, 0);
++                }
++            } else if (mpctx->current_track[0][STREAM_SUB]) {
+                 MP_VERBOSE(s, "disc sub -> off\n");
+                 mp_switch_track_n(mpctx, 0, STREAM_SUB, NULL, 0);
+             }
+@@ -513,7 +539,8 @@ static void sync_disc_track_selection(struct MPContext *mpctx, struct stream *s,
+         }
+     } else if (first) {
+         // Subtitles the disc already has on are for the next call to select.
+-        st->last_sub_id = nav->sub_visible ? -2 : nav->active_sub_id;
++        // So are forced ones.
++        st->last_sub_id = nav->sub_visible || nav->sub_forced ? -2 : nav->active_sub_id;
+         st->last_sub_visible = nav->sub_visible;
+     }
+ 
+diff --git a/stream/stream.h b/stream/stream.h
+index ebfd3ec..80b8399 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -215,6 +215,8 @@ struct stream_nav_state {
+     int active_audio_id;
+     int active_sub_id;
+     bool sub_visible;   // disc says subs should be displayed
++    bool sub_forced;    // ...and with those off, still the pictures it marks
++                        // as forced (Blu-ray)
+     int angle;          // 1-based current angle (0 if unknown)
+     int num_angles;     // total angle count (0 if unknown or always 1)
+     // The disc forbids jumping to its menus right now (user operation
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index e29be59..e07107d 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -1399,6 +1399,7 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+             .active_audio_id = audio_pid,
+             .active_sub_id = sub_pid,
+             .sub_visible = b->sub_visible,
++            .sub_forced = true,
+             .angle = b->current_angle + 1,
+             .num_angles = ti ? ti->angle_count : 0,
+             .menu_call_blocked = b->uo_mask & BLURAY_UO_MENU_CALL,
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,331 @@
+From 829eb494d46eadb31739f420a81e064ad64946a6 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Wed, 30 Dec 2026 05:19:45 -0600
+Subject: [PATCH] discpip: tell when there is something to see while it is off
+
+A film's picture-in-picture video comes and goes, and nothing told a viewer
+who has it off that there is any. Its track now stays selected, and one
+picture that needs no other is decoded per group to see whether it is more
+than black: disc-pip-showing. disc-badge-box is where a disc's own badge is,
+so that it can be tapped.
+---
+ player/command.c       | 29 +++++++++++++
+ player/core.h          |  1 +
+ player/discnav.c       |  8 +++-
+ player/discpip.c       | 97 +++++++++++++++++++++++++++++++++++++++---
+ stream/stream.h        |  1 +
+ stream/stream_bluray.c | 14 ++++--
+ 6 files changed, 140 insertions(+), 10 deletions(-)
+
+diff --git a/player/command.c b/player/command.c
+index 0f1a248..5c57625 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -1173,6 +1173,23 @@ static int mp_property_disc_badge(void *ctx, struct m_property *prop,
+     return m_property_bool_ro(action, arg, st.menu_active && st.menu_badge);
+ }
+ 
++// Where that badge is: "x0,y0,x1,y1" in parts of the picture.
++static int mp_property_disc_badge_box(void *ctx, struct m_property *prop,
++                                      int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    struct stream *s = disc_nav_get_stream(mpctx);
++    struct stream_nav_state st = {0};
++    if (!s || stream_control(s, STREAM_CTRL_GET_NAV_STATE, &st) < 1 ||
++        !st.menu_active || !st.menu_badge)
++        return M_PROPERTY_UNAVAILABLE;
++    char *box = talloc_asprintf(NULL, "%.4f,%.4f,%.4f,%.4f", st.badge[0],
++                                st.badge[1], st.badge[2], st.badge[3]);
++    int r = m_property_strdup_ro(action, arg, box);
++    talloc_free(box);
++    return r;
++}
++
+ // Whether the disc lets the player jump to its menu right now.
+ static int mp_property_disc_menu_call_allowed(void *ctx, struct m_property *prop,
+                                               int action, void *arg)
+@@ -1243,6 +1260,16 @@ static int mp_property_disc_pip_available(void *ctx, struct m_property *prop,
+     return m_property_bool_ro(action, arg, available);
+ }
+ 
++// Whether the small video has a picture right now, switched on or not.
++static int mp_property_disc_pip_showing(void *ctx, struct m_property *prop,
++                                        int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    if (!disc_nav_get_stream(mpctx))
++        return M_PROPERTY_UNAVAILABLE;
++    return m_property_bool_ro(action, arg, disc_pip_showing(mpctx));
++}
++
+ // Whether the menu on screen has buttons (see stream_nav_state).
+ static int mp_property_disc_menu_buttons(void *ctx, struct m_property *prop,
+                                          int action, void *arg)
+@@ -4878,6 +4905,7 @@ static const struct m_property mp_properties_base[] = {
+     {"current-edition", mp_property_current_edition},
+     {"disc-menu-active", mp_property_disc_menu_active},
+     {"disc-badge", mp_property_disc_badge},
++    {"disc-badge-box", mp_property_disc_badge_box},
+     {"disc-menu-pointer", mp_property_disc_menu_pointer},
+     {"disc-angle", mp_property_disc_angle},
+     {"disc-angles", mp_property_disc_angles},
+@@ -4887,6 +4915,7 @@ static const struct m_property mp_properties_base[] = {
+     {"disc-menu-buttons", mp_property_disc_menu_buttons},
+     {"disc-pip", mp_property_disc_pip},
+     {"disc-pip-available", mp_property_disc_pip_available},
++    {"disc-pip-showing", mp_property_disc_pip_showing},
+     {"chapters", mp_property_chapters},
+     {"editions", mp_property_editions},
+     {"metadata", mp_property_metadata},
+diff --git a/player/core.h b/player/core.h
+index a77071d..8f687b8 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -702,6 +702,7 @@ struct stream_nav_state;
+ void disc_pip_update(struct MPContext *mpctx, struct stream *s,
+                      struct stream_nav_state *nav);
+ bool disc_pip_get(struct MPContext *mpctx, bool *available);
++bool disc_pip_showing(struct MPContext *mpctx);
+ void disc_pip_set(struct MPContext *mpctx, bool on);
+ void disc_pip_flush(struct MPContext *mpctx);
+ void disc_pip_reset(struct MPContext *mpctx);
+diff --git a/player/discnav.c b/player/discnav.c
+index bdc5661..beeeb06 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -82,7 +82,8 @@ struct disc_nav_state {
+ 
+     // Last menu_active pushed through property-change notification.
+     bool last_menu_active;
+-    bool menu_badge;        // last pushed "disc-badge"
++    bool menu_badge;        // last pushed "disc-badge"...
++    float badge[4];         // ...and "disc-badge-box"
+     bool menu_active_seen;
+ 
+     // disc-menu-pointer: what the last mouse move found. 0 no button (also
+@@ -795,6 +796,11 @@ void disc_nav_update(struct MPContext *mpctx)
+         st->menu_badge = badge;
+         mp_notify_property(mpctx, "disc-badge");
+     }
++    // It can start out as a speck and grow.
++    if (memcmp(nav.badge, st->badge, sizeof(nav.badge)) != 0) {
++        memcpy(st->badge, nav.badge, sizeof(nav.badge));
++        mp_notify_property(mpctx, "disc-badge-box");
++    }
+     bool buttons = menu && nav.menu_has_buttons;
+     if (buttons != st->menu_buttons) {
+         st->menu_buttons = buttons;
+diff --git a/player/discpip.c b/player/discpip.c
+index 4b56f24..4985a95 100644
+--- a/player/discpip.c
++++ b/player/discpip.c
+@@ -78,6 +78,13 @@ struct disc_pip {
+     bool available;
+     bool disc_seen, disc_on;    // the disc's own switch, last seen
+ 
++    // While it's off, one picture in every group is still looked at, to tell
++    // when there is something to see.
++    bool peeking;
++    struct demux_packet *ahead; // read, but not its time yet
++    bool lit;                   // the last one looked at had a picture
++    bool showing;               // as last told
++
+     struct pip_dec v, a;
+ 
+     // Video
+@@ -124,6 +131,8 @@ static void hide(struct MPContext *mpctx, struct disc_pip *p)
+ 
+ static void flush_video(struct disc_pip *p)
+ {
++    TA_FREEP(&p->ahead);
++    p->lit = false;
+     if (p->v.avctx)
+         avcodec_flush_buffers(p->v.avctx);
+     p->v.started = false;
+@@ -278,6 +287,65 @@ static void read_video(struct MPContext *mpctx, struct disc_pip *p, double pts)
+     }
+ }
+ 
++// Whether a decoded picture has anything on it: a few specks are noise.
++static bool has_picture(const AVFrame *f)
++{
++    if (f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P)
++        return true;
++    int n = 0;
++    for (int y = 0; y < f->height; y += 2) {
++        const uint8_t *luma = f->data[0] + y * (ptrdiff_t)f->linesize[0];
++        for (int x = 0; x < f->width; x += 2)
++            n += luma[x] > 24;
++    }
++    return n > f->width / 2 * (f->height / 2) / 100;
++}
++
++// While switched off: decode only pictures that need no other, up to pts.
++static void peek_video(struct MPContext *mpctx, struct disc_pip *p, double pts)
++{
++    struct pip_dec *d = &p->v;
++    for (int budget = MAX_PACKETS * 4; ; budget--) {
++        if (budget <= 0) {
++            mp_wakeup_core(mpctx);
++            return;
++        }
++        if (!p->ahead && demux_read_packet_async(d->track->stream, &p->ahead) <= 0)
++            return;
++        double at = p->ahead->pts != MP_NOPTS_VALUE ? p->ahead->pts : p->ahead->dts;
++        if (at != MP_NOPTS_VALUE && at > pts)
++            return;
++        // One that is long past says nothing about now.
++        if (p->ahead->keyframe && (at == MP_NOPTS_VALUE || pts - at < 2) &&
++            dec_open(mpctx, p, d))
++        {
++            AVPacket *avpkt = av_packet_alloc();
++            MP_HANDLE_OOM(avpkt);
++            mp_set_av_packet(avpkt, p->ahead, &d->tb);
++            avcodec_send_packet(d->avctx, avpkt);
++            avcodec_send_packet(d->avctx, NULL); // no waiting for the next
++            mp_free_av_packet(&avpkt);
++            if (avcodec_receive_frame(d->avctx, d->frame) >= 0) {
++                p->lit = has_picture(d->frame);
++                av_frame_unref(d->frame);
++            }
++            avcodec_flush_buffers(d->avctx);
++        }
++        TA_FREEP(&p->ahead);
++    }
++}
++
++static void tell_showing(struct MPContext *mpctx, struct disc_pip *p)
++{
++    bool showing = p->available && (p->on ? p->shown : p->lit);
++    if (showing == p->showing)
++        return;
++    MP_VERBOSE(p, "%s to see at %f\n", showing ? "something" : "nothing",
++               mpctx->playback_pts);
++    p->showing = showing;
++    mp_notify_property(mpctx, "disc-pip-showing");
++}
++
+ static bool convert(struct disc_pip *p, const struct stream_pip_req *place)
+ {
+     struct mp_image *src = p->cur;
+@@ -427,28 +495,45 @@ void disc_pip_update(struct MPContext *mpctx, struct stream *s,
+     p->with_audio = nav && (!nav->pip_on || nav->pip_audio_on);
+ 
+     struct track *old_v = p->v.track, *old_a = p->a.track;
+-    dec_select(mpctx, &p->v, p->on ? v : NULL);
++    dec_select(mpctx, &p->v, v);
+     dec_select(mpctx, &p->a, p->on && p->with_audio ? a : NULL);
+-    if (p->v.track != old_v)
++    bool peek_before = p->peeking;
++    p->peeking = !p->on;
++    if (p->v.track != old_v || p->peeking != peek_before)
+         flush_video(p);
+     if (p->a.track != old_a)
+         flush_audio(p);
+ 
+-    if (!p->v.track) {
++    if (!p->v.track || p->peeking)
+         hide(mpctx, p);
++    if (!p->v.track) {
++        tell_showing(mpctx, p);
+         return;
+     }
+     double pts = mpctx->playback_pts;
+     if (pts == MP_NOPTS_VALUE)
+         return;
+-    // What is buffered came without the small video. Read it again from here
+-    // on, or it would only show once all of that has played.
+-    if (p->reread && p->v.track != old_v)
++    if (p->peeking) {
++        p->reread = false;
++        peek_video(mpctx, p, pts);
++        tell_showing(mpctx, p);
++        return;
++    }
++    // What is buffered came without its sound, and of its video only some
++    // was kept. Read it again from here on, or it would only show once all
++    // of that has played.
++    if (p->reread && peek_before)
+         queue_seek(mpctx, MPSEEK_ABSOLUTE, get_current_time(mpctx),
+                    MPSEEK_EXACT, 0);
+     p->reread = false;
+     read_video(mpctx, p, pts);
+     show(mpctx, p, s, pts);
++    tell_showing(mpctx, p);
++}
++
++bool disc_pip_showing(struct MPContext *mpctx)
++{
++    return mpctx->disc_pip && mpctx->disc_pip->showing;
+ }
+ 
+ bool disc_pip_get(struct MPContext *mpctx, bool *available)
+diff --git a/stream/stream.h b/stream/stream.h
+index 2bd5143..16bb92f 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -203,6 +203,7 @@ struct stream_nav_state {
+     bool nav_active;         // interactive disc navigation is enabled
+     bool menu_active;        // a selectable menu/highlight is currently visible
+     bool menu_badge;         // ...but it's only a small badge over the film
++    float badge[4];          // ...in this box (x0, y0, x1, y1; parts of 1)
+     bool menu_in_title;      // ...and it is a title with buttons (DVD only)
+     bool still_active;       // holding a still frame
+     int  still_time;         // ...for this many seconds, 0 without end
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index f4e22a3..98c2c94 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -123,7 +123,8 @@ struct bd_overlay_plane {
+     int w, h;           // current allocation size (0 if unallocated)
+     int disp_w, disp_h; // plane size announced by BD_OVERLAY_INIT
+     bool visible;       // publish has any non-zero alpha pixel
+-    bool small;         // what can be seen of it fits a small box
++    bool small;         // what can be seen of it fits a small box...
++    float box[4];       // ...this one (x0, y0, x1, y1; parts of 1)
+ };
+ 
+ struct bluray_priv_s {
+@@ -231,12 +232,12 @@ static void bd_overlay_hide(struct bluray_priv_s *priv, struct bd_overlay_plane
+ }
+ 
+ // Whether all that can be seen of the plane fits a box of 5% of its size.
+-static bool bd_overlay_small(const struct bd_overlay_plane *p)
++static bool bd_overlay_small(struct bd_overlay_plane *p)
+ {
+     int w = p->disp_w > 0 ? MPMIN(p->disp_w, p->w) : p->w;
+     int h = p->disp_h > 0 ? MPMIN(p->disp_h, p->h) : p->h;
+     int64_t most = (int64_t)w * h / 20;
+-    int x0 = w, x1 = -1, y0 = -1;
++    int x0 = w, x1 = -1, y0 = -1, y1 = -1;
+     for (int y = 0; y < h; y++) {
+         const uint32_t *row = p->publish + (size_t)y * p->w;
+         int a = 0, b = w - 1;
+@@ -250,9 +251,14 @@ static bool bd_overlay_small(const struct bd_overlay_plane *p)
+         x1 = MPMAX(x1, b);
+         if (y0 < 0)
+             y0 = y;
++        y1 = y;
+         if ((int64_t)(x1 - x0 + 1) * (y - y0 + 1) > most)
+             return false;
+     }
++    p->box[0] = x0 / (float)w;
++    p->box[1] = y0 / (float)h;
++    p->box[2] = (x1 + 1) / (float)w;
++    p->box[3] = (y1 + 1) / (float)h;
+     return true;
+ }
+ 
+@@ -1562,6 +1568,8 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+             st->nav_active = true;
+             st->menu_active = b->ig.visible || b->pg.visible;
+             st->menu_badge = bd_menu_badge(b);
++            if (st->menu_badge)
++                memcpy(st->badge, b->ig.visible ? b->ig.box : b->pg.box, sizeof(st->badge));
+             st->menu_has_buttons = st->menu_active;
+             st->still_active = b->still_active;
+             st->program_running = b->bdj_title && !b->bdj_failed;
+-- 
+2.54.0.windows.1
+

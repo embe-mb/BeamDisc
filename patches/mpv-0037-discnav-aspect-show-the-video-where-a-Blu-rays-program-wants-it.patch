@@ -1,0 +1,259 @@
+From 556c7d40c4dc556e1c4da92bb200f9e79cb6154b Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Wed, 30 Dec 2026 16:18:22 -0600
+Subject: [PATCH 37/37] discnav, aspect: show the video where a Blu-ray's
+ program wants it
+
+A Java menu can shrink the film into a frame of its page. The menu was drawn,
+but the video stayed at its full size, so only a corner of it showed there.
+
+Internal option disc-video-area; the menu and the subtitles stay in place.
+---
+ options/options.c      |  1 +
+ options/options.h      |  1 +
+ player/discnav.c       | 21 +++++++++++++++++
+ stream/stream.h        |  5 ++++
+ stream/stream_bluray.c | 28 ++++++++++++++++++++++-
+ video/out/aspect.c     | 52 ++++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 107 insertions(+), 1 deletion(-)
+
+diff --git a/options/options.c b/options/options.c
+index 3e4d769..554f2bf 100644
+--- a/options/options.c
++++ b/options/options.c
+@@ -171,6 +171,7 @@ static const m_option_t mp_vo_opt_list[] = {
+     {"video-margin-ratio-right", OPT_FLOAT(margin_x[1]), M_RANGE(0.0, 1.0)},
+     {"video-margin-ratio-top", OPT_FLOAT(margin_y[0]), M_RANGE(0.0, 1.0)},
+     {"video-margin-ratio-bottom", OPT_FLOAT(margin_y[1]), M_RANGE(0.0, 1.0)},
++    {"disc-video-area", OPT_STRING(disc_area)},
+     {"video-crop", OPT_RECT(video_crop), .flags = UPDATE_IMGPAR},
+     {"video-unscaled", OPT_CHOICE(unscaled,
+         {"no", 0}, {"yes", 1}, {"downscale-big", 2})},
+diff --git a/options/options.h b/options/options.h
+index ec19d2c..356fc99 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -52,6 +52,7 @@ typedef struct mp_vo_opts {
+     float scale_x, scale_y;
+     float margin_x[2];
+     float margin_y[2];
++    char *disc_area;
+     int unscaled;
+ 
+     struct m_geometry geometry;
+diff --git a/player/discnav.c b/player/discnav.c
+index beeeb06..2befc34 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -130,11 +130,31 @@ static struct disc_nav_state *get_state(struct MPContext *mpctx)
+ 
+ // Forget everything tied to the previous playlist entry. Stale state (e.g.
+ // another disc's discontinuity counter) must not leak into the next file.
++// Where the disc's program wants the video, handed to the VO as an option (see
++// mp_get_src_dst_rects()). NULL or no area: the usual place.
++static void set_video_area(struct MPContext *mpctx,
++                           const struct stream_nav_state *nav)
++{
++    char buf[120] = "";
++    if (nav && nav->has_video_area) {
++        const int *a = nav->video_area;
++        snprintf(buf, sizeof(buf), "%d:%d:%d:%d:%d:%d:%d:%d",
++                 a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
++    }
++    const char *old = mpctx->opts->vo->disc_area;
++    if (strcmp(old ? old : "", buf) == 0)
++        return;
++    MP_VERBOSE(mpctx, "disc video area: %s\n", buf[0] ? buf : "all");
++    m_config_set_option_cli(mpctx->mconfig, bstr0("disc-video-area"),
++                            bstr0(buf), 0);
++}
++
+ void disc_nav_reset(struct MPContext *mpctx)
+ {
+     struct disc_nav_state *st = mpctx->disc_nav;
+     if (!st)
+         return;
++    set_video_area(mpctx, NULL);
+     if (st->overlay_visible) {
+         osd_set_bitmaps(mpctx->osd, OSDTYPE_DISC_MENU, NULL);
+         mp_input_disable_section(mpctx->input, "discnav");
+@@ -761,6 +781,7 @@ void disc_nav_update(struct MPContext *mpctx)
+     }
+ 
+     disc_pip_update(mpctx, s, have ? &nav : NULL);
++    set_video_area(mpctx, have ? &nav : NULL);
+ 
+     if (!have) {
+         if (st->overlay_visible) {
+diff --git a/stream/stream.h b/stream/stream.h
+index 6b0a978..ba31051 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -236,6 +236,11 @@ struct stream_nav_state {
+     // sound, -1 if the title has none, and whether the disc has it on.
+     int pip_video_id, pip_audio_id;
+     bool pip_on, pip_audio_on;
++
++    // A Blu-ray's program shows the video in a part of the screen: x, y, w, h
++    // there, and x, y, w, h of what part of the video. In 1/100000 parts.
++    bool has_video_area;
++    int video_area[8];
+ };
+ 
+ // Whether a menu is up (a badge over the film isn't one).
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index df180a2..ffe6203 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -192,6 +192,8 @@ struct bluray_priv_s {
+     int pip_video_num, pip_audio_num;   // 1-based
+     BLURAY_PIP_PLACEMENT *pip;          // of the playlist (overlay_lock)
+     unsigned num_pip;
++    bool has_video_area;                // set by the Java program (overlay_lock)
++    int video_area[8];
+     uint32_t uo_mask;           // BLURAY_UO_* the disc masks (overlay_lock)
+ };
+ 
+@@ -797,6 +799,25 @@ inline static int play_title(struct bluray_priv_s *priv, int title)
+ 
+ // Blu-rays being open. A stream is closed on a thread of its own, after mpv has
+ // gone idle, and only then are the files of a disc's Java program removed.
++// Called by libbluray when a BD-J title moves or resizes the video.
++static void bd_video_area_cb(void *handle, const BLURAY_VIDEO_AREA *va)
++{
++    struct bluray_priv_s *priv = handle;
++    static const int whole[8] = {0, 0, 100000, 100000, 0, 0, 100000, 100000};
++    int area[8];
++    memcpy(area, whole, sizeof(area));
++    if (va) {
++        const float v[8] = {va->x, va->y, va->w, va->h,
++                            va->src_x, va->src_y, va->src_w, va->src_h};
++        for (int n = 0; n < 8; n++)
++            area[n] = lrint(v[n] * 100000.0);
++    }
++    mp_mutex_lock(&priv->overlay_lock);
++    memcpy(priv->video_area, area, sizeof(area));
++    priv->has_video_area = memcmp(area, whole, sizeof(area)) != 0;
++    mp_mutex_unlock(&priv->overlay_lock);
++}
++
+ static atomic_int open_discs;
+ 
+ int bluray_open_discs(void)
+@@ -818,6 +839,7 @@ static void bluray_stream_close(stream_t *s)
+         if (priv->hdmv_mode) {
+             bd_register_overlay_proc(priv->bd, NULL, NULL);
+             bd_register_argb_overlay_proc(priv->bd, NULL, NULL, NULL);
++            bd_register_video_area_proc(priv->bd, NULL, NULL);
+         }
+         bd_close(priv->bd);
+         atomic_fetch_sub(&open_discs, 1);
+@@ -1634,7 +1656,9 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+             .pip_audio_id = -1,
+             .pip_on = b->pip_on,
+             .pip_audio_on = b->pip_audio_on,
++            .has_video_area = b->has_video_area && b->bdj_title,
+         };
++        memcpy(st->video_area, b->video_area, sizeof(st->video_area));
+         int pip_num = 0;
+         const BLURAY_CLIP_INFO *pip_clip = bd_pip_clip(b, &pip_num);
+         if (pip_clip) {
+@@ -2021,8 +2045,10 @@ static int bluray_stream_open_internal(stream_t *s)
+     MP_VERBOSE(s, "bdnav: cfg_title=%d hdmv_mode=%d\n", b->cfg_title, b->hdmv_mode);
+     if (b->hdmv_mode) {
+         bd_register_overlay_proc(bd, b, bd_yuv_overlay_cb);
+-        if (info->bdj_detected)
++        if (info->bdj_detected) {
+             bd_register_argb_overlay_proc(bd, b, bd_argb_overlay_cb, NULL);
++            bd_register_video_area_proc(bd, b, bd_video_area_cb);
++        }
+         // If it's Java that doesn't start, BD_EVENT_ERROR follows, and
+         // bluray_stream_fill_buffer goes on without menus.
+         if (!bd_play(bd) && !(info->first_play && info->first_play->bdj)) {
+diff --git a/video/out/aspect.c b/video/out/aspect.c
+index 55c5950..1492008 100644
+--- a/video/out/aspect.c
++++ b/video/out/aspect.c
+@@ -16,6 +16,8 @@
+  */
+ 
+ /* Stuff for correct aspect scaling. */
++#include <stdio.h>
++
+ #include "aspect.h"
+ #include "math.h"
+ #include "vo.h"
+@@ -125,6 +127,52 @@ static void calc_margin(float opts[2], int out[2], int size)
+     }
+ }
+ 
++// For a disc's program: the video goes into a part of the disc's picture,
++// which stays where it is (the menu around the video is drawn there).
++// full_src is the whole video, osd has the place of the disc's picture.
++static void place_disc_area(struct mp_vo_opts *opts, struct mp_rect full_src,
++                            const struct mp_osd_res *osd,
++                            struct mp_rect *src, struct mp_rect *dst)
++{
++    int v[8];
++    if (!opts->disc_area ||
++        sscanf(opts->disc_area, "%d:%d:%d:%d:%d:%d:%d:%d", &v[0], &v[1], &v[2],
++               &v[3], &v[4], &v[5], &v[6], &v[7]) != 8)
++        return;
++
++    int s_start[2] = {full_src.x0, full_src.y0};
++    int s_size[2] = {mp_rect_w(full_src), mp_rect_h(full_src)};
++    int d_start[2] = {osd->ml, osd->mt};
++    int window[2] = {osd->w, osd->h};
++    int d_size[2] = {osd->w - osd->ml - osd->mr, osd->h - osd->mt - osd->mb};
++    int s[2][2], d[2][2];
++    for (int n = 0; n < 2; n++) {
++        double d0 = d_start[n] + d_size[n] * (v[n] / 1e5);
++        double d1 = d0 + d_size[n] * (v[n + 2] / 1e5);
++        double s0 = s_start[n] + s_size[n] * (v[n + 4] / 1e5);
++        double s1 = s0 + s_size[n] * (v[n + 6] / 1e5);
++        // Leave out what's outside of the window.
++        double scale = d1 > d0 ? (s1 - s0) / (d1 - d0) : 0;
++        if (d0 < 0) {
++            s0 -= d0 * scale;
++            d0 = 0;
++        }
++        if (d1 > window[n]) {
++            s1 -= (d1 - window[n]) * scale;
++            d1 = window[n];
++        }
++        s[n][0] = lrint(s0);
++        s[n][1] = lrint(s1);
++        d[n][0] = lrint(d0);
++        d[n][1] = lrint(d1);
++        s[n][0] = MPCLAMP(s[n][0], s_start[n], s_start[n] + s_size[n] - 1);
++        s[n][1] = MPCLAMP(s[n][1], s[n][0] + 1, s_start[n] + s_size[n]);
++        clamp_size(window[n], &d[n][0], &d[n][1]);
++    }
++    *src = (struct mp_rect){s[0][0], s[1][0], s[0][1], s[1][1]};
++    *dst = (struct mp_rect){d[0][0], d[1][0], d[0][1], d[1][1]};
++}
++
+ void mp_get_src_dst_rects(struct mp_log *log, struct mp_vo_opts *opts,
+                           int vo_caps, struct mp_image_params *video,
+                           int window_w, int window_h, double monitor_par,
+@@ -163,6 +211,7 @@ void mp_get_src_dst_rects(struct mp_log *log, struct mp_vo_opts *opts,
+         mp_rect_rotate(&src, src_w, src_h, video->rotate);
+     }
+ 
++    struct mp_rect full_src = src;
+     struct mp_osd_res osd = {
+         .w = window_w,
+         .h = window_h,
+@@ -198,6 +247,9 @@ void mp_get_src_dst_rects(struct mp_log *log, struct mp_vo_opts *opts,
+     osd.mt += margin_y[0];
+     osd.mb += margin_y[1];
+ 
++    if (video->rotate % 180 == 0)
++        place_disc_area(opts, full_src, &osd, &src, &dst);
++
+     *out_src = src;
+     *out_dst = dst;
+     *out_osd = osd;
+-- 
+2.54.0.windows.1
+

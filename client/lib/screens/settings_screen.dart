@@ -5,13 +5,18 @@ import 'package:flutter/material.dart';
 import '../api.dart';
 import '../licenses.dart';
 import '../metadata/matcher.dart';
+import '../metadata/fanart.dart';
 import '../metadata/tmdb.dart';
 import '../android_video.dart';
+import '../captions.dart';
+import '../widgets/caption_view.dart';
 import '../settings.dart';
+import '../input/arrow_focus.dart';
 import '../widgets/controls_guide.dart';
 import '../picture_quality.dart';
 import '../window.dart';
 import 'accounts.dart';
+import 'credits.dart';
 import 'libraries.dart';
 
 /// Every setting, in sections. Changes are kept as a draft until Save;
@@ -38,23 +43,31 @@ class _Draft {
   bool titles = false;
   NavDevice nav = NavDevice.keyboardMouse;
   bool skipButton = true;
+  bool pipNotice = false;
+  Stereo3d stereo3d = Stereo3d.off;
+  bool swapEyes = false;
   bool rememberVolume = true;
   Deinterlace deinterlace = Deinterlace.auto;
   PictureQuality quality = PictureQuality.high;
+  FilmLook filmLook = FilmLook.off;
 
   /// See [QualityPrefs.neuralLimit]: shown, not edited.
   double? neuralLimit;
   bool matchRefresh = false;
   bool smoothMotion = true;
+  bool hdr = true;
   SubColor subColor = SubColor.disc;
   double subScale = 1.0;
   int subRaise = 0;
   bool closedCaptions = false;
+  CaptionStyle captionStyle = const CaptionStyle();
   DiscLanguage menuLang = DiscLanguage.english;
   DiscLanguage audioLang = DiscLanguage.english;
   DiscLanguage subLang = DiscLanguage.english;
   bool autoMatch = true;
+  bool discDb = false;
   String tmdbKey = '';
+  String fanartKey = '';
 
   static Future<_Draft> load() async => _Draft()
     ..ui = await InterfacePrefs.mode()
@@ -63,21 +76,29 @@ class _Draft {
     ..titles = await InterfacePrefs.titlesUnderPosters()
     ..nav = await NavigationPrefs.device()
     ..skipButton = await PlayerPrefs.skipButton()
+    ..pipNotice = await PlayerPrefs.pipNotice()
+    ..stereo3d = await PlayerPrefs.stereo3d()
+    ..swapEyes = await PlayerPrefs.swapEyes()
     ..rememberVolume = await PlayerPrefs.rememberVolume()
     ..deinterlace = await VideoPrefs.deinterlace()
     ..quality = await QualityPrefs.dvd()
+    ..filmLook = await QualityPrefs.filmLook()
     ..neuralLimit = await QualityPrefs.neuralLimit()
     ..matchRefresh = await VideoPrefs.matchRefresh()
     ..smoothMotion = await VideoPrefs.smoothMotion()
+    ..hdr = await VideoPrefs.hdr()
     ..subColor = await SubtitlePrefs.color()
     ..subScale = await SubtitlePrefs.scale()
     ..subRaise = await SubtitlePrefs.raise()
     ..closedCaptions = await PlaybackPrefs.closedCaptions()
+    ..captionStyle = await CaptionStyle.load()
     ..menuLang = await LanguagePrefs.menus()
     ..audioLang = await LanguagePrefs.audio()
     ..subLang = await LanguagePrefs.subtitles()
     ..autoMatch = await MetadataPrefs.autoMatch()
-    ..tmdbKey = await MetadataPrefs.tmdbKey();
+    ..discDb = await MetadataPrefs.discDb()
+    ..tmdbKey = await MetadataPrefs.tmdbKey()
+    ..fanartKey = await MetadataPrefs.fanartKey();
 
   Future<void> save() async {
     await InterfacePrefs.setMode(ui);
@@ -86,20 +107,28 @@ class _Draft {
     await InterfacePrefs.setTitlesUnderPosters(titles);
     await NavigationPrefs.setDevice(nav);
     await PlayerPrefs.setSkipButton(skipButton);
+    await PlayerPrefs.setPipNotice(pipNotice);
+    await PlayerPrefs.setStereo3d(stereo3d);
+    await PlayerPrefs.setSwapEyes(swapEyes);
     await PlayerPrefs.setRememberVolume(rememberVolume);
     await VideoPrefs.setDeinterlace(deinterlace);
     await QualityPrefs.setDvd(quality);
+    await QualityPrefs.setFilmLook(filmLook);
     await VideoPrefs.setMatchRefresh(matchRefresh);
     await VideoPrefs.setSmoothMotion(smoothMotion);
+    await VideoPrefs.setHdr(hdr);
     await SubtitlePrefs.setColor(subColor);
     await SubtitlePrefs.setScale(subScale);
     await SubtitlePrefs.setRaise(subRaise);
     await PlaybackPrefs.setClosedCaptions(closedCaptions);
+    await captionStyle.save();
     await LanguagePrefs.setMenus(menuLang);
     await LanguagePrefs.setAudio(audioLang);
     await LanguagePrefs.setSubtitles(subLang);
     await MetadataPrefs.setAutoMatch(autoMatch);
+    await MetadataPrefs.setDiscDb(discDb);
     await MetadataPrefs.setTmdbKey(tmdbKey);
+    await MetadataPrefs.setFanartKey(fanartKey);
   }
 
   _Draft copy() => _Draft()
@@ -109,21 +138,29 @@ class _Draft {
     ..titles = titles
     ..nav = nav
     ..skipButton = skipButton
+    ..pipNotice = pipNotice
+    ..stereo3d = stereo3d
+    ..swapEyes = swapEyes
     ..rememberVolume = rememberVolume
     ..deinterlace = deinterlace
     ..quality = quality
+    ..filmLook = filmLook
     ..neuralLimit = neuralLimit
     ..matchRefresh = matchRefresh
     ..smoothMotion = smoothMotion
+    ..hdr = hdr
     ..subColor = subColor
     ..subScale = subScale
     ..subRaise = subRaise
     ..closedCaptions = closedCaptions
+    ..captionStyle = captionStyle
     ..menuLang = menuLang
     ..audioLang = audioLang
     ..subLang = subLang
     ..autoMatch = autoMatch
-    ..tmdbKey = tmdbKey;
+    ..discDb = discDb
+    ..tmdbKey = tmdbKey
+    ..fanartKey = fanartKey;
 
   bool same(_Draft o) =>
       ui == o.ui &&
@@ -132,26 +169,35 @@ class _Draft {
       titles == o.titles &&
       nav == o.nav &&
       skipButton == o.skipButton &&
+      pipNotice == o.pipNotice &&
+      stereo3d == o.stereo3d &&
+      swapEyes == o.swapEyes &&
       rememberVolume == o.rememberVolume &&
       deinterlace == o.deinterlace &&
       quality == o.quality &&
+      filmLook == o.filmLook &&
       matchRefresh == o.matchRefresh &&
       smoothMotion == o.smoothMotion &&
+      hdr == o.hdr &&
       subColor == o.subColor &&
       subScale == o.subScale &&
       subRaise == o.subRaise &&
       closedCaptions == o.closedCaptions &&
+      captionStyle == o.captionStyle &&
       menuLang == o.menuLang &&
       audioLang == o.audioLang &&
       subLang == o.subLang &&
       autoMatch == o.autoMatch &&
-      tmdbKey.trim() == o.tmdbKey.trim();
+      discDb == o.discDb &&
+      tmdbKey.trim() == o.tmdbKey.trim() &&
+      fanartKey.trim() == o.fanartKey.trim();
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
   _Draft? _saved;
   _Draft? _d;
   final _key = TextEditingController();
+  final _fanartKey = TextEditingController();
   bool _saving = false;
   bool _librariesChanged = false;
   int? _libraryCount;
@@ -178,6 +224,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _saved = d;
       _d = d.copy();
       _key.text = d.tmdbKey;
+      _fanartKey.text = d.fanartKey;
     });
     _counts();
   }
@@ -286,6 +333,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void dispose() {
     _key.dispose();
+    _fanartKey.dispose();
     super.dispose();
   }
 
@@ -306,11 +354,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
             : Column(children: [
                 Expanded(
                   child: ListView(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 48),
                     children: [
                       for (final s in _sections())
                         Center(
-                          child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760), child: s),
+                          child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 900), child: s),
                         ),
                     ],
                   ),
@@ -319,10 +367,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ]),
       ),
     );
-    if (widget.ui != UiMode.tv) return page;
+    final mq = MediaQuery.of(context);
     return MediaQuery(
-      data: MediaQuery.of(context).copyWith(textScaler: const TextScaler.linear(1.25)),
-      child: page,
+      // "Directional": Up and Down go past a slider instead of moving it.
+      data: mq.copyWith(
+          navigationMode: NavigationMode.directional,
+          textScaler: widget.ui == UiMode.tv ? const TextScaler.linear(1.25) : mq.textScaler),
+      child: CenteredFocus(child: page),
     );
   }
 
@@ -337,17 +388,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
           child: Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 760),
+              constraints: const BoxConstraints(maxWidth: 900),
               child: SizedBox(
                 width: double.infinity,
                 height: 52,
-                child: FilledButton.icon(
+                // Nothing to save: the arrows stop at the last setting. (They'd
+                // land on a greyed-out button too, where nothing shows it.)
+                child: ExcludeFocus(
+                    excluding: !_dirty,
+                    child: FilledButton.icon(
                   onPressed: _dirty && !_saving ? _save : null,
                   icon: _saving
                       ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
                       : const Icon(Icons.check),
                   label: Text(_dirty ? 'Save' : 'No changes to save', style: const TextStyle(fontSize: 17)),
-                ),
+                )),
               ),
             ),
           ),
@@ -362,8 +417,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return [
       _Section(icon: Icons.tv_outlined, title: 'Interface', children: [
         const _Label('Layout'),
-        RadioGroup<UiMode>(
-          groupValue: _phone && d.ui != UiMode.tv ? UiMode.mobile : d.ui,
+        Choices<UiMode>(
+          value: _phone && d.ui != UiMode.tv ? UiMode.mobile : d.ui,
           onChanged: (v) => v == null ? null : _edit((d) => d.ui = v),
           child: Column(children: [
             // Phones, tablets and TV boxes: Mobile or TV only.
@@ -375,8 +430,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         if (AppWindow.supported && (d.ui == UiMode.desktop || d.ui == UiMode.auto)) ...[
           const _Label('Window'),
-          RadioGroup<bool>(
-            groupValue: d.fullScreen,
+          Choices<bool>(
+            value: d.fullScreen,
             onChanged: (v) => v == null ? null : _edit((d) => d.fullScreen = v),
             child: const Column(children: [
               RadioListTile(value: false, title: Text('Windowed')),
@@ -412,22 +467,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
       ]),
       _Section(icon: Icons.sports_esports_outlined, title: 'Navigation', children: [
-        RadioGroup<NavDevice>(
-          groupValue: d.nav,
+        Choices<NavDevice>(
+          value: d.nav,
           onChanged: (v) => v == null ? null : _edit((d) => d.nav = v),
           child: Column(children: [
             for (final n in NavDevice.values)
-              ListTile(
-                leading: Radio<NavDevice>(value: n),
-                title: Text(n.label),
-                onTap: () => _edit((d) => d.nav = n),
-                trailing: n == d.nav
-                    ? IconButton(
-                        tooltip: 'How to use a ${n.label.toLowerCase()}',
-                        icon: Icon(Icons.info_outline, color: Theme.of(context).colorScheme.primary),
-                        onPressed: () => _guide(n),
-                      )
-                    : null,
+              RowWithButtons(
+                row: ListTile(
+                  leading: Radio<NavDevice>(value: n),
+                  title: Text(n.label),
+                  onTap: () => _edit((d) => d.nav = n),
+                ),
+                buttons: [
+                  if (n == d.nav)
+                    IconButton(
+                      tooltip: 'How to use a ${n.label.toLowerCase()}',
+                      icon: Icon(Icons.info_outline, color: Theme.of(context).colorScheme.primary),
+                      onPressed: () => _guide(n),
+                    ),
+                ],
               ),
           ]),
         ),
@@ -440,6 +498,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
           subtitle: const Text('During warnings, trailers and logos before the menu. When off, skip the way '
               'you would on a disc player: Right or Next on a remote or keyboard, or a click.'),
         ),
+        SwitchListTile(
+          value: d.pipNotice,
+          onChanged: (v) => _edit((d) => d.pipNotice = v),
+          title: const Text('Point out picture-in-picture'),
+          subtitle: const Text('Some Blu-rays have a small second video to watch over the film. When one has '
+              'something to show, a button offers it for a few seconds. When off, turn it on from the '
+              'player controls or the disc\'s own menu.'),
+        ),
+        const _Label('3D Blu-rays'),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          child: DropdownButtonFormField<Stereo3d>(
+            initialValue: d.stereo3d,
+            isExpanded: true,
+            decoration: InputDecoration(
+                border: const OutlineInputBorder(), helperText: d.stereo3d.note, helperMaxLines: 3),
+            items: [for (final m in Stereo3d.values) DropdownMenuItem(value: m, child: Text(m.label))],
+            onChanged: (v) => v == null ? null : _edit((d) => d.stereo3d = v),
+          ),
+        ),
+        if (d.stereo3d != Stereo3d.off)
+          SwitchListTile(
+            value: d.swapEyes,
+            onChanged: (v) => _edit((d) => d.swapEyes = v),
+            title: const Text('Swap the eyes'),
+            subtitle: const Text('If near things look far away, or 3D is uncomfortable to watch'),
+          ),
         // Android keeps the volume itself, for each speaker and headset.
         if (!Platform.isAndroid)
           SwitchListTile(
@@ -471,9 +556,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
       ]),
       _Section(icon: Icons.monitor_outlined, title: 'Picture', children: [
-        const _Label('DVD picture quality'),
-        RadioGroup<PictureQuality>(
-          groupValue: d.quality,
+        const _Label('DVD and VCD picture quality'),
+        Choices<PictureQuality>(
+          value: d.quality,
           onChanged: (v) => v == null ? null : _edit((d) => d.quality = v),
           child: Column(children: [
             const RadioListTile(value: PictureQuality.standard, title: Text('Standard'),
@@ -500,9 +585,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     : "This device's graphics chip can't keep up with Best, so DVDs play at High.",
                 style: small),
           ),
+        const _Label('Film look for DVDs and VCDs'),
+        Choices<FilmLook>(
+          value: d.filmLook,
+          onChanged: (v) => v == null ? null : _edit((d) => d.filmLook = v),
+          child: const Column(children: [
+            RadioListTile(value: FilmLook.off, title: Text('Off'),
+                subtitle: Text('The picture as it is on the disc')),
+            RadioListTile(value: FilmLook.light, title: Text('Light'),
+                subtitle: Text('A little sharpening and fine film grain, which can make low resolution less noticeable')),
+            RadioListTile(value: FilmLook.strong, title: Text('Strong'),
+                subtitle: Text('More of both')),
+          ]),
+        ),
         const _Label('Deinterlacing'),
-        RadioGroup<Deinterlace>(
-          groupValue: d.deinterlace,
+        Choices<Deinterlace>(
+          value: d.deinterlace,
           onChanged: (v) => v == null ? null : _edit((d) => d.deinterlace = v),
           child: const Column(children: [
             RadioListTile(value: Deinterlace.auto, title: Text('Automatic'),
@@ -514,6 +612,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ]),
         ),
         const _Label('Smooth motion'),
+        if (Platform.isWindows)
+          SwitchListTile(
+            value: d.hdr,
+            onChanged: (v) => _edit((d) => d.hdr = v),
+            title: const Text('HDR'),
+            subtitle: const Text('Shows HDR films in HDR when "Use HDR" is on in Windows\' display settings. '
+                'Otherwise, and when off, their colours are converted for an ordinary screen.'),
+          ),
         SwitchListTile(
           value: d.smoothMotion,
           onChanged: (v) => _edit((d) => d.smoothMotion = v),
@@ -579,6 +685,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
           title: const Text('Show closed captions (CC)'),
           subtitle: const Text('List the captions hidden in DVD video among the subtitles'),
         ),
+        if (d.closedCaptions) ...[
+          const _Label('Caption style'),
+          CaptionStyleEditor(style: d.captionStyle, onChanged: (s) => _edit((d) => d.captionStyle = s)),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Text('For closed captions only. You can also change it during a film, at the end of the '
+                'subtitle list, once closed captions are on.', style: small),
+          ),
+        ],
       ]),
       if (_admin)
         _Section(icon: Icons.dns_outlined, title: 'Server', children: [
@@ -617,6 +732,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
             title: const Text('Look up new discs automatically'),
             subtitle: const Text('Finds each film on TMDB by the disc\'s name'),
           ),
+          SwitchListTile(
+            value: d.discDb,
+            onChanged: (v) => _edit((d) => d.discDb = v),
+            title: const Text('Look up names on TheDiscDB'),
+            subtitle: const Text('Names extras, episodes and tracks when you open a disc\'s page. Sends a number made from its file '
+                'sizes, not its name. For a DVD it misses, use Look up in "Name tracks and extras". Names you gave stay'),
+          ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
             child: TextField(
@@ -633,6 +755,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
           Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+            child: TextField(
+              controller: _fanartKey,
+              obscureText: true,
+              decoration: InputDecoration(
+                labelText: 'fanart.tv API key',
+                helperText: builtInFanartKey.isEmpty
+                    ? 'Optional: adds pictures of the discs, and more logos (free at fanart.tv)'
+                    : 'Optional: leave empty to use the built-in key',
+                helperMaxLines: 2,
+                border: const OutlineInputBorder(),
+              ),
+              onChanged: (v) => _edit((d) => d.fanartKey = v),
+            ),
+          ),
+          Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
             child: Text('This product uses the TMDB API but is not endorsed or certified by TMDB.', style: small),
           ),
@@ -643,10 +781,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
           title: Text(widget.api.account?.name ?? ''),
           subtitle: Text(_admin ? 'Signed in as an admin' : 'Signed in'),
         ),
+        if (_admin)
         ListTile(
           leading: const Icon(Icons.lan_outlined),
-          title: const Text('Server'),
+          title: const Text('Server address'),
           subtitle: Text(widget.api.base.toString()),
+        ),
+        ListTile(
+          leading: const Icon(Icons.favorite_outline),
+          title: const Text('Credits'),
+          subtitle: const Text('The people whose ideas are in BeamDisc'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const CreditsScreen())),
         ),
         ListTile(
           leading: const Icon(Icons.gavel_outlined),

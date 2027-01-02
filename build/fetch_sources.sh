@@ -47,6 +47,14 @@ if [ ! -d libsrc/libbluray ]; then
   fetch_git libsrc/libbluray/contrib/libudfread https://code.videolan.org/videolan/libudfread.git 139a2194525f2745b98a98e4d8fa627d07440176
   apply libsrc/libbluray "$P"/libbluray-*.patch
 fi
+# edge264-mvc: decodes both eyes of 3D Blu-rays (BSD-3-Clause).
+fetch_git libsrc/edge264-mvc https://github.com/jens-duttke/edge264-mvc.git 825f8a5aa5995ed9f7889404ea0803ebe776bd68
+# QuickJS-NG: runs the scripts of HD DVD menus (MIT).
+if [ ! -d libsrc/quickjs-0.19.0 ]; then
+  curl -fsSL -o libsrc/quickjs-amalgam-0.19.0.zip https://github.com/quickjs-ng/quickjs/releases/download/v0.19.0/quickjs-amalgam.zip
+  echo "755a7a2f1c432402e31d7b7e903be09ce30d73a3be6ed4c9f219e1c0621946c7  libsrc/quickjs-amalgam-0.19.0.zip" | sha256sum -c - >/dev/null
+  mkdir libsrc/quickjs-0.19.0 && unzip -q libsrc/quickjs-amalgam-0.19.0.zip -d libsrc/quickjs-0.19.0
+fi
 # libplacebo: the Linux build only (Ubuntu 24.04's is too old for mpv 0.42).
 if [ ! -d libsrc/libplacebo ]; then
   git -c advice.detachedHead=false clone -q --depth 1 --branch v7.387.0 --recurse-submodules --shallow-submodules     https://code.videolan.org/videolan/libplacebo.git libsrc/libplacebo

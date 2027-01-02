@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Fri, 1 Jan 2027 16:15:14 -0600
+Subject: [PATCH] discpip: an HD DVD's small video has its own sound
+
+It's mixed in like a Blu-ray's, and only while the video is in sight.
+---
+ player/audio.c   |  3 ++-
+ player/core.h    |  1 +
+ player/discpip.c | 18 ++++++++++++++++++
+ 3 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/player/audio.c b/player/audio.c
+index 97858a5..0f7522b 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -571,7 +571,8 @@ static bool ao_chain_init_decoder(struct MPContext *mpctx, struct ao_chain *ao_c
+     if (!init_audio_decoder(mpctx, track))
+         return false;
+     ao_c->dec_src = track->dec->f->pins[0];
+-    if (!ao_c->pip_mix && disc_nav_get_stream(mpctx))
++    if (!ao_c->pip_mix &&
++        (disc_nav_get_stream(mpctx) || disc_pip_own_sound(mpctx)))
+         ao_c->pip_mix = disc_pip_mixer_create(mpctx);
+     if (ao_c->pip_mix) {
+         mp_pin_connect(ao_c->pip_mix->pins[0], ao_c->dec_src);
+diff --git a/player/core.h b/player/core.h
+index d6d96c5..123ac54 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -708,6 +708,7 @@ bool disc_pip_place(struct MPContext *mpctx, const char *text);
+ void disc_pip_flush(struct MPContext *mpctx);
+ void disc_pip_reset(struct MPContext *mpctx);
+ struct mp_filter *disc_pip_mixer_create(struct MPContext *mpctx);
++struct track *disc_pip_own_sound(struct MPContext *mpctx);
+ void disc_nav_reset(struct MPContext *mpctx);
+ void disc_nav_destroy(struct MPContext *mpctx);
+ void disc_nav_user_acted(struct MPContext *mpctx);
+diff --git a/player/discpip.c b/player/discpip.c
+index 24a6c88..a405369 100644
+--- a/player/discpip.c
++++ b/player/discpip.c
+@@ -269,6 +269,14 @@ static struct track *find_track(struct MPContext *mpctx, enum stream_type type,
+     return NULL;
+ }
+ 
++// An HD DVD's small video can have sound of its own, in the first of the
++// streams set aside for that.
++struct track *disc_pip_own_sound(struct MPContext *mpctx)
++{
++    struct track *t = find_track(mpctx, STREAM_AUDIO, 0xc8);
++    return t && t->stream->codec->codec && strcmp(t->stream->codec->codec, "eac3") == 0 ? t : NULL;
++}
++
+ static void dec_select(struct MPContext *mpctx, struct pip_dec *d,
+                        struct track *t)
+ {
+@@ -623,6 +631,11 @@ void disc_pip_update(struct MPContext *mpctx, struct stream *s,
+                 o->demuxer == film->demuxer && !o->image)
+                 t = o;
+         }
++        struct track *snd = t ? disc_pip_own_sound(mpctx) : NULL;
++        if (snd != p->a.track) {
++            dec_select(mpctx, &p->a, snd);
++            flush_audio(p);
++        }
+         if (t != p->v.track) {
+             hide(mpctx, p);
+             dec_select(mpctx, &p->v, t);
+@@ -883,6 +896,11 @@ static void mix_audio(struct MPContext *mpctx, struct mp_aframe *af)
+             }
+             avail = MPMIN(p->fifo_len, samples - start);
+         }
++        // Out of sight, it isn't heard either.
++        if (p->own.wanted && p->own.opacity <= 0) {
++            fifo_drop(p, avail);
++            avail = 0;
++        }
+     }
+ 
+     float peak = 0;
+-- 
+2.54.0.windows.1
+

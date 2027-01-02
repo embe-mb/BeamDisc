@@ -41,7 +41,7 @@ Map<String, String> androidVideoOptions({required DiscKind kind, required bool a
       // the copying mode, the fallback, moves each 1080p picture through
       // memory and back, which held one film frame in two for the wrong
       // number of screen refreshes, against one in four this way.
-      'hwdec': kind == DiscKind.dvdVideo ? 'no' : 'mediacodec,mediacodec-copy',
+      'hwdec': kind == DiscKind.dvdVideo || kind == DiscKind.vcd ? 'no' : 'mediacodec,mediacodec-copy',
       // mpv's default scaling is made for a computer's graphics: these are
       // its own "fast" profile's settings.
       if (arm32) ...{

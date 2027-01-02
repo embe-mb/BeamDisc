@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
+import '../input/arrow_focus.dart';
 import '../api.dart';
+import '../system_insets.dart';
 import 'sign_in.dart';
 
 /// Change the signed-in user's own password.
@@ -144,19 +146,21 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
       body: users == null
           ? Center(child: _error != null ? Text(_error!) : const CircularProgressIndicator())
           : ListView(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+              padding: clearOfSystemBars(context, const EdgeInsets.fromLTRB(16, 8, 16, 96)),
               children: [
                 for (final u in users)
                   Card(
-                    child: ListTile(
-                      leading: ProfileAvatar(name: u.name),
-                      title: Text(u.id == me ? '${u.name} (you)' : u.name),
-                      subtitle: Text([
-                        u.admin ? 'Admin' : 'User',
-                        if (u.hidden) 'not shown on the sign-in screen',
-                      ].join(' · ')),
-                      onTap: () => _edit(u),
-                      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                    child: RowWithButtons(
+                      row: ListTile(
+                        leading: ProfileAvatar(name: u.name),
+                        title: Text(u.id == me ? '${u.name} (you)' : u.name),
+                        subtitle: Text([
+                          u.admin ? 'Admin' : 'User',
+                          if (u.hidden) 'not shown on the sign-in screen',
+                        ].join(' · ')),
+                        onTap: () => _edit(u),
+                      ),
+                      buttons: [
                         IconButton(tooltip: 'Edit', onPressed: () => _edit(u), icon: const Icon(Icons.edit_outlined)),
                         if (u.id != me)
                           IconButton(
@@ -164,7 +168,7 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                             onPressed: () => _delete(u),
                             icon: Icon(Icons.delete_outline, color: t.colorScheme.error),
                           ),
-                      ]),
+                      ],
                     ),
                   ),
               ],

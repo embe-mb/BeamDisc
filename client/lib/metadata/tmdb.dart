@@ -11,6 +11,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../api.dart' show Picture;
+import 'art_choices.dart';
 import 'regions.dart';
 
 const builtInTmdbKey = String.fromEnvironment('TMDB_API_KEY');
@@ -64,8 +66,8 @@ class Tmdb {
 
   bool get _isToken => key.length > 40;
 
-  Future<Map<String, dynamic>> _get(String path, Map<String, String> query, DiscRegion region) async {
-    final q = {...query, 'language': region.code, if (!_isToken) 'api_key': key};
+  Future<Map<String, dynamic>> _get(String path, Map<String, String> query, DiscRegion? region) async {
+    final q = {...query, if (region != null) 'language': region.code, if (!_isToken) 'api_key': key};
     final uri = Uri.https('api.themoviedb.org', '/3$path', q);
     try {
       final req = await _http.getUrl(uri);
@@ -152,7 +154,7 @@ class Tmdb {
   Future<Map<String, String>> tvDetails(int id, {int? season, DiscRegion region = northAmerica}) async {
     final show = await _get('/tv/$id', {
       'append_to_response': 'aggregate_credits,content_ratings,images,translations,external_ids',
-      'include_image_language': '${region.language},null',
+      'include_image_language': _imageLanguages(region),
     }, region);
     Map<String, dynamic>? s;
     if (season != null) {
@@ -214,7 +216,9 @@ class Tmdb {
       'tmdb': '$id',
       'imdb': imdb != null && RegExp(r'^tt\d+$').hasMatch(imdb) ? imdb : null,
       'poster': _image(season?['poster_path']) ?? _poster(j['images'], region.language) ?? _image(j['poster_path']),
+      'show_poster': _poster(j['images'], region.language) ?? _image(j['poster_path']),
       'backdrop': _image(j['backdrop_path']),
+      'logo': _logo(j['images'], region.language),
       'media': 'tv',
       'season_name': s(season?['name']),
       'source': 'tmdb',
@@ -229,7 +233,7 @@ class Tmdb {
   Future<Map<String, String>> details(int id, {DiscRegion region = northAmerica}) async {
     final j = await _get('/movie/$id', {
       'append_to_response': 'credits,release_dates,images,translations',
-      'include_image_language': '${region.language},null',
+      'include_image_language': _imageLanguages(region),
     }, region);
     return detailsFromJson(j, id, region);
   }
@@ -280,10 +284,73 @@ class Tmdb {
       'imdb': s(j['imdb_id']),
       'poster': _poster(j['images'], region.language) ?? _image(j['poster_path']),
       'backdrop': _image(j['backdrop_path']),
+      'logo': _logo(j['images'], region.language),
       'source': 'tmdb',
       'region': region.code,
     });
   }
+
+  /// The logo alone, for a film or series whose details are already known.
+  Future<String?> logo(int id, {required bool tv, DiscRegion region = northAmerica}) async => _logo(
+      await _get('/${tv ? 'tv' : 'movie'}/$id/images', {'include_image_language': _imageLanguages(region)}, region),
+      region.language);
+
+  /// The logo and poster of a whole series whose details are already known.
+  Future<Map<String, String>> showArtwork(int id, {DiscRegion region = northAmerica}) async {
+    final j = await _get(
+        '/tv/$id', {'append_to_response': 'images', 'include_image_language': _imageLanguages(region)}, region);
+    return _clean({
+      'logo': _logo(j['images'], region.language),
+      'show_poster': _poster(j['images'], region.language) ?? _image(j['poster_path']),
+    });
+  }
+
+  /// Every poster or logo of a film or series, best liked first. For a
+  /// season, its own posters come before the series'.
+  Future<List<ArtChoice>> choices(Picture kind, int id, {required bool tv, int? season}) async {
+    // (Without a language, TMDB sends the pictures in all of them.)
+    final all = await _get('/${tv ? 'tv' : 'movie'}/$id/images', const {}, null);
+    Map<String, dynamic>? own;
+    if (tv && season != null && kind == Picture.poster) {
+      try {
+        own = await _get('/tv/$id/season/$season/images', const {}, null);
+      } on TmdbException catch (e) {
+        if (!e.message.contains('404')) rethrow;
+      }
+    }
+    return [
+      if (own != null) ...choicesFromJson(own, kind),
+      ...choicesFromJson(all, kind, note: own == null ? null : 'Series', rank: own == null ? 0 : 1),
+    ];
+  }
+
+  /// [choices] from TMDB's answer.
+  static List<ArtChoice> choicesFromJson(Object? images, Picture kind, {String? note, int rank = 0}) {
+    final list = images is Map ? images[kind == Picture.logo ? 'logos' : 'posters'] : null;
+    if (list is! List) return const [];
+    double votes(Map p) => p['vote_average'] is num ? (p['vote_average'] as num).toDouble() : 0;
+    final fit = [for (final p in list) if (p is Map && _image(p['file_path']) != null) p]
+      ..sort((a, b) => votes(b).compareTo(votes(a)));
+    return [
+      for (final p in fit)
+        ArtChoice(
+          thumb: tmdbImage(p['file_path'] as String, size: kind == Picture.logo ? 'w300' : 'w185'),
+          full: tmdbImage(p['file_path'] as String, size: kind == Picture.logo ? 'w500' : 'w780'),
+          source: 'TMDB',
+          language: p['iso_639_1'] is String ? p['iso_639_1'] as String : null,
+          note: note,
+          rank: rank,
+        ),
+    ];
+  }
+
+  /// The number fanart.tv knows a series by.
+  Future<int?> tvdbId(int id) async {
+    final n = (await _get('/tv/$id/external_ids', const {}, null))['tvdb_id'];
+    return n is int && n > 0 ? n : null;
+  }
+
+  static String _imageLanguages(DiscRegion region) => {region.language, 'en', 'null'}.join(',');
 
   void close() => _http.close(force: true);
 
@@ -296,8 +363,15 @@ class Tmdb {
   static String? _image(Object? p) => p is String && _imagePath.hasMatch(p) ? p : null;
 
   /// The best-voted poster in [language], if TMDB has one.
-  static String? _poster(Object? images, String language) {
-    final posters = images is Map ? images['posters'] : null;
+  static String? _poster(Object? images, String language) => _bestImage(images, 'posters', language);
+
+  /// The best-voted logo in [language], else in English, else one marked as
+  /// having no language. (A few are SVG drawings, which _image leaves out.)
+  static String? _logo(Object? images, String language) =>
+      _bestImage(images, 'logos', language) ?? _bestImage(images, 'logos', 'en') ?? _bestImage(images, 'logos', null);
+
+  static String? _bestImage(Object? images, String kind, String? language) {
+    final posters = images is Map ? images[kind] : null;
     if (posters is! List) return null;
     String? best;
     var bestVotes = -1.0;

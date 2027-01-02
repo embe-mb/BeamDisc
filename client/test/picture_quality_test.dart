@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:ui';
 
 import 'package:beamdisc/picture_quality.dart';
@@ -69,6 +70,13 @@ void main() {
     final g = NeuralGovernor();
     expect(run(g, 59.94, [17, 17, 17]), [NeuralStep.turnOff]);
     expect(run(g, 59.94, List.filled(8, 17)), isEmpty);
+  });
+
+  test('the film look has a shader for each strength', () {
+    for (final f in FilmLook.values.skip(1)) {
+      final s = File('assets/shaders/film-${f.name}.hook').readAsStringSync();
+      expect(s, contains('//!HOOK SCALED'));
+    }
   });
 
   test('standard changes nothing', () => expect(qualityOptions(PictureQuality.standard), isEmpty));

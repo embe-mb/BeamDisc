@@ -1,0 +1,86 @@
+From a0212b52c1476a66377ee488de8dce947ef1054c Mon Sep 17 00:00:00 2001
+From: BeamDisc <beamdisc@localhost>
+Date: Thu, 31 Dec 2026 14:02:20 -0600
+Subject: [PATCH] stream_bluray: menus whose choices are shown by stills
+
+Buttons can have no pictures of their own, with a held still for each
+choice. Count that as a menu, and start over for the next still.
+---
+ stream/stream_bluray.c | 20 +++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+index 0c9d983..0230d50 100644
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -172,6 +172,8 @@ struct bluray_priv_s {
+     uint32_t discontinuity_id;       // bumped on actions that may hop (SELECT...)
+     bool data_delivered;             // any byte returned from fill_buffer yet
+     bool still_active;               // holding an indefinite still.
++    bool menu_open;                  // HDMV menu, its buttons may be invisible
++    bool still_menu;                 // stills with a menu: the video shows it
+     uint64_t next_read_pos;          // expected bd_tell() of the next read
+     bool read_pos_known;             // next_read_pos is valid
+     bool resync_owed;                // jump settled, resync seek not acked yet
+@@ -963,12 +965,18 @@ static int bluray_stream_fill_buffer(stream_t *s, void *buf, int len)
+             b->still_active = ev.param != 0;
+             mp_mutex_unlock(&b->overlay_lock);
+             break;
++        case BD_EVENT_MENU:
++            mp_mutex_lock(&b->overlay_lock);
++            b->menu_open = ev.param != 0;
++            mp_mutex_unlock(&b->overlay_lock);
++            break;
+         case BD_EVENT_STILL_TIME:
+             // TODO: consider timed stills support
+             // param == 0 is an indefinite still
+             if (ev.param == 0) {
+                 mp_mutex_lock(&b->overlay_lock);
+                 b->still_active = true;
++                b->still_menu |= b->menu_open;
+                 mp_mutex_unlock(&b->overlay_lock);
+             } else if (!bd_read_skip_still(b->bd)) {
+                 // No next clip, so libbluray has nothing left to act on.
+@@ -1009,6 +1017,7 @@ static int bluray_stream_fill_buffer(stream_t *s, void *buf, int len)
+             b->current_playitem = 0;
+             b->seg_pending = true;
+             b->clip_open = true;
++            b->still_menu = false;
+             if (b->hdmv_mode) {
+                 b->discontinuity_id++;
+                 disc_io_moved(b->io);
+@@ -1023,6 +1032,12 @@ static int bluray_stream_fill_buffer(stream_t *s, void *buf, int len)
+                 b->current_playitem = ev.param;
+                 b->seg_pending = true;
+                 b->nav_change_id++;
++                const BLURAY_CLIP_INFO *ci = bd_current_clip(b);
++                b->still_menu &= ci && ci->still_mode != BLURAY_STILL_NONE;
++                // Off a held still, even right to the next clip: the slave
++                // demuxer has ended and must start over to show it.
++                if (b->still_active)
++                    b->discontinuity_id++;
+             }
+             mp_mutex_unlock(&b->overlay_lock);
+             break;
+@@ -1034,6 +1049,7 @@ static int bluray_stream_fill_buffer(stream_t *s, void *buf, int len)
+                 b->title_info = NULL;
+             }
+             b->clip_open = false;
++            b->still_menu = false;
+             if (b->hdmv_mode) {
+                 b->discontinuity_id++;
+                 disc_io_moved(b->io);
+@@ -1696,7 +1712,9 @@ static int bluray_stream_control(stream_t *s, int cmd, void *arg)
+             // HDMV and BD-J (BD_EVENT_MENU is HDMV-only). Any visible overlay
+             // plane is treated as an active menu.
+             st->nav_active = true;
+-            st->menu_active = b->ig.visible || b->pg.visible;
++            // Buttons can also be invisible, with the choices shown by the
++            // stills they lead to.
++            st->menu_active = b->ig.visible || b->pg.visible || b->still_menu;
+             st->menu_badge = bd_menu_badge(b);
+             if (st->menu_badge)
+                 memcpy(st->badge, b->ig.visible ? b->ig.box : b->pg.box, sizeof(st->badge));
+-- 
+2.54.0.windows.1
+

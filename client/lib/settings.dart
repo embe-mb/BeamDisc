@@ -194,6 +194,24 @@ class VideoPrefs {
     await p.setBool(_kMatchRefresh, on);
   }
 
+  static const _kHdr = 'video.hdr';
+
+  /// Show HDR films in HDR where the screen is in HDR (Windows). Developer
+  /// aid: BEAMDISC_HDR=0 never does, =force also draws that way on a screen
+  /// that isn't.
+  static Future<bool> hdr() async {
+    final env = devEnv['BEAMDISC_HDR'];
+    if (env == '0' || env == 'force') return env != '0';
+    return (await SharedPreferences.getInstance()).getBool(_kHdr) ?? true;
+  }
+
+  static bool get hdrForced => devEnv['BEAMDISC_HDR'] == 'force';
+
+  static Future<void> setHdr(bool on) async {
+    final p = await SharedPreferences.getInstance();
+    await p.setBool(_kHdr, on);
+  }
+
   /// The value for mpv's deinterlace option.
   static String mpvValue(Deinterlace d) => switch (d) {
         Deinterlace.auto => 'auto',
@@ -205,7 +223,9 @@ class VideoPrefs {
 /// Film metadata from TMDB.
 class MetadataPrefs {
   static const _kKey = 'metadata.tmdbKey';
+  static const _kFanart = 'metadata.fanartKey';
   static const _kAuto = 'metadata.autoMatch';
+  static const _kDiscDb = 'metadata.discDb';
 
   /// The user's own TMDB key, if they entered one (else the built-in one).
   static Future<String> tmdbKey() async => (await SharedPreferences.getInstance()).getString(_kKey) ?? '';
@@ -215,10 +235,23 @@ class MetadataPrefs {
     v.trim().isEmpty ? await p.remove(_kKey) : await p.setString(_kKey, v.trim());
   }
 
+  /// The user's own fanart.tv key, for disc art.
+  static Future<String> fanartKey() async => (await SharedPreferences.getInstance()).getString(_kFanart) ?? '';
+
+  static Future<void> setFanartKey(String v) async {
+    final p = await SharedPreferences.getInstance();
+    v.trim().isEmpty ? await p.remove(_kFanart) : await p.setString(_kFanart, v.trim());
+  }
+
   /// Look new discs up on TMDB by their names.
   static Future<bool> autoMatch() async => (await SharedPreferences.getInstance()).getBool(_kAuto) ?? true;
 
   static Future<void> setAutoMatch(bool v) async => (await SharedPreferences.getInstance()).setBool(_kAuto, v);
+
+  /// Look discs up on TheDiscDB for the names of their extras and tracks.
+  static Future<bool> discDb() async => (await SharedPreferences.getInstance()).getBool(_kDiscDb) ?? false;
+
+  static Future<void> setDiscDb(bool v) async => (await SharedPreferences.getInstance()).setBool(_kDiscDb, v);
 }
 
 /// The text colour image subtitles (DVD and Blu-ray) are drawn in.
@@ -267,8 +300,46 @@ class SubtitlePrefs {
       (await SharedPreferences.getInstance()).setInt(_kPosition, v.clamp(0, 25));
 }
 
+/// How a 3D Blu-ray is shown. What a 3D screen needs depends on the screen.
+enum Stereo3d {
+  off('no', '2D', 'The picture for one eye, on any screen'),
+  sideBySide('sbs', 'Side by side', 'For 3D TVs and projectors: choose the same in the 3D menu of the TV'),
+  topBottom('tab', 'Top and bottom', 'The same, for a screen that takes this instead. Sharper on some of them'),
+  sideBySideFull('sbs-full', 'Side by side, full width', 'Both pictures in full, for headsets and glasses that take a double-wide picture'),
+  redCyan('red-cyan', 'Red and cyan glasses', 'For any screen, with paper glasses. The colours suffer');
+
+  const Stereo3d(this.mpv, this.label, this.note);
+
+  /// The player's own name for it.
+  final String mpv;
+  final String label;
+  final String note;
+
+  /// Where a point of the whole picture (0..1) is in the eye's picture it's on.
+  (double, double) onEye(double x, double y) => switch (this) {
+        sideBySide || sideBySideFull => (x < 0.5 ? x * 2 : x * 2 - 1, y),
+        topBottom => (x, y < 0.5 ? y * 2 : y * 2 - 1),
+        _ => (x, y),
+      };
+
+  static Stereo3d from(String? v) => values.firstWhere((m) => m.mpv == v, orElse: () => off);
+}
+
 /// Smaller playback preferences.
 class PlayerPrefs {
+  static const _k3d = 'player.stereo3d';
+  static const _k3dSwap = 'player.stereo3dSwap';
+
+  /// How 3D Blu-rays start. The player changes it too: it goes with the screen.
+  static Future<Stereo3d> stereo3d() async =>
+      Stereo3d.from(devEnv['BEAMDISC_3D'] ?? (await SharedPreferences.getInstance()).getString(_k3d));
+  static Future<void> setStereo3d(Stereo3d v) async => (await SharedPreferences.getInstance()).setString(_k3d, v.mpv);
+
+  /// Give each eye the other's picture, for a screen that has them the wrong
+  /// way round.
+  static Future<bool> swapEyes() async => (await SharedPreferences.getInstance()).getBool(_k3dSwap) ?? false;
+  static Future<void> setSwapEyes(bool v) async => (await SharedPreferences.getInstance()).setBool(_k3dSwap, v);
+
   static const _kSkip = 'player.skipButton';
   static const _kRemember = 'player.rememberVolume';
   static const _kVolume = 'player.volume';
@@ -283,6 +354,14 @@ class PlayerPrefs {
 
   static Future<void> setSkipButton(bool v) async => (await SharedPreferences.getInstance()).setBool(_kSkip, v);
 
+  static const _kPip = 'player.offerPip';
+
+  /// Point out where a film has picture-in-picture to see. Off unless asked
+  /// for: a disc has its own sign for it, and the controls have a button.
+  static Future<bool> pipNotice() async => (await SharedPreferences.getInstance()).getBool(_kPip) ?? false;
+
+  static Future<void> setPipNotice(bool v) async => (await SharedPreferences.getInstance()).setBool(_kPip, v);
+
   /// Start each film at the volume the last one ended at (computers only:
   /// Android's own volume is used there).
   static Future<bool> rememberVolume() async => (await SharedPreferences.getInstance()).getBool(_kRemember) ?? true;
@@ -291,10 +370,10 @@ class PlayerPrefs {
       (await SharedPreferences.getInstance()).setBool(_kRemember, v);
 
   static Future<double> volume() async =>
-      ((await SharedPreferences.getInstance()).getDouble(_kVolume) ?? 100).clamp(0, 130);
+      ((await SharedPreferences.getInstance()).getDouble(_kVolume) ?? 100).clamp(0, 100);
 
   static Future<void> setVolume(double v) async =>
-      (await SharedPreferences.getInstance()).setDouble(_kVolume, v.clamp(0, 130));
+      (await SharedPreferences.getInstance()).setDouble(_kVolume, v.clamp(0, 100));
 }
 
 /// What the viewer steers BeamDisc with. Chooses which button guide the

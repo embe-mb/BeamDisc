@@ -18,7 +18,7 @@ enum SortBy {
 
 enum WatchFilter { all, unwatched, watched }
 
-enum FormatFilter { all, dvd, bluray }
+enum FormatFilter { all, dvd, bluray, hddvd, vcd }
 
 enum TypeFilter { all, films, series }
 
@@ -93,7 +93,9 @@ class ShelfView {
     final m = g.meta;
     if (watch == WatchFilter.watched && !g.watched) return false;
     if (watch == WatchFilter.unwatched && g.watched) return false;
-    if (format == FormatFilter.dvd && !g.discs.any((d) => !d.kind.isBluray)) return false;
+    if (format == FormatFilter.dvd && !g.discs.any((d) => !d.kind.isBluray && d.kind != DiscKind.vcd && d.kind != DiscKind.hddvd)) return false;
+    if (format == FormatFilter.hddvd && !g.discs.any((d) => d.kind == DiscKind.hddvd)) return false;
+    if (format == FormatFilter.vcd && !g.discs.any((d) => d.kind == DiscKind.vcd)) return false;
     if (format == FormatFilter.bluray && !g.discs.any((d) => d.kind.isBluray)) return false;
     if (type == TypeFilter.films && g.tv) return false;
     if (type == TypeFilter.series && !g.tv) return false;
@@ -101,12 +103,22 @@ class ShelfView {
     return true;
   }
 
+  /// What [title] is filed under: without a leading "The", "A" or "An", and
+  /// without the quotes or dots some titles start with.
+  static String sortName(String title) {
+    final t = title.toLowerCase().trim().replaceFirst(RegExp(r'''^['"\u2018\u2019\u201C\u201D.\u2026\u00BF\u00A1(\[]+(?=.)'''), '');
+    final short = t.replaceFirst(RegExp(r'^(the|an|a)\s+(?=\S)'), '');
+    return short.isEmpty ? title.toLowerCase() : short;
+  }
+
   /// [titles] filtered by this view and [query], sorted.
   List<TitleGroup> apply(Iterable<TitleGroup> titles, String query) {
     final v = titles.where((g) => keeps(g) && matches(g, query)).toList();
     int byName(TitleGroup a, TitleGroup b) {
-      final t = a.displayTitle.toLowerCase().compareTo(b.displayTitle.toLowerCase());
-      return t != 0 ? t : a.key.compareTo(b.key);
+      final t = sortName(a.displayTitle).compareTo(sortName(b.displayTitle));
+      if (t != 0) return t;
+      final whole = a.displayTitle.toLowerCase().compareTo(b.displayTitle.toLowerCase());
+      return whole != 0 ? whole : a.key.compareTo(b.key);
     }
 
     // Titles missing the sorted-by value go last, whichever the direction.
@@ -239,7 +251,7 @@ class _SortFilterPanelState extends State<_SortFilterPanel> {
               choices([(WatchFilter.all, 'All'), (WatchFilter.unwatched, 'Not watched'), (WatchFilter.watched, 'Watched')],
                   v.watch, (w) => _set(v.copyWith(watch: w))),
               heading('Format'),
-              choices([(FormatFilter.all, 'All'), (FormatFilter.dvd, 'DVD'), (FormatFilter.bluray, 'Blu-ray')], v.format,
+              choices([(FormatFilter.all, 'All'), (FormatFilter.dvd, 'DVD'), (FormatFilter.bluray, 'Blu-ray'), (FormatFilter.hddvd, 'HD DVD'), (FormatFilter.vcd, 'VCD')], v.format,
                   (f) => _set(v.copyWith(format: f))),
               heading('Type'),
               choices([(TypeFilter.all, 'All'), (TypeFilter.films, 'Films'), (TypeFilter.series, 'TV series')], v.type,
